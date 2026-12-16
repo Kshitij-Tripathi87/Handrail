@@ -7,6 +7,8 @@ Handrail creates bounded PostgreSQL `UPDATE` proposals for operational agents. I
 
 The agent can propose and read within allowlists. It has no approval, commit, or undo MCP tool. The database write gate starts disabled. `writes_enabled` in configuration and the sidecar kill switch must both permit execution.
 
+Apply and undo hold session-level shared advisory locks in both PostgreSQL databases: target first, then sidecar. The operator kill switch takes exclusive locks in the same order before updating the sidecar gate. This means a sidecar-session disconnect alone cannot release the target lock while a target transaction is still active. The CLI waits for those target sessions to finish; it does not forcibly terminate a stuck database transaction.
+
 ## Current boundary
 
 The implemented target is one PostgreSQL table per proposal, with one-column primary keys and equality predicates that include at least one leading column from a valid, non-partial B-tree index. The supported column types are text, varchar, integer, bigint, boolean, numeric, timestamptz, UUID, and enum. JSON/arrays, composite keys, inserts, deletes, arbitrary SQL, RLS, cascading foreign keys, partitioned tables, and unapproved triggers are rejected. Every proposal is human-reviewed. Apply checks the full row image and predicate result under SERIALIZABLE isolation. Undo checks every changed column and never overwrites a later edit.
