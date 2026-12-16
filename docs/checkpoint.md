@@ -1,5 +1,10 @@
 # Checkpoint: 15 December 2026
 
+For the current scope and acceptance criteria, use the
+[MVP baseline and evidence plan](mvp-baseline.md). The verification counts below
+are historical; the index regression added on 16 December brings the integration
+test count to ten. A local run on 16 December reported **24 passed, 10 skipped**.
+
 This checkpoint preserves the current PostgreSQL implementation for future work.
 The package and README identify this implementation as v0.1.0. It is not yet
 qualified for a customer production-write pilot.

@@ -1,7 +1,8 @@
 # Handrail v0.1
 
-See [the checkpoint status](docs/checkpoint.md) for verified checks, pilot gaps,
-and differences between the implementation and the planning documents.
+See [the MVP baseline and evidence plan](docs/mvp-baseline.md) for the scope,
+acceptance criteria, and remaining evidence. The [checkpoint status](docs/checkpoint.md)
+records earlier verification and differences from the planning documents.
 
 Handrail creates bounded PostgreSQL `UPDATE` proposals for operational agents. It resolves and previews the exact affected rows, stores encrypted snapshots in a separate sidecar PostgreSQL database, obtains two approvals from distinct configured Slack users, then locks and revalidates the frozen rows before applying. A human can request a conditional, all-or-nothing undo from Slack.
 
@@ -53,7 +54,7 @@ handrail --config handrail.yaml kill-switch off
 
 ## Checks
 
-Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow runs the suite against PostgreSQL 17, which provides the required `pg_xact_status(xid8)` function. It exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
+Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow tests PostgreSQL 16 and 17. Both versions must pass before changing the current PostgreSQL 17 minimum in `doctor` and server preflight; availability of `pg_xact_status(xid8)` alone is not proof of compatibility. The suite exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
 
 ## Known gaps before a customer pilot
 

@@ -1,0 +1,218 @@
+# Handrail MVP baseline and evidence plan
+
+Baseline date: 16 December 2026. This document defines the MVP scope and its
+acceptance gates. Code being present does not close a gate; passing, recorded
+evidence does. The two-week sequence below is a work plan, not a completion claim
+or a delivery commitment.
+
+## Product baseline
+
+Handrail is a single-table PostgreSQL `UPDATE` gateway. An agent proposes a
+bounded change, humans approve the exact preview in Slack, and Handrail applies
+only if the matching rows and their data still agree with that preview. Human
+undo restores only the columns Handrail changed and refuses the entire undo if
+any of those values have since changed. Unrelated later edits are preserved.
+
+The reference agent is a separate client of the gateway. Today the repository
+exposes `describe_tables`, `read_rows`, `propose_update`, and `get_proposal` over
+MCP. No reference agent or live agent-to-MCP-to-Slack-to-database acceptance run
+is recorded. The gateway implementation alone is not the completed demo.
+
+The current architecture uses a separate sidecar database for encrypted
+snapshots, approvals, execution intents, and audit events. Target commits and
+sidecar receipts are not one atomic transaction. Recovery must reconcile the
+target transaction outcome and hold uncertain outcomes for operator review.
+
+This baseline governs the MVP where it differs from the broader
+[source specification](specification-source.txt) or the separately supplied
+v0.2 master plan. The [checkpoint](checkpoint.md) is historical evidence, and the
+[README](../README.md) describes current behavior. This document does not imply
+that planned changes below are already implemented.
+
+## Decision log
+
+| ID | Decision | Current implementation and next action |
+| --- | --- | --- |
+| D-01 | Keep one-table, bounded, typed equality `UPDATE` proposals as the MVP boundary. | Retain the current allowlists, stable single-column primary key, indexed predicates, and configured row limit (current hard maximum: 25). Existing equality terms can already be combined with AND. Broader predicates require customer evidence. |
+| D-02 | Default to two distinct authorized approvers. Allow a configurable threshold with one independent human approver as the minimum. | Two is currently enforced in configuration, repository transitions, executor checks, and Slack copy. Configuration of the threshold is planned; changing only one layer is insufficient. Four-eyes means the requester cannot approve their own proposal, including in one-approver mode. |
+| D-03 | Conflict if the matching set changes after preview, including newly matching phantom rows. | Keep the existing predicate-set revalidation. Add an explicit phantom-row integration test. A conflict requires a new preview and approvals. |
+| D-04 | Qualify PostgreSQL 16 and 17 in CI before lowering the runtime minimum. | CI includes both versions. `doctor` and server preflight still require 17. The user reports an integration run on 16.16, including availability of `pg_xact_status(xid8)`; that report is not a retained CI artifact. Passing both matrix jobs and version/preflight checks is required before lowering both gates together. PostgreSQL 13/15 remain unqualified. |
+| D-05 | Add agent cancellation for proposals that have not begun execution. | `cancel_proposal` is planned. Define ownership, eligible states, idempotent retries, and a race-safe transition against approval/execution. Cancellation must never undo a committed write or bypass approval. |
+| D-06 | Keep undo human-only and add an operator CLI fallback. | Slack undo exists; the CLI fallback is planned. It must retain actor identity, expiry, conflict checks, and audit evidence. No agent undo tool. |
+| D-07 | Retain the separate sidecar architecture for this qualification cycle. | Preserve intent-before-target-commit and reconciliation. Do not describe the two databases as atomic. Unknown outcomes must stop automatic replay; durable operator-hold behavior needs evidence. |
+| D-08 | Defer named fix templates, `INSERT`/`DELETE`, SQLite/MySQL, a reviewer web console, and graduated autonomy. | Post-MVP. A scope change needs a customer-call reference, a reason, a decision-log entry, and an acceptance test. Autonomy also needs weeks of approval evidence. |
+| D-09 | Keep production writes disabled; qualify a staging pilot first. | Keep `writes_enabled: false` until an explicitly authorized staging exercise, with the database kill switch also controlling execution. Customer data requires the KMS and rotation gates. |
+
+## Evidence status on 16 December
+
+- Local suite: **24 passed, 10 skipped** because disposable database DSNs were
+  absent. The ten skips include the index-plan regression. This is unit coverage,
+  not G0 completion.
+- `HANDRAIL_REQUIRE_INTEGRATION=1` converts missing DSNs into fixture errors.
+  CI also checks the test report for zero skips and runs the old-executor
+  negative control before restoring the fix and running the full suite. The
+  workflow retains both reports for PostgreSQL 16 and 17; no green run is
+  asserted here.
+- The index fix is committed as `17903ae` on `fix/index-usable-predicates`;
+  `9503445` added the first required-integration CI workflow. Branch merge is
+  pending G0 and the old-executor negative control.
+- The user reports passing integration tests on PostgreSQL 16.16. Retain the
+  version, commit, command, and output as evidence before treating that run as a
+  reproducible qualification result.
+- Live Slack, HTTP MCP end to end, real crash recovery, KMS wrapping/rotation,
+  customer discovery, and a design-partner agreement remain unverified.
+
+For each gate, retain the commit SHA, server/runtime versions, command, exit
+status, test counts (including skips), and artifact or CI-run link. Live demo
+evidence should include scenario IDs, proposal IDs, sanitized state/audit
+results, and expected versus actual outcomes. Exclude credentials, private
+customer data, and secret-bearing configuration.
+
+## Requirements-to-evidence table
+
+IDs below are local to this baseline; they do not claim equivalence with IDs in
+other planning documents. Existing test names are linked to their files. Planned
+scenario names identify acceptance work, not files that already exist.
+
+| ID | Requirement / gate | Existing evidence | Acceptance evidence still required |
+| --- | --- | --- | --- |
+| R-01 / G0 | Supported database qualification with zero skips. | [CI workflow](../.github/workflows/tests.yml); required-DSN fixture in [integration tests](../tests/integration/test_engine.py). | Both PostgreSQL 16 and 17 jobs pass at the candidate commit with zero skips; record both job URLs. Test `doctor` and preflight before changing the supported minimum. |
+| R-02 / G0 | Equality predicates can use the configured index. | `test_predicate_uses_the_index_not_a_sequential_scan` in [integration tests](../tests/integration/test_engine.py), including a NULL predicate case. | Fixed executor passes; restoring `b1090bd` executor makes that test fail with `Seq Scan`; restore the fix and rerun the full suite successfully. |
+| R-03 / G1 | Bounded updates cannot bypass identifiers, policy, row limits, or primary-key protection. | `test_proposal_rejects_unqualified_and_injected_identifiers`, `test_policy_fails_closed_and_applies_blast_radius_and_catalog_rules` in [core tests](../tests/unit/test_core.py); `test_primary_key_cannot_be_mutated_even_if_allowlisted` in [integration tests](../tests/integration/test_engine.py). | Retain passing unit and database runs; exercise rejection through the demo client as well. |
+| R-04 / G1 | Preview does not mutate data; approved apply uses the previewed state. | `test_preview_apply_and_undo_are_database_backed` and `test_apply_conflicts_if_any_row_changes_during_approval` in [integration tests](../tests/integration/test_engine.py). | Add named phantom-row coverage and record the live `DEMO-STALE` scenario. |
+| R-05 / G1 | Apply followed by undo restores the original database values when no relevant later edit occurs. | One fixed example in `test_preview_apply_and_undo_are_database_backed`. | A database-backed property test with **at least 200 generated cases**, covering allowed values, NULLs, multiple rows, and supported types. Compare actual stored values, not only returned snapshots. |
+| R-06 / G1 | Undo is conditional and all-or-nothing while preserving unrelated edits. | `test_undo_conflict_is_all_or_nothing` and `test_undo_preserves_unrelated_edit` in [integration tests](../tests/integration/test_engine.py). | Include these invariants in generated cases and `DEMO-UNDO-CONFLICT`; a conflict changes no row. |
+| R-07 / G1 | Tests detect deliberate removal of safety checks. | No mutation runner or retained mutation results. | Proposed controls: `MUT-STALE` removes apply's pre-state comparison; `MUT-UNDO` removes undo's post-state comparison. Each mutant must make its named conflict assertion fail, rather than cause an unrelated import/setup failure. The clean implementation passes before and after. R-02 is a separate index mutation control. |
+| R-08 / G2 | Intent precedes target commit; recovery resolves known outcomes without a second apply. | `test_reconciler_marks_aborted_target_transaction` in [integration tests](../tests/integration/test_engine.py) covers one aborted apply. | Add committed and aborted apply/undo recovery, duplicate recovery, connection loss, worker death, and sidecar outage at every checkpoint described below. Run **50 complete fault-matrix iterations** without a wrong receipt, double apply, or lost committed result. |
+| R-09 / G2 | Unknown transaction outcomes require operator investigation and cannot replay automatically. | `UnknownTransactionOutcome` and reconciliation in [reconcile.py](../handrail/pg/reconcile.py); no dedicated persisted hold state is established by this test inventory. | Force unavailable transaction status; after restart prove the journal retains the unresolved intent, automatic execution is blocked, and an operator can identify the hold and follow its runbook. Define and test any durable state needed. |
+| R-10 / G2 | Audit verification detects stored tampering. | `handrail verify-audit` is implemented in [CLI](../handrail/cli.py); no tamper test. | `AUDIT-TAMPER`: change one byte of a stored event/hash and require a nonzero CLI exit identifying failure; an untouched chain verifies. This is tamper evidence, not protection from a database owner rewriting a chain. |
+| R-11 / G2 | Kill switch prevents subsequent writes. | CLI and executor write-gate implementation; no dedicated switch timing test. | `SWITCH-BLOCK`: after `kill-switch on` returns, the next write attempt is blocked and target rows are unchanged. Record concurrent/in-flight behavior and the journal result. |
+| R-12 / G3 | An agent can read, propose, and poll over real MCP without database credentials or approval privileges. | `test_mcp_exposes_only_proposal_and_read_tools` and `test_http_agent_token_binds_configured_principal` in [security tests](../tests/unit/test_security_surface.py). | Build the reference client and run `DEMO-GOLDEN` over HTTP MCP with real Slack and disposable databases. Unit mocks or direct backend calls do not close this gate. |
+| R-13 / G3 | A digest-bound preview receives the configured number of approvals (default two); every approver is authorized and distinct, and the requester cannot approve. | Repository/executor checks and `test_slack_action_token_binds_proposal_and_digest` in [security tests](../tests/unit/test_security_surface.py). | The golden path explicitly uses the default of two. Live `SLACK-FORGED`, `SLACK-REPLAY`, `SLACK-DOUBLE`, `SLACK-NONAPPROVER`, `DEMO-SELF`, and `SLACK-EXPIRED` scenarios record expected response text and unchanged target data. Once configurable, test thresholds of one and two at every enforcement layer. |
+| R-14 / G3 | Expiry and conflict paths are visible and safe end to end. | `test_expired_proposal_cannot_apply` in [integration tests](../tests/integration/test_engine.py). | Live `DEMO-EXPIRED`, `DEMO-STALE`, `DEMO-UNDO-CONFLICT`, and `DEMO-KILL` produce the expected outcome and audit trail. |
+| R-15 | Customer snapshots use KMS key wrapping and remain readable across rotation. | `test_snapshot_encryption_authenticates_proposal_context` and `test_sidecar_typed_snapshot_values_restore_without_precision_loss` in [security tests](../tests/unit/test_security_surface.py) cover local encryption/serialization only. | Implement KMS envelope wrapping, record key identifiers, rotate wrapping keys, write new snapshots, and read old snapshots in a recorded rotation drill. Complete before customer data. |
+| R-16 | `doctor` rejects known role/grant misconfigurations. | Role audit and [doctor implementation](../handrail/cli.py); no seeded database qualification. | `DOCTOR-EXTRA-WRITE`, `DOCTOR-MISSING-GRANT`, and `DOCTOR-WRONG-ROLE` each fail with a specific diagnostic; the correct restricted setup passes. |
+| R-17 | Cancellation cannot race execution or affect another agent's proposal. | Missing agent tool. | Add ownership/state/retry/race tests and an MCP cancellation scenario before advertising `cancel_proposal`. |
+| R-18 | A human operator can request the same conflict-safe undo through CLI. | Missing CLI fallback. | Add authorized actor, expiry, audit, success, and conflict tests; no MCP undo exposure. |
+| R-19 | A staging pilot can be installed and operated with accurate claims. | [README](../README.md), [permissions guide](database-permissions.md), and [Slack setup](slack-app-setup.md) are starting points. | Pilot install guide; conflict, unknown-outcome, kill-switch, restore, and key-rotation runbooks; claims-policy checklist linked to evidence. |
+| R-20 / P0 | Customer need and a staging partner are demonstrated. | No discovery results or pilot agreement recorded in the repository. | Record **15 conversations**, explain why Bytebase/an admin panel/a script is inadequate, and obtain one design partner's staging agreement. Track the fraction of real fixes supported by current typed equality updates. |
+
+## Execution order and acceptance
+
+Start G0, G1, and G2 first, with P0 conversations running in parallel. Slack
+workspace and KMS access can be arranged while engine evidence is collected;
+their absence does not justify marking a gate passed.
+
+### Week 1: prove the engine
+
+1. Push the feature branch and obtain passing PostgreSQL 16 and 17 jobs with zero
+   skips. Run the old-executor negative control described below. Merge only when
+   both the normal suite and negative control have retained evidence. A commit
+   protects work; it does not claim verification.
+2. Add the database-backed 200-case property test and the two R-07 mutation
+   checks. Record the seed/case count and the failing safety assertion for each
+   mutant; restore the source even if a check errors.
+3. Build fault injection around apply and undo: before intent, after durable
+   intent but before target mutation, after mutation but before commit, during
+   target commit/connection loss, after commit but before sidecar receipt, and
+   after receipt but before notification. At each applicable boundary, exercise
+   process death, target-connection loss, and sidecar unavailability. Include
+   committed, aborted, and unavailable-status reconciliation outcomes. A complete
+   iteration covers the documented matrix; require 50 consecutive iterations.
+   Compare target values with intent/receipt/audit state after restart and prove
+   unresolved outcomes stay held rather than replayed.
+4. Add the audit-byte tamper and kill-switch acceptance tests. Retain a passing
+   clean audit verification as the tamper test's control.
+
+### Week 2: prove the complete flow
+
+1. Build a small deterministic reference client that reads a seeded stuck
+   subscription, proposes a typed fix through MCP, and polls for the terminal
+   outcome with a bounded timeout. Separate operator setup/inspection from the
+   agent client; only humans supply Slack approvals and request undo.
+2. Run the demo scenarios below against a real test Slack workspace and real
+   disposable databases. Record the database result as well as the MCP response.
+3. Qualify forged tokens/digests, replayed delivery, double clicks, non-approvers,
+   self-approval, and expiry. Capture the expected refusal text and prove there
+   is no extra approval or write. A safe duplicate may be idempotently ignored;
+   the expected response must match that contract.
+4. Implement KMS wrapping and run the old-snapshot rotation drill. Add seeded
+   `doctor` misconfiguration tests and complete the operator/pilot kit.
+
+| Demo ID | Scenario | Required outcome |
+| --- | --- | --- |
+| DEMO-GOLDEN | Read a stuck subscription, propose, collect two independent Slack approvals, poll applied, request human undo. | Preview matches the selected row; approved update commits once; undo restores changed columns; receipt and audit agree. |
+| DEMO-STALE | Customer edits a previewed row while approvals are pending. | Conflict, no gateway mutation; a fresh proposal is needed. |
+| DEMO-SELF | Requester clicks approval. | Self-approval refused; no approval count increase and no write. |
+| DEMO-EXPIRED | Approve/apply an expired proposal. | Expired/refused outcome; no write. |
+| DEMO-UNDO-CONFLICT | Edit a column Handrail changed after apply, then request undo. | Whole undo refused; all rows retain their later values. |
+| DEMO-KILL | Close the write gate before an approved proposal executes. | The attempt is blocked and target rows are unchanged. |
+
+## G0 commands and negative control
+
+Use disposable databases. Both DSNs are needed; a passing run with integration
+skips does not qualify. The local equivalent of the CI suite in PowerShell is:
+
+```powershell
+$env:HANDRAIL_TEST_TARGET_DSN = "postgresql://postgres:dev@localhost:55432/hr_target"
+$env:HANDRAIL_TEST_STORE_DSN = "postgresql://postgres:dev@localhost:55432/hr_store"
+$env:HANDRAIL_REQUIRE_INTEGRATION = "1"
+uv run pytest -q -rs
+```
+
+At this baseline there are 34 tests, so the expected result is **34 passed,
+0 skipped**. Test counts will grow; zero skips remains the acceptance rule.
+Record the database version and commit for each run.
+
+Run the negative control only after committing the fix and with a clean executor
+file. The `try/finally` restores the fixed source even if pytest fails:
+
+```powershell
+$oldExecutor = git show b1090bd:handrail/pg/executor.py
+if ($LASTEXITCODE -ne 0) { throw "Could not read the baseline executor" }
+$negativeExit = $null
+try {
+    $oldExecutor | Set-Content -Encoding utf8 handrail/pg/executor.py
+    uv run pytest tests/integration -q -k index
+    $negativeExit = $LASTEXITCODE
+} finally {
+    git restore --source=HEAD -- handrail/pg/executor.py
+    if ($LASTEXITCODE -ne 0) { throw "Could not restore the fixed executor" }
+}
+if ($negativeExit -ne 1) { throw "Expected one failing index regression test" }
+# Retain the output and confirm its assertion shows Seq Scan, not a setup error.
+uv run pytest -q -rs
+if ($LASTEXITCODE -ne 0) { throw "Restored suite did not pass" }
+```
+
+Before merge, inspect the negative run's assertion and plan. Exit code 1 alone
+does not prove the index regression was detected. A missing DSN, import failure,
+or unrelated SQL error is not the expected negative control.
+
+## One-command verification and scope control
+
+`make verify` is the planned acceptance entry point; it does **not exist yet**.
+Implement its portable underlying runner as `uv run python scripts/verify.py`
+so the same contract can run on PowerShell without Make. It must run unit and
+database checks, property cases, mutation controls, the fault matrix, audit and
+kill-switch checks, and require a current recorded live-demo/rotation/doctor
+result for the candidate release. Missing DSNs or missing required evidence must
+fail verification. A faster development subset can be separate and must report
+which release gates it omits. Human Slack approvals cannot be simulated to make
+the full acceptance gate green.
+
+Customer discovery runs in parallel: record the actual fixes, current workaround,
+reason to change, and equality-predicate fit. If fewer than one third of real
+fixes fit current typed equality updates, evaluate wider predicates before the
+pilot. Document which extra predicate capability is needed; multiple equality
+terms joined with AND are already supported. No additional features enter the
+MVP on a guess.
+
+The MVP is done only when every MVP requirement R-01 through R-20 has its stated
+acceptance evidence. This includes PostgreSQL 16/17 CI with zero skips; the
+two-approval golden path and five failure paths live; the 200-case property
+suite, deliberate mutations, and 50-iteration fault matrix; audit, switch,
+roles, KMS, and rotation evidence; configurable approval thresholds; race-safe
+proposal cancellation; the operator undo fallback; and a design partner's
+staging agreement. Passing local unit tests alone does not authorize production
+writes.
