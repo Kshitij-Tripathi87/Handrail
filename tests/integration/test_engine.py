@@ -53,6 +53,7 @@ async def databases():
                )"""
         )
         await target.execute("CREATE INDEX widgets_status_idx ON widgets(status)")
+        await target.execute("CREATE INDEX widgets_note_idx ON widgets(note)")
         await target.commit()
 
         await store.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(store_schema)))
@@ -463,7 +464,7 @@ async def test_catalog_rejects_unsupported_primary_key_types(databases):
     for type_name in ("boolean", "numeric", "timestamptz", "widget_state"):
         await target.execute(
             sql.SQL("CREATE TABLE unsupported_pk (id {} PRIMARY KEY, value text)").format(
-                sql.Identifier(type_name)
+                sql.SQL(type_name)
             )
         )
         with pytest.raises(UnsupportedRelation, match="primary_key_type_unsupported"):
