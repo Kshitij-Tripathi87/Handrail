@@ -36,12 +36,47 @@ class ExecutionBlocked(RuntimeError):
 _WRITE_GATE_LOCK = 8_201_930_041
 
 
-async def set_write_enabled(journal: AsyncConnection[Any], enabled: bool, changed_by: str) -> None:
-    """Wait for active writes before changing the kill switch."""
-    locked = False
+async def acquire_target_write_gate(target: AsyncConnection[Any]) -> None:
+    """Hold a target-database session lock for the entire write lifecycle.
+
+    This lock is independent of the sidecar lock. If the sidecar session disappears,
+    the target lock still prevents the operator kill switch from claiming that writes
+    have drained while a target transaction can still commit.
+    """
+    await target.execute("SELECT pg_advisory_lock_shared(%s)", (_WRITE_GATE_LOCK,))
+
+
+async def release_target_write_gate(target: AsyncConnection[Any]) -> None:
+    """Release the target write gate after the target transaction has resolved."""
+    cursor = await target.execute(
+        "SELECT pg_advisory_unlock_shared(%s)", (_WRITE_GATE_LOCK,)
+    )
+    row = await cursor.fetchone()
+    await target.commit()
+    if not row or not row[0]:
+        raise RuntimeError("target_write_gate_lock_not_held")
+
+
+async def set_write_enabled(
+    target: AsyncConnection[Any],
+    journal: AsyncConnection[Any],
+    enabled: bool,
+    changed_by: str,
+) -> None:
+    """Drain writers in both databases before changing the sidecar kill switch.
+
+    Lock order is always target database first, then sidecar. Writers use shared locks
+    in this same order; the operator takes exclusive locks in this same order.
+    """
+    target_locked = False
+    journal_locked = False
     try:
+        await target.execute("SELECT pg_advisory_lock(%s)", (_WRITE_GATE_LOCK,))
+        target_locked = True
+        await target.commit()
         await journal.execute("SELECT pg_advisory_lock(%s)", (_WRITE_GATE_LOCK,))
-        locked = True
+        journal_locked = True
+        await journal.commit()
         await journal.execute(
             """UPDATE kill_switch SET enabled=%s, changed_by=%s, changed_at=now()
                  WHERE singleton=true""",
@@ -52,12 +87,18 @@ async def set_write_enabled(journal: AsyncConnection[Any], enabled: bool, change
         await journal.rollback()
         raise
     finally:
-        if locked:
+        if journal_locked:
             try:
                 await journal.execute("SELECT pg_advisory_unlock(%s)", (_WRITE_GATE_LOCK,))
                 await journal.commit()
             except Exception:
                 await journal.rollback()
+        if target_locked:
+            try:
+                await target.execute("SELECT pg_advisory_unlock(%s)", (_WRITE_GATE_LOCK,))
+                await target.commit()
+            except Exception:
+                await target.rollback()
 
 
 async def _release_write_gate(journal: AsyncConnection[Any]) -> None:
@@ -316,6 +357,7 @@ async def apply_update(
     tx = target.transaction()
     tx_started = False
     intent_written = False
+    target_gate_acquired = False
     commit_started = False
     xid: str | None = None
     try:
@@ -368,6 +410,8 @@ async def apply_update(
         if not xid_row:
             raise RuntimeError("PostgreSQL did not return current transaction ID")
         xid = str(xid_row[0])
+        await acquire_target_write_gate(target)
+        target_gate_acquired = True
         await _write_intent(
             journal,
             proposal_id,
@@ -421,6 +465,14 @@ async def apply_update(
                 await _release_write_gate(journal)
             except Exception:
                 pass
+        # If COMMIT/rollback itself failed, leave the target session lock held. The
+        # owning connection is closed by the caller, which releases it only after the
+        # database session is gone and prevents a false "writes drained" signal.
+        if target_gate_acquired and not commit_started:
+            try:
+                await release_target_write_gate(target)
+            except Exception:
+                pass
         raise
 
     assert xid is not None
@@ -431,6 +483,10 @@ async def apply_update(
         pass
     try:
         await _release_write_gate(journal)
+    except Exception:
+        pass
+    try:
+        await release_target_write_gate(target)
     except Exception:
         pass
     return tuple(dict(row.after) for row in actual_rows)
