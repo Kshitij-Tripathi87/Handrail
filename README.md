@@ -53,7 +53,7 @@ handrail --config handrail.yaml kill-switch off
 
 ## Checks
 
-Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. It exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
+Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow runs the suite against PostgreSQL 17, which provides the required `pg_xact_status(xid8)` function. It exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
 
 ## Known gaps before a customer pilot
 

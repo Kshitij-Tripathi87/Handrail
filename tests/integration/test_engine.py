@@ -28,10 +28,21 @@ async def databases():
     target_dsn = os.environ.get("HANDRAIL_TEST_TARGET_DSN")
     store_dsn = os.environ.get("HANDRAIL_TEST_STORE_DSN")
     if not target_dsn or not store_dsn:
-        pytest.skip(
-            "Set HANDRAIL_TEST_TARGET_DSN and HANDRAIL_TEST_STORE_DSN "
-            "for PostgreSQL integration tests"
-        )
+        missing = [
+            name
+            for name, value in (
+                ("HANDRAIL_TEST_TARGET_DSN", target_dsn),
+                ("HANDRAIL_TEST_STORE_DSN", store_dsn),
+            )
+            if not value
+        ]
+        reason = f"Set {' and '.join(missing)} for PostgreSQL integration tests"
+        if os.environ.get("HANDRAIL_REQUIRE_INTEGRATION") == "1":
+            pytest.fail(
+                f"HANDRAIL_REQUIRE_INTEGRATION=1 but {reason}",
+                pytrace=False,
+            )
+        pytest.skip(reason)
 
     suffix = uuid4().hex[:12]
     target_schema = f"hr_target_{suffix}"
