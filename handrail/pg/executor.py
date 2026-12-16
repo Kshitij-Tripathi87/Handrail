@@ -515,6 +515,7 @@ async def undo_update(
     tx = target.transaction()
     tx_started = False
     intent_written = False
+    target_gate_acquired = False
     commit_started = False
     xid: str | None = None
     try:
@@ -582,6 +583,8 @@ async def undo_update(
             raise RuntimeError("PostgreSQL did not return current transaction ID")
         xid = str(xid_row[0])
         # Undo is started by an authenticated Slack/CLI human action, never an agent tool.
+        await acquire_target_write_gate(target)
+        target_gate_acquired = True
         await _write_intent(
             journal,
             proposal_id,
@@ -632,6 +635,13 @@ async def undo_update(
                 await _release_write_gate(journal)
             except Exception:
                 pass
+        # Retain the target lock if transaction resolution is unknown; the caller closes
+        # the target connection, which is the only safe way to release that session lock.
+        if target_gate_acquired and not commit_started:
+            try:
+                await release_target_write_gate(target)
+            except Exception:
+                pass
         raise
 
     assert xid is not None
@@ -641,6 +651,10 @@ async def undo_update(
         pass
     try:
         await _release_write_gate(journal)
+    except Exception:
+        pass
+    try:
+        await release_target_write_gate(target)
     except Exception:
         pass
     return tuple(restored_rows)
