@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "handrail"
+version = "0.1.0"
+description = "Human-authorized, conflict-aware PostgreSQL writes for operational agents"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pydantic>=2.10,<3",
+  "psycopg[binary,pool]>=3.2,<4",
+  "mcp>=2,<3",
+  "uvicorn>=0.34,<1",
+  "slack-bolt>=1.22,<2",
+  "aiohttp>=3.11,<4",
+  "PyYAML>=6,<7",
+  "cryptography>=44,<47",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9", "pytest-asyncio>=1,<2", "testcontainers[postgres]>=4.10,<5", "hypothesis>=6.120,<7", "ruff>=0.11,<1", "mypy>=1.15,<2", "types-PyYAML>=6.0,<7"]
+
+[project.scripts]
+handrail = "handrail.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["handrail"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config.example.yaml" = "handrail/config.example.yaml"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["handrail"]

@@ -1,0 +1,38 @@
+database:
+  target_dsn_env: TARGET_DSN
+  store_dsn_env: STORE_DSN
+  migration_dsn_env: STORE_MIGRATION_DSN
+  operator_dsn_env: STORE_ADMIN_DSN
+  application_role: handrail_runtime
+  reader_role: handrail_reader
+  writer_role: handrail_writer
+  encryption_key_env: HANDRAIL_ENCRYPTION_KEY
+  require_tls: true
+limits:
+  max_rows: 25
+  proposal_ttl_seconds: 86400
+  statement_timeout_ms: 10000
+  lock_timeout_ms: 2000
+  undo_window_seconds: 86400
+mcp:
+  host: 127.0.0.1
+  port: 8765
+  allowed_hosts: [localhost, 127.0.0.1]
+slack:
+  workspace_id: T00000000
+  channel_id: C00000000
+  approver_user_ids: [U00000001, U00000002]
+  app_token_env: SLACK_APP_TOKEN
+  bot_token_env: SLACK_BOT_TOKEN
+  signing_key_env: HANDRAIL_APPROVAL_SIGNING_KEY
+agents:
+  support-agent:
+    token_env: HANDRAIL_SUPPORT_AGENT_TOKEN
+    principal: support-agent
+tables:
+  public.subscriptions:
+    writable: [status, seat_limit, trial_ends_at]
+    where_columns: [id, workspace_id]
+    max_rows: 25
+    allowed_triggers: []
+writes_enabled: false
