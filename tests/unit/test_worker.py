@@ -102,7 +102,6 @@ def test_operation_loader_does_not_index_removed_table_policy(monkeypatch):
     assert actor is None
 
 
-
 def test_reconcile_sends_undo_conflict_notification_for_aborted_undo(monkeypatch):
     from types import SimpleNamespace
 
