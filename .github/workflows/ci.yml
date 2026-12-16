@@ -45,11 +45,23 @@ jobs:
       HANDRAIL_TEST_TARGET_DSN: postgresql://handrail_test:handrail_test@127.0.0.1:55432/handrail_target
       HANDRAIL_TEST_STORE_DSN: postgresql://handrail_test:handrail_test@127.0.0.1:55433/handrail_store
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
-          persist-credentials: false
+      - name: Fetch source into a SHA-256 Git repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if [[ -n "$PR_NUMBER" ]]; then
+            fetch_ref="refs/pull/${PR_NUMBER}/head"
+          else
+            fetch_ref="$GITHUB_REF"
+          fi
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" \
+            fetch --no-tags --depth=1 origin "$fetch_ref"
+          git checkout --detach FETCH_HEAD
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
