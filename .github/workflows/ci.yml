@@ -1,0 +1,70 @@
+name: Handrail CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      target-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: handrail_target
+          POSTGRES_USER: handrail
+          POSTGRES_PASSWORD: handrail-ci
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U handrail -d handrail_target"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      sidecar-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: handrail_store
+          POSTGRES_USER: handrail
+          POSTGRES_PASSWORD: handrail-ci
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U handrail -d handrail_store"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      HANDRAIL_TEST_TARGET_DSN: postgresql://handrail:handrail-ci@127.0.0.1:55432/handrail_target
+      HANDRAIL_TEST_STORE_DSN: postgresql://handrail:handrail-ci@127.0.0.1:55433/handrail_store
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --extra dev --locked
+
+      - name: Run unit and real PostgreSQL integration tests
+        run: uv run pytest -q -rs
+
+      - name: Run Ruff
+        run: uv run ruff check handrail tests
+
+      - name: Run mypy
+        run: uv run mypy handrail
