@@ -20,8 +20,8 @@ from handrail.core.policy import TablePolicy
 from handrail.pg.catalog import UnsupportedRelation, inspect_table
 from handrail.pg.executor import ExecutionBlocked, ExecutionConflict, apply_update, undo_update
 from handrail.pg.preview import ProposalBlocked, preview_update
-from handrail.store.repository import proposal_request_digest
 from handrail.pg.reconcile import reconcile_intent
+from handrail.store.repository import proposal_request_digest
 
 
 @pytest_asyncio.fixture
