@@ -13,10 +13,9 @@ from psycopg import AsyncConnection
 
 from handrail.config import load_config
 from handrail.core.canonical import canonical_json
+from handrail.pg.executor import set_write_enabled
 from handrail.pg.roles import audit_target_roles
 from handrail.services.backend import _database_dsn, _named_dsn
-
-WRITE_GATE_LOCK = 8_201_930_041
 
 
 async def _migrate(config_path: str) -> None:
@@ -47,23 +46,12 @@ async def _migrate(config_path: str) -> None:
 
 async def _kill_switch(config_path: str, state: str) -> None:
     config = load_config(config_path)
-    dsn = _named_dsn(config, config.database.operator_dsn_env)
+    target_dsn = _database_dsn(config, target=True)
+    operator_dsn = _named_dsn(config, config.database.operator_dsn_env)
     enabled = state == "off"  # switch on means stop all writes
-    async with await AsyncConnection.connect(dsn) as conn:
-        locked = False
-        try:
-            await conn.execute("SELECT pg_advisory_lock(%s)", (WRITE_GATE_LOCK,))
-            locked = True
-            await conn.commit()
-            await conn.execute(
-                "UPDATE kill_switch SET enabled=%s,changed_by=%s,changed_at=now() WHERE singleton=true",
-                (enabled, "handrail-cli"),
-            )
-            await conn.commit()
-        finally:
-            if locked:
-                await conn.execute("SELECT pg_advisory_unlock(%s)", (WRITE_GATE_LOCK,))
-                await conn.commit()
+    async with await AsyncConnection.connect(target_dsn) as target:
+        async with await AsyncConnection.connect(operator_dsn) as journal:
+            await set_write_enabled(target, journal, enabled, "handrail-cli")
     print("Writes disabled." if not enabled else "Database write gate enabled.")
     if enabled and not config.writes_enabled:
         print("The configuration writes_enabled=false still blocks execution.")
