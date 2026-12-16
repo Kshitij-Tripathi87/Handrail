@@ -52,7 +52,7 @@ async def databases():
                    note text
                )"""
         )
-        await target.execute("CREATE INDEX widgets_status_idx ON widgets(status)")
+        await target.execute("CREATE INDEX widgets_note_idx ON widgets(note)")
         await target.commit()
 
         await store.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(store_schema)))
@@ -108,9 +108,9 @@ async def _journal_proposal(store: AsyncConnection, proposal_id, proposal, previ
     await store.execute(
         """INSERT INTO proposals
            (id,state,agent_id,requester,idempotency_key,target_schema,target_table,set_values,
-            where_eq,reason,ticket_ref,schema_fp,policy_version,diff_digest,expires_at)
+            where_eq,reason,ticket_ref,schema_fp,policy_version,diff_digest,request_digest,expires_at)
            VALUES (%s,'approved','agent-test','support-test',%s,%s,'widgets',
-                   %s,%s,%s,%s,%s,%s,%s,now()+interval '1 day')""",
+                   %s,%s,%s,%s,%s,%s,%s,%s,now()+interval '1 day')""",
         (
             proposal_id,
             proposal.idempotency_key,
@@ -122,6 +122,7 @@ async def _journal_proposal(store: AsyncConnection, proposal_id, proposal, previ
             preview.schema_fp,
             preview.policy_version,
             preview.diff_digest,
+            "test-request-digest",
         ),
     )
     for approver in ("U_APPROVER_A", "U_APPROVER_B"):
@@ -189,8 +190,8 @@ async def test_preview_apply_and_undo_are_database_backed(databases):
         policy_version="p1",
         writer_role=writer_role,
     )
-    cur = await target.execute("SELECT status,quantity FROM widgets ORDER BY id")
-    assert await cur.fetchall() == [("open", 3), ("open", 4)]
+    cur = await target.execute("SELECT status,quantity FROM widgets ORDER BY quantity")
+    assert await cur.fetchall() == [("open", 3), ("open", 4)]  # ids are random UUIDs
     await target.commit()
 
 
@@ -418,7 +419,7 @@ async def test_catalog_rejects_unsupported_primary_key_types(databases):
     for type_name in ("boolean", "numeric", "timestamptz", "widget_state"):
         await target.execute(
             sql.SQL("CREATE TABLE unsupported_pk (id {} PRIMARY KEY, value text)").format(
-                sql.Identifier(type_name)
+                sql.SQL(type_name)
             )
         )
         with pytest.raises(UnsupportedRelation, match="primary_key_type_unsupported"):
@@ -460,3 +461,38 @@ async def test_expired_proposal_cannot_apply(databases):
     current = await target.execute("SELECT status,quantity FROM widgets")
     assert await current.fetchall() == [("open", 3)]
     await target.commit()
+
+
+@pytest.mark.asyncio
+async def test_predicate_uses_the_index_not_a_sequential_scan(databases):
+    """Regression: `IS NOT DISTINCT FROM` cannot use a btree index, which silently defeated
+    the indexed-predicate policy (and under SERIALIZABLE widens predicate locks to the table)."""
+    from handrail.pg.executor import _predicate
+
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        "INSERT INTO widgets(id,status,quantity,note) "
+        "SELECT gen_random_uuid(), 'open', g, 'n' || g FROM generate_series(1, 30000) g"
+    )
+    await target.execute("ANALYZE widgets")
+    await target.commit()
+    meta = await inspect_table(target, schema, "widgets")
+    proposal = ProposalInput(
+        table=f"{schema}.widgets",
+        set_values={"quantity": 1},
+        where_eq={"note": "n42"},
+        reason="index probe",
+        ticket_ref="T-1",
+        idempotency_key=uuid4().hex,
+    )
+    where, args = await _predicate(target, proposal, meta)
+    cur = await target.execute(
+        sql.SQL("EXPLAIN SELECT id FROM widgets WHERE {}").format(where), args
+    )
+    plan = "\n".join(r[0] for r in await cur.fetchall())
+    await target.commit()
+    assert "Seq Scan" not in plan, plan
+    # NULL predicates are still supported
+    null_proposal = proposal.model_copy(update={"where_eq": {"note": None}})
+    where, args = await _predicate(target, null_proposal, meta)
+    assert args == [] and "IS NULL" in where.as_string(target)
