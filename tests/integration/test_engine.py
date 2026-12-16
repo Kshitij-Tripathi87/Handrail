@@ -18,7 +18,14 @@ from psycopg.types.json import Jsonb
 from handrail.core.models import ProposalInput
 from handrail.core.policy import TablePolicy
 from handrail.pg.catalog import UnsupportedRelation, inspect_table
-from handrail.pg.executor import ExecutionBlocked, ExecutionConflict, apply_update, undo_update
+from handrail.pg.executor import (
+    _WRITE_GATE_LOCK,
+    ExecutionBlocked,
+    ExecutionConflict,
+    acquire_target_write_gate,
+    apply_update,
+    undo_update,
+)
 from handrail.pg.preview import ProposalBlocked, preview_update
 from handrail.pg.reconcile import reconcile_intent
 
@@ -460,3 +467,44 @@ async def test_expired_proposal_cannot_apply(databases):
     current = await target.execute("SELECT status,quantity FROM widgets")
     assert await current.fetchall() == [("open", 3)]
     await target.commit()
+
+
+
+@pytest.mark.asyncio
+async def test_target_write_gate_survives_sidecar_session_disconnect(databases):
+    """A lost sidecar connection must not release the target database write gate."""
+    target_dsn = os.environ["HANDRAIL_TEST_TARGET_DSN"]
+    store_dsn = os.environ["HANDRAIL_TEST_STORE_DSN"]
+    worker_target = await AsyncConnection.connect(target_dsn)
+    worker_store = await AsyncConnection.connect(store_dsn)
+    operator_target = await AsyncConnection.connect(target_dsn)
+    try:
+        await acquire_target_write_gate(worker_target)
+        await worker_store.execute(
+            "SELECT pg_advisory_lock_shared(%s)", (_WRITE_GATE_LOCK,)
+        )
+        await worker_store.commit()
+
+        # Simulate sidecar-network/session loss while the target session remains active.
+        await worker_store.close()
+
+        blocked = await operator_target.execute(
+            "SELECT pg_try_advisory_lock(%s)", (_WRITE_GATE_LOCK,)
+        )
+        assert (await blocked.fetchone())[0] is False
+        await operator_target.commit()
+
+        # Once the target session ends, the operator can acquire the exclusive gate.
+        await worker_target.close()
+        acquired = await operator_target.execute(
+            "SELECT pg_try_advisory_lock(%s)", (_WRITE_GATE_LOCK,)
+        )
+        assert (await acquired.fetchone())[0] is True
+        await operator_target.execute(
+            "SELECT pg_advisory_unlock(%s)", (_WRITE_GATE_LOCK,)
+        )
+        await operator_target.commit()
+    finally:
+        await worker_store.close()
+        await worker_target.close()
+        await operator_target.close()
