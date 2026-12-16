@@ -412,6 +412,51 @@ async def test_catalog_fingerprint_changes_for_typmod_default_and_enum(databases
     await target.commit()
 
 
+@pytest.mark.parametrize("update_action", ["SET NULL", "SET DEFAULT"])
+@pytest.mark.asyncio
+async def test_catalog_rejects_foreign_key_update_side_effects(databases, update_action):
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_parent "
+            "(id uuid PRIMARY KEY, external_key text UNIQUE)"
+        ).format(sql.Identifier(schema))
+    )
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_child "
+            "(id uuid PRIMARY KEY, parent_key text DEFAULT 'fallback', "
+            "CONSTRAINT fk_child_parent FOREIGN KEY (parent_key) "
+            "REFERENCES {}.fk_parent(external_key) ON UPDATE {} ON DELETE RESTRICT)"
+        ).format(sql.Identifier(schema), sql.Identifier(schema), sql.SQL(update_action))
+    )
+
+    with pytest.raises(UnsupportedRelation, match="foreign_key_action_unsupported"):
+        await inspect_table(target, schema, "fk_parent")
+
+
+@pytest.mark.asyncio
+async def test_catalog_allows_restrictive_foreign_key_actions(databases):
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_parent "
+            "(id uuid PRIMARY KEY, external_key text UNIQUE)"
+        ).format(sql.Identifier(schema))
+    )
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_child "
+            "(id uuid PRIMARY KEY, parent_key text, "
+            "CONSTRAINT fk_child_parent FOREIGN KEY (parent_key) "
+            "REFERENCES {}.fk_parent(external_key) ON UPDATE NO ACTION ON DELETE RESTRICT)"
+        ).format(sql.Identifier(schema), sql.Identifier(schema))
+    )
+
+    meta = await inspect_table(target, schema, "fk_parent")
+    assert meta.primary_key == "id"
+
+
 @pytest.mark.asyncio
 async def test_catalog_rejects_unsupported_primary_key_types(databases):
     target, _store, schema, _writer_role = databases
