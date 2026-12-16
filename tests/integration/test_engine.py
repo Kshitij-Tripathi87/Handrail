@@ -20,6 +20,7 @@ from handrail.core.policy import TablePolicy
 from handrail.pg.catalog import UnsupportedRelation, inspect_table
 from handrail.pg.executor import ExecutionBlocked, ExecutionConflict, apply_update, undo_update
 from handrail.pg.preview import ProposalBlocked, preview_update
+from handrail.store.repository import proposal_request_digest
 from handrail.pg.reconcile import reconcile_intent
 
 
@@ -109,9 +110,9 @@ async def _journal_proposal(store: AsyncConnection, proposal_id, proposal, previ
     await store.execute(
         """INSERT INTO proposals
            (id,state,agent_id,requester,idempotency_key,target_schema,target_table,set_values,
-            where_eq,reason,ticket_ref,schema_fp,policy_version,diff_digest,expires_at)
+            where_eq,reason,ticket_ref,schema_fp,policy_version,diff_digest,request_digest,expires_at)
            VALUES (%s,'approved','agent-test','support-test',%s,%s,'widgets',
-                   %s,%s,%s,%s,%s,%s,%s,now()+interval '1 day')""",
+                   %s,%s,%s,%s,%s,%s,%s,%s,now()+interval '1 day')""",
         (
             proposal_id,
             proposal.idempotency_key,
@@ -123,6 +124,13 @@ async def _journal_proposal(store: AsyncConnection, proposal_id, proposal, previ
             preview.schema_fp,
             preview.policy_version,
             preview.diff_digest,
+            proposal_request_digest(
+                table=proposal.table,
+                set_values=proposal.set_values,
+                where_eq=proposal.where_eq,
+                reason=proposal.reason,
+                ticket_ref=proposal.ticket_ref,
+            ),
         ),
     )
     for approver in ("U_APPROVER_A", "U_APPROVER_B"):
