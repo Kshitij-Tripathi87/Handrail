@@ -221,6 +221,8 @@ async def preview_update(
                 )
                 for pk in sorted(before_by_pk, key=str)
             )
+            if all(snapshot.before == snapshot.after for snapshot in snapshots):
+                raise ProposalBlocked(("no_change",))
             digest = preview_digest(proposal.table, meta.primary_key, snapshots)
             preview = Preview(
                 table=proposal.table,

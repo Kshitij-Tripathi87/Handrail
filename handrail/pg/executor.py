@@ -502,6 +502,8 @@ async def undo_update(
             for column, previous in snapshot.before.items()
             if snapshot.after.get(column) != previous
         }
+        if not touched:
+            raise ExecutionBlocked("nothing_to_undo")
         conflicts = [
             (pk, column)
             for pk, row in current.items()

@@ -507,3 +507,60 @@ async def test_predicate_uses_the_index_not_a_sequential_scan(databases):
     null_proposal = proposal.model_copy(update={"where_eq": {"note": None}})
     where, args = await _predicate(target, null_proposal, meta)
     assert args == [] and "IS NULL" in where.as_string(target)
+
+
+@pytest.mark.asyncio
+async def test_noop_proposal_is_blocked_before_approval(databases):
+    target, _store, schema, writer_role = databases
+    await _seed(target, [(uuid4(), "open", 3, "support")])
+    proposal = ProposalInput(
+        table=f"{schema}.widgets",
+        set_values={"status": "open"},
+        where_eq={"note": "support"},
+        reason="already correct",
+        ticket_ref="T-2",
+        idempotency_key=uuid4().hex,
+    )
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+    with pytest.raises(ProposalBlocked) as blocked:
+        await preview_update(
+            target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+        )
+    assert blocked.value.reasons == ("no_change",)
+    await target.rollback()
+
+
+@pytest.mark.asyncio
+async def test_apply_conflicts_when_a_non_predicate_column_changes(databases):
+    target, store, schema, writer_role = databases
+    row_id = uuid4()
+    await _seed(target, [(row_id, "open", 3, "a")])
+    proposal = _proposal(schema)
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+    preview, _ = await preview_update(
+        target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+    )
+    await target.commit()
+    proposal_id = uuid4()
+    await _journal_proposal(store, proposal_id, proposal, preview)
+
+    await target.execute("UPDATE widgets SET quantity=99 WHERE id=%s", (row_id,))
+    await target.commit()
+    with pytest.raises(ExecutionConflict) as conflict:
+        await apply_update(
+            target,
+            store,
+            proposal_id,
+            proposal,
+            preview,
+            table_policy=policy,
+            approved_digest=preview.diff_digest,
+            policy_version="p1",
+            allowed_approver_ids=("U_APPROVER_A", "U_APPROVER_B"),
+            max_rows=10,
+            writer_role=writer_role,
+        )
+    assert conflict.value.reasons == (f"row_changed:{row_id}",)
+    cur = await target.execute("SELECT status,quantity FROM widgets WHERE id=%s", (row_id,))
+    assert await cur.fetchone() == ("open", 99)
+    await target.commit()
