@@ -36,7 +36,7 @@ that planned changes below are already implemented.
 | D-01 | Keep one-table, bounded, typed equality `UPDATE` proposals as the MVP boundary. | Retain the current allowlists, stable single-column primary key, indexed predicates, and configured row limit (current hard maximum: 25). Existing equality terms can already be combined with AND. Broader predicates require customer evidence. |
 | D-02 | Default to two distinct authorized approvers. Allow a configurable threshold with one independent human approver as the minimum. | Two is currently enforced in configuration, repository transitions, executor checks, and Slack copy. Configuration of the threshold is planned; changing only one layer is insufficient. Four-eyes means the requester cannot approve their own proposal, including in one-approver mode. |
 | D-03 | Conflict if the matching set changes after preview, including newly matching phantom rows. | Keep the existing predicate-set revalidation. Add an explicit phantom-row integration test. A conflict requires a new preview and approvals. |
-| D-04 | Support PostgreSQL 16 and 17; qualify older versions separately. | The qualification run `49958334761` passed both matrix jobs with zero skips, including the old-executor regression check. `doctor` and server preflight now require 16 or later and the function. PostgreSQL 13/15 remain unqualified. |
+| D-04 | Support PostgreSQL 16 and 17; qualify older versions separately. | The qualification run `49975726555` passed both matrix jobs with zero skips, including the old-executor regression check. `doctor` and server preflight now require 16 or later and the function. PostgreSQL 13/15 remain unqualified. |
 | D-05 | Add agent cancellation for proposals that have not begun execution. | `cancel_proposal` is planned. Define ownership, eligible states, idempotent retries, and a race-safe transition against approval/execution. Cancellation must never undo a committed write or bypass approval. |
 | D-06 | Keep undo human-only and add an operator CLI fallback. | Slack undo exists; the CLI fallback is planned. It must retain actor identity, expiry, conflict checks, and audit evidence. No agent undo tool. |
 | D-07 | Retain the separate sidecar architecture for this qualification cycle. | Preserve intent-before-target-commit and reconciliation. Do not describe the two databases as atomic. Unknown outcomes must stop automatic replay; durable operator-hold behavior needs evidence. |
@@ -56,9 +56,9 @@ that planned changes below are already implemented.
 - The index fix is committed as `17903ae` on `fix/index-usable-predicates`;
   `9503445` added the first required-integration CI workflow. Branch merge is
   pending G0 and the old-executor negative control.
-- G0 is evidenced by [workflow run 49958334761](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761)
-  on commit `4382943`: the [PostgreSQL 16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761/job/153987054263)
-  and [PostgreSQL 17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761/job/153987054759)
+- G0 is evidenced by [workflow run 49975726555](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555)
+  on commit `15f9e52`: the [PostgreSQL 16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559546)
+  and [PostgreSQL 17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559245)
   both passed the full suite with the required integration DSNs, zero skipped
   tests, and a successful old-executor negative control. The retained artifacts
   contain the JUnit and regression reports. This closes the database-version and
@@ -80,7 +80,7 @@ scenario names identify acceptance work, not files that already exist.
 
 | ID | Requirement / gate | Existing evidence | Acceptance evidence still required |
 | --- | --- | --- | --- |
-| R-01 / G0 | Supported database qualification with zero skips. | [CI workflow](../.github/workflows/tests.yml); required-DSN fixture in [integration tests](../tests/integration/test_engine.py); [qualification run 49958334761](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761). | **Passed for PostgreSQL 16 and 17** on `4382943`; [16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761/job/153987054263) and [17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49958334761/job/153987054759) reported success and the zero-skip step passed. |
+| R-01 / G0 | Supported database qualification with zero skips. | [CI workflow](../.github/workflows/tests.yml); required-DSN fixture in [integration tests](../tests/integration/test_engine.py); [qualification run 49975726555](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555). | **Passed for PostgreSQL 16 and 17** on `15f9e52`; [16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559546) and [17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559245) reported success and the zero-skip step passed. |
 | R-02 / G0 | Equality predicates can use the configured index. | `test_predicate_uses_the_index_not_a_sequential_scan` in [integration tests](../tests/integration/test_engine.py), including a NULL predicate case. | **Passed on PostgreSQL 16 and 17** with the fixed executor. The CI negative-control step restored `b1090bd`, observed the expected assertion containing `Seq Scan`, and restored the fixed executor before the full suite. |
 | R-03 / G1 | Bounded updates cannot bypass identifiers, policy, row limits, or primary-key protection. | `test_proposal_rejects_unqualified_and_injected_identifiers`, `test_policy_fails_closed_and_applies_blast_radius_and_catalog_rules` in [core tests](../tests/unit/test_core.py); `test_primary_key_cannot_be_mutated_even_if_allowlisted` in [integration tests](../tests/integration/test_engine.py). | Retain passing unit and database runs; exercise rejection through the demo client as well. |
 | R-04 / G1 | Preview does not mutate data; approved apply uses the previewed state. | `test_preview_apply_and_undo_are_database_backed` and `test_apply_conflicts_if_any_row_changes_during_approval` in [integration tests](../tests/integration/test_engine.py). | Add named phantom-row coverage and record the live `DEMO-STALE` scenario. |
@@ -111,7 +111,7 @@ their absence does not justify marking a gate passed.
 
 1. Push the feature branch and obtain passing PostgreSQL 16 and 17 jobs with zero
    skips. Run the old-executor negative control described below. **Completed for
-   `4382943` in workflow run `49958334761`.** Merge only when both the normal
+   `15f9e52` in workflow run `49975726555`.** Merge only when both the normal
    suite and negative control have retained evidence. A commit protects work; it
    does not claim verification.
 2. Add the database-backed 200-case property test and the two R-07 mutation
