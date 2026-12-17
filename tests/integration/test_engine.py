@@ -564,3 +564,60 @@ async def test_apply_conflicts_when_a_non_predicate_column_changes(databases):
     cur = await target.execute("SELECT status,quantity FROM widgets WHERE id=%s", (row_id,))
     assert await cur.fetchone() == ("open", 99)
     await target.commit()
+
+
+@pytest.mark.asyncio
+async def test_undo_rejects_an_unexpected_restored_image(databases, monkeypatch):
+    target, store, schema, writer_role = databases
+    row_id = uuid4()
+    await _seed(target, [(row_id, "open", 3, "a")])
+    proposal = _proposal(schema)
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+    preview, _ = await preview_update(
+        target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+    )
+    await target.commit()
+    proposal_id = uuid4()
+    await _journal_proposal(store, proposal_id, proposal, preview)
+    await apply_update(
+        target,
+        store,
+        proposal_id,
+        proposal,
+        preview,
+        table_policy=policy,
+        approved_digest=preview.diff_digest,
+        policy_version="p1",
+        allowed_approver_ids=("U_APPROVER_A", "U_APPROVER_B"),
+        max_rows=10,
+        writer_role=writer_role,
+    )
+    await target.commit()
+    await store.execute("UPDATE proposals SET state='undo_requested' WHERE id=%s", (proposal_id,))
+    await store.commit()
+
+    from handrail.pg import executor as executor_module
+
+    original_update = executor_module._update_values_by_pk
+
+    async def corrupt_returned_image(*args, **kwargs):
+        restored = await original_update(*args, **kwargs)
+        restored[0] = {**restored[0], "quantity": restored[0]["quantity"] + 1}
+        return restored
+
+    monkeypatch.setattr(executor_module, "_update_values_by_pk", corrupt_returned_image)
+    with pytest.raises(ExecutionConflict, match="undo_after_image_differs"):
+        await undo_update(
+            target,
+            store,
+            proposal_id,
+            proposal,
+            preview,
+            table_policy=policy,
+            requested_by_human="U_HUMAN_REVIEWER",
+            policy_version="p1",
+            writer_role=writer_role,
+        )
+    current = await target.execute("SELECT status,quantity FROM widgets WHERE id=%s", (row_id,))
+    assert await current.fetchone() == ("closed", 0)
+    await target.commit()

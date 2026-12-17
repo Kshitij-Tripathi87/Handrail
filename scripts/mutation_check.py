@@ -35,9 +35,9 @@ MUTANTS = (
     ),
     Mutant(
         "MUT-UNDO",
-        "        if conflicts:\n            detail = tuple(f\"undo_conflict:{pk}:{column}\" for pk, column in conflicts)\n            raise ExecutionConflict(detail)\n",
-        "        if False:\n            detail = tuple(f\"undo_conflict:{pk}:{column}\" for pk, column in conflicts)\n            raise ExecutionConflict(detail)\n",
-        "tests/integration/test_engine.py::test_undo_conflict_is_all_or_nothing",
+        "            if row_digest(restored_image) != row_digest(expected_restored):\n",
+        "            if False:\n",
+        "tests/integration/test_engine.py::test_undo_rejects_an_unexpected_restored_image",
     ),
 )
 
