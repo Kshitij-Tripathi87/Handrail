@@ -89,9 +89,10 @@ async def _predicate(
     schema, relation = proposal.table.split(".", 1)
     for name in sorted(proposal.where_eq):
         cast = await _column_cast(conn, schema, relation, name)
-        expressions.append(
-            sql.SQL("{} IS NOT DISTINCT FROM %s::{}").format(sql.Identifier(name), cast)
-        )
+        if proposal.where_eq[name] is None:
+            expressions.append(sql.SQL("{} IS NULL").format(sql.Identifier(name)))
+            continue
+        expressions.append(sql.SQL("{} = %s::{}").format(sql.Identifier(name), cast))
         args.append(_type_value(proposal.where_eq[name], table.columns[name].type_name))
     return sql.SQL(" AND ").join(expressions), args
 

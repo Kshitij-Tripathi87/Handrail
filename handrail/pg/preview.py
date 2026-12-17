@@ -161,9 +161,10 @@ async def preview_update(
             where_args: list[Any] = []
             for name in sorted(proposal.where_eq):
                 cast = await _column_cast(conn, schema, table, name)
-                predicates.append(
-                    sql.SQL("{} IS NOT DISTINCT FROM %s::{}").format(sql.Identifier(name), cast)
-                )
+                if proposal.where_eq[name] is None:
+                    predicates.append(sql.SQL("{} IS NULL").format(sql.Identifier(name)))
+                    continue
+                predicates.append(sql.SQL("{} = %s::{}").format(sql.Identifier(name), cast))
                 where_args.append(
                     _type_value(proposal.where_eq[name], meta.columns[name].type_name)
                 )

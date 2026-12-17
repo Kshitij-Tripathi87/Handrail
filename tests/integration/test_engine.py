@@ -29,10 +29,21 @@ async def databases():
     target_dsn = os.environ.get("HANDRAIL_TEST_TARGET_DSN")
     store_dsn = os.environ.get("HANDRAIL_TEST_STORE_DSN")
     if not target_dsn or not store_dsn:
-        pytest.skip(
-            "Set HANDRAIL_TEST_TARGET_DSN and HANDRAIL_TEST_STORE_DSN "
-            "for PostgreSQL integration tests"
-        )
+        missing = [
+            name
+            for name, value in (
+                ("HANDRAIL_TEST_TARGET_DSN", target_dsn),
+                ("HANDRAIL_TEST_STORE_DSN", store_dsn),
+            )
+            if not value
+        ]
+        reason = f"Set {' and '.join(missing)} for PostgreSQL integration tests"
+        if os.environ.get("HANDRAIL_REQUIRE_INTEGRATION") == "1":
+            pytest.fail(
+                f"HANDRAIL_REQUIRE_INTEGRATION=1 but {reason}",
+                pytrace=False,
+            )
+        pytest.skip(reason)
 
     suffix = uuid4().hex[:12]
     target_schema = f"hr_target_{suffix}"
@@ -53,7 +64,6 @@ async def databases():
                    note text
                )"""
         )
-        await target.execute("CREATE INDEX widgets_status_idx ON widgets(status)")
         await target.execute("CREATE INDEX widgets_note_idx ON widgets(note)")
         await target.commit()
 
@@ -198,8 +208,8 @@ async def test_preview_apply_and_undo_are_database_backed(databases):
         policy_version="p1",
         writer_role=writer_role,
     )
-    cur = await target.execute("SELECT status,quantity FROM widgets ORDER BY id")
-    assert await cur.fetchall() == [("open", 3), ("open", 4)]
+    cur = await target.execute("SELECT status,quantity FROM widgets ORDER BY quantity")
+    assert await cur.fetchall() == [("open", 3), ("open", 4)]  # ids are random UUIDs
     await target.commit()
 
 
@@ -514,3 +524,38 @@ async def test_expired_proposal_cannot_apply(databases):
     current = await target.execute("SELECT status,quantity FROM widgets")
     assert await current.fetchall() == [("open", 3)]
     await target.commit()
+
+
+@pytest.mark.asyncio
+async def test_predicate_uses_the_index_not_a_sequential_scan(databases):
+    """Regression: `IS NOT DISTINCT FROM` cannot use a btree index, which silently defeated
+    the indexed-predicate policy (and under SERIALIZABLE widens predicate locks to the table)."""
+    from handrail.pg.executor import _predicate
+
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        "INSERT INTO widgets(id,status,quantity,note) "
+        "SELECT gen_random_uuid(), 'open', g, 'n' || g FROM generate_series(1, 30000) g"
+    )
+    await target.execute("ANALYZE widgets")
+    await target.commit()
+    meta = await inspect_table(target, schema, "widgets")
+    proposal = ProposalInput(
+        table=f"{schema}.widgets",
+        set_values={"quantity": 1},
+        where_eq={"note": "n42"},
+        reason="index probe",
+        ticket_ref="T-1",
+        idempotency_key=uuid4().hex,
+    )
+    where, args = await _predicate(target, proposal, meta)
+    cur = await target.execute(
+        sql.SQL("EXPLAIN SELECT id FROM widgets WHERE {}").format(where), args
+    )
+    plan = "\n".join(r[0] for r in await cur.fetchall())
+    await target.commit()
+    assert "Seq Scan" not in plan, plan
+    # NULL predicates are still supported
+    null_proposal = proposal.model_copy(update={"where_eq": {"note": None}})
+    where, args = await _predicate(target, null_proposal, meta)
+    assert args == [] and "IS NULL" in where.as_string(target)
