@@ -6,7 +6,7 @@ records earlier verification and differences from the planning documents.
 
 Handrail creates bounded PostgreSQL `UPDATE` proposals for operational agents. It resolves and previews the exact affected rows, stores encrypted snapshots in a separate sidecar PostgreSQL database, obtains two approvals from distinct configured Slack users, then locks and revalidates the frozen rows before applying. A human can request a conditional, all-or-nothing undo from Slack.
 
-The agent can propose and read within allowlists. It has no approval, commit, or undo MCP tool. The database write gate starts disabled. `writes_enabled` in configuration and the sidecar kill switch must both permit execution.
+The agent can propose, read, poll, and cancel its own eligible proposals within the allowlists. It has no approval, commit, or undo MCP tool. The database write gate starts disabled. `writes_enabled` in configuration and the sidecar kill switch must both permit execution.
 
 ## Current boundary
 
@@ -38,7 +38,7 @@ The migration account owns sidecar metadata. The runtime sidecar account should 
 
 `uv run handrail --config handrail.yaml serve --transport http` starts the private Streamable HTTP MCP endpoint, Slack Socket Mode, and the background worker in one process. Bind it to a private interface, add the internal DNS name to `mcp.allowed_hosts`, and terminate TLS at a trusted ingress or service mesh. The HTTP endpoint requires a per-agent bearer token. For a developer workstation, use `serve --transport stdio` and set `HANDRAIL_AGENT_NAME` to one configured agent. Stdio is a local development mode.
 
-MCP tools are `describe_tables`, `read_rows`, `propose_update`, and `get_proposal`. Approvals and undo are interactive Slack actions bound to a signed proposal digest and checked against the workspace and configured user IDs. Two different approvers are required for apply.
+MCP tools are `describe_tables`, `read_rows`, `propose_update`, `get_proposal`, and `cancel_proposal`. Cancellation is limited to the proposing agent's pre-execution states and is race-safe against approval and worker execution. Approvals and undo are interactive Slack actions bound to a signed proposal digest and checked against the workspace and configured user IDs. Two different approvers are required for apply.
 
 Useful operator commands:
 

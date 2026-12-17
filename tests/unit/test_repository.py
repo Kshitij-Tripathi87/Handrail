@@ -39,6 +39,23 @@ class FakeConnection:
         return Cursor()
 
 
+class CancelConnection(FakeConnection):
+    def __init__(self, row, *, updated=True):
+        super().__init__(row=row)
+        self.updated = updated
+
+    async def execute(self, query, params=None):
+        query = " ".join(query.split())
+        self.calls.append((query, params))
+        if query.startswith("SELECT state,agent_id FROM proposals"):
+            return Cursor(self.row)
+        if query.startswith("UPDATE proposals SET state='cancelled'"):
+            return Cursor(("cancelled",) if self.updated else None)
+        if query.startswith("SELECT hash FROM events"):
+            return Cursor(None)
+        return Cursor()
+
+
 class Cipher:
     pass
 
@@ -110,3 +127,32 @@ def test_terminal_transition_does_not_append_event_if_state_already_changed():
 
     asyncio.run(run())
     assert not any(call[0].startswith("INSERT INTO events") for call in conn.calls)
+
+
+def test_agent_can_cancel_own_waiting_proposal_and_replay_is_idempotent():
+    proposal_id = uuid4()
+    conn = CancelConnection(("awaiting_approval", "agent-1"))
+    store = ProposalStore(conn, Cipher())
+
+    async def run():
+        assert await store.cancel_agent_proposal(proposal_id, "agent-1") == "cancelled"
+        conn.row = ("cancelled", "agent-1")
+        assert await store.cancel_agent_proposal(proposal_id, "agent-1") == "cancelled"
+
+    asyncio.run(run())
+    assert any(call[0].startswith("INSERT INTO events") for call in conn.calls)
+
+
+def test_agent_cannot_cancel_another_agent_or_executing_proposal():
+    proposal_id = uuid4()
+    async def run():
+        with pytest.raises(LookupError, match="proposal_not_found"):
+            await ProposalStore(CancelConnection(("awaiting_approval", "agent-2")), Cipher()).cancel_agent_proposal(
+                proposal_id, "agent-1"
+            )
+        with pytest.raises(ValueError, match="proposal_not_cancellable"):
+            await ProposalStore(CancelConnection(("executing", "agent-1")), Cipher()).cancel_agent_proposal(
+                proposal_id, "agent-1"
+            )
+
+    asyncio.run(run())

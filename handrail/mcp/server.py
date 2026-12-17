@@ -18,6 +18,7 @@ _agent_principal: ContextVar[str | None] = ContextVar("handrail_agent_principal"
 class ToolBackend(Protocol):
     async def propose(self, proposal: ProposalInput, agent_id: str) -> dict[str, Any]: ...
     async def get_proposal(self, proposal_id: UUID, agent_id: str) -> dict[str, Any]: ...
+    async def cancel_proposal(self, proposal_id: UUID, agent_id: str) -> dict[str, Any]: ...
     async def describe_tables(self) -> list[dict[str, Any]]: ...
     async def read_rows(
         self, table: str, where_eq: dict[str, Any], columns: list[str] | None, limit: int
@@ -117,5 +118,17 @@ def create_server(config: HandrailConfig, backend: ToolBackend) -> MCPServer:
         if not agent:
             raise PermissionError("authenticated_agent_required")
         return await backend.get_proposal(UUID(proposal_id), agent)
+
+    @server.tool(
+        description=(
+            "Cancel your own proposal before execution begins. Cancellation is race-safe "
+            "against approval and worker execution and cannot undo a committed update."
+        )
+    )
+    async def cancel_proposal(proposal_id: str) -> dict[str, Any]:
+        agent = _agent_principal.get()
+        if not agent:
+            raise PermissionError("authenticated_agent_required")
+        return await backend.cancel_proposal(UUID(proposal_id), agent)
 
     return server

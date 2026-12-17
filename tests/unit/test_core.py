@@ -148,6 +148,8 @@ def test_state_machine_rejects_agent_approval_bypass_path():
         transition(ProposalState.PROPOSED, ProposalState.APPROVED)
     with pytest.raises(InvalidTransition):
         transition(ProposalState.APPLIED, ProposalState.EXECUTING)
+    assert transition(ProposalState.AWAITING_APPROVAL, ProposalState.CANCELLED) is ProposalState.CANCELLED
+    assert transition(ProposalState.APPROVED, ProposalState.CANCELLED) is ProposalState.CANCELLED
 
 
 def test_config_requires_four_eyes_and_limits_to_v1_maximum():

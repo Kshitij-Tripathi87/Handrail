@@ -267,7 +267,7 @@ class HandrailWorker:
                 channel, ts = self.config.slack.channel_id, str(response["ts"])
             elif kind in {
                 "applied_message", "undone_message", "conflict_message",
-                "undo_conflict_message", "rejected_message", "expired_message"
+                "undo_conflict_message", "rejected_message", "expired_message", "cancelled_message"
             }:
                 if not message or not message[0] or not message[1]:
                     raise RuntimeError("approval_message_reference_missing")
@@ -301,6 +301,9 @@ class HandrailWorker:
                     action_blocks = []
                 elif kind == "expired_message":
                     state_text = "*Expired* · This preview is no longer eligible for approval. Submit a fresh proposal to review current data."
+                    action_blocks = []
+                elif kind == "cancelled_message":
+                    state_text = "*Cancelled* · The proposing agent cancelled this proposal before execution began."
                     action_blocks = []
                 else:
                     state_text = "*Conflict* · Handrail did not apply the requested update. Submit a fresh proposal after reviewing the current rows."

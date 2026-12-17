@@ -249,6 +249,14 @@ class HandrailBackend:
                     proposal_id, agent_id
                 )
 
+    async def cancel_proposal(self, proposal_id: UUID, agent_id: str) -> dict[str, Any]:
+        async with await AsyncConnection.connect(self.store_dsn) as conn:
+            async with conn.transaction():
+                state = await ProposalStore(conn, self.cipher).cancel_agent_proposal(
+                    proposal_id, agent_id
+                )
+                return {"proposal_id": str(proposal_id), "state": state}
+
     async def decide(
         self, proposal_id: UUID, human_id: str, preview_digest: str, decision: str, action_id: str
     ) -> str:

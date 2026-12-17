@@ -3,7 +3,7 @@ CREATE TABLE proposals (
     version integer NOT NULL DEFAULT 1,
     state text NOT NULL CHECK (state IN (
         'proposed','previewed','awaiting_approval','approved','rejected','executing',
-        'applied','conflicted','failed','expired','undo_requested','undone','undo_conflicted'
+        'applied','conflicted','failed','expired','undo_requested','undone','undo_conflicted','cancelled'
     )),
     agent_id text NOT NULL,
     requester text NOT NULL,

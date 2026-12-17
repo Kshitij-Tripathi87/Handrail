@@ -23,6 +23,9 @@ class Backend:
     async def get_proposal(self, proposal_id, agent_id):
         return {"proposal_id": str(proposal_id)}
 
+    async def cancel_proposal(self, proposal_id, agent_id):
+        return {"proposal_id": str(proposal_id), "state": "cancelled"}
+
     async def describe_tables(self):
         return []
 
@@ -44,7 +47,7 @@ def test_mcp_exposes_only_proposal_and_read_tools():
     server = create_server(config(), Backend())
     tools = asyncio.run(server.list_tools())
     names = {tool.name for tool in tools}
-    assert names == {"describe_tables", "read_rows", "propose_update", "get_proposal"}
+    assert names == {"describe_tables", "read_rows", "propose_update", "get_proposal", "cancel_proposal"}
     assert not {"approve_proposal", "reject_proposal", "undo", "commit"} & names
 
 

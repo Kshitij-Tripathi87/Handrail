@@ -17,10 +17,12 @@ from psycopg.types.json import Jsonb
 
 from handrail.core.models import ProposalInput
 from handrail.core.policy import TablePolicy
+from handrail.crypto.envelope import LocalKeyProvider
 from handrail.pg.catalog import UnsupportedRelation, inspect_table
 from handrail.pg.executor import ExecutionBlocked, ExecutionConflict, apply_update, undo_update
 from handrail.pg.preview import ProposalBlocked, preview_update
 from handrail.pg.reconcile import reconcile_intent
+from handrail.store.repository import ProposalStore
 
 
 @pytest_asyncio.fixture
@@ -528,6 +530,45 @@ async def test_noop_proposal_is_blocked_before_approval(databases):
         )
     assert blocked.value.reasons == ("no_change",)
     await target.rollback()
+
+
+@pytest.mark.asyncio
+async def test_agent_cancellation_is_owned_and_race_safe(databases):
+    target, store, schema, writer_role = databases
+    row_id = uuid4()
+    await _seed(target, [(row_id, "open", 3, "a")])
+    proposal = _proposal(schema)
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+    preview, _ = await preview_update(
+        target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+    )
+    await target.commit()
+    proposal_id = uuid4()
+    await _journal_proposal(store, proposal_id, proposal, preview)
+    await store.execute("UPDATE proposals SET state='awaiting_approval' WHERE id=%s", (proposal_id,))
+    await store.commit()
+
+    cancelled = await ProposalStore(store, LocalKeyProvider(b"c" * 32)).cancel_agent_proposal(
+        proposal_id, "agent-test"
+    )
+    assert cancelled == "cancelled"
+    await store.commit()
+    current = await store.execute("SELECT state FROM proposals WHERE id=%s", (proposal_id,))
+    assert (await current.fetchone())[0] == "cancelled"
+
+    with pytest.raises(LookupError, match="proposal_not_found"):
+        await ProposalStore(store, LocalKeyProvider(b"c" * 32)).cancel_agent_proposal(
+            proposal_id, "different-agent"
+        )
+    await store.rollback()
+
+    await store.execute("UPDATE proposals SET state='executing' WHERE id=%s", (proposal_id,))
+    await store.commit()
+    with pytest.raises(ValueError, match="proposal_not_cancellable"):
+        await ProposalStore(store, LocalKeyProvider(b"c" * 32)).cancel_agent_proposal(
+            proposal_id, "agent-test"
+        )
+    await store.rollback()
 
 
 @pytest.mark.asyncio

@@ -250,6 +250,32 @@ class ProposalStore:
             "expires_at": row[6].isoformat(),
         }
 
+    async def cancel_agent_proposal(self, proposal_id: UUID, agent_id: str) -> str:
+        """Cancel an agent-owned proposal before the worker claims execution."""
+        cur = await self.conn.execute(
+            "SELECT state,agent_id FROM proposals WHERE id=%s FOR UPDATE", (proposal_id,)
+        )
+        row = await cur.fetchone()
+        if not row or row[1] != agent_id:
+            raise LookupError("proposal_not_found")
+        state = str(row[0])
+        if state == "cancelled":
+            return state
+        eligible = ["proposed", "previewed", "awaiting_approval", "approved"]
+        if state not in eligible:
+            raise ValueError("proposal_not_cancellable")
+        changed = await self.conn.execute(
+            """UPDATE proposals SET state='cancelled',version=version+1
+               WHERE id=%s AND agent_id=%s AND state=ANY(%s) RETURNING state""",
+            (proposal_id, agent_id, eligible),
+        )
+        updated = await changed.fetchone()
+        if not updated:
+            raise ValueError("proposal_not_cancellable")
+        await self.append_event(proposal_id, "proposal.cancelled", {"agent_id": agent_id})
+        await self.enqueue_notification(proposal_id, "cancelled_message")
+        return str(updated[0])
+
     async def find_idempotent(
         self, agent_id: str, idempotency_key: str, request_digest: str
     ) -> dict[str, Any] | None:
@@ -340,7 +366,7 @@ class ProposalStore:
     async def ensure_terminal_notifications(self) -> None:
         await self.conn.execute(
             """INSERT INTO outbox(proposal_id,kind)
-                 SELECT p.id, CASE WHEN p.state IN ('applied','undone','rejected','expired')
+                 SELECT p.id, CASE WHEN p.state IN ('applied','undone','rejected','expired','cancelled')
                                    THEN p.state || '_message'
                                    WHEN p.state='undo_conflicted' OR
                                         (p.state='failed' AND EXISTS (
@@ -350,10 +376,10 @@ class ProposalStore:
                                      THEN 'undo_conflict_message'
                                    ELSE 'conflict_message' END
                    FROM proposals p
-                  WHERE p.state IN ('applied','undone','conflicted','failed','undo_conflicted','rejected','expired')
+                  WHERE p.state IN ('applied','undone','conflicted','failed','undo_conflicted','rejected','expired','cancelled')
                     AND NOT EXISTS (
                       SELECT 1 FROM outbox o WHERE o.proposal_id=p.id
-                       AND o.kind=CASE WHEN p.state IN ('applied','undone','rejected','expired')
+                       AND o.kind=CASE WHEN p.state IN ('applied','undone','rejected','expired','cancelled')
                                        THEN p.state || '_message'
                                        WHEN p.state='undo_conflicted' OR
                                             (p.state='failed' AND EXISTS (

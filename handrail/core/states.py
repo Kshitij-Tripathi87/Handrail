@@ -19,17 +19,32 @@ class ProposalState(StrEnum):
     UNDO_REQUESTED = "undo_requested"
     UNDONE = "undone"
     UNDO_CONFLICTED = "undo_conflicted"
+    CANCELLED = "cancelled"
 
 
 TRANSITIONS: dict[ProposalState, frozenset[ProposalState]] = {
-    ProposalState.PROPOSED: frozenset({ProposalState.PREVIEWED, ProposalState.FAILED}),
+    ProposalState.PROPOSED: frozenset(
+        {ProposalState.PREVIEWED, ProposalState.CANCELLED, ProposalState.FAILED}
+    ),
     ProposalState.PREVIEWED: frozenset(
-        {ProposalState.AWAITING_APPROVAL, ProposalState.EXPIRED, ProposalState.FAILED}
+        {
+            ProposalState.AWAITING_APPROVAL,
+            ProposalState.CANCELLED,
+            ProposalState.EXPIRED,
+            ProposalState.FAILED,
+        }
     ),
     ProposalState.AWAITING_APPROVAL: frozenset(
-        {ProposalState.APPROVED, ProposalState.REJECTED, ProposalState.EXPIRED}
+        {
+            ProposalState.APPROVED,
+            ProposalState.CANCELLED,
+            ProposalState.REJECTED,
+            ProposalState.EXPIRED,
+        }
     ),
-    ProposalState.APPROVED: frozenset({ProposalState.EXECUTING, ProposalState.EXPIRED}),
+    ProposalState.APPROVED: frozenset(
+        {ProposalState.EXECUTING, ProposalState.CANCELLED, ProposalState.EXPIRED}
+    ),
     ProposalState.EXECUTING: frozenset(
         {ProposalState.APPLIED, ProposalState.CONFLICTED, ProposalState.FAILED}
     ),
@@ -43,6 +58,7 @@ TRANSITIONS: dict[ProposalState, frozenset[ProposalState]] = {
     ProposalState.EXPIRED: frozenset(),
     ProposalState.UNDONE: frozenset(),
     ProposalState.UNDO_CONFLICTED: frozenset(),
+    ProposalState.CANCELLED: frozenset(),
 }
 
 
