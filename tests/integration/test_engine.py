@@ -567,6 +567,47 @@ async def test_apply_conflicts_when_a_non_predicate_column_changes(databases):
 
 
 @pytest.mark.asyncio
+async def test_apply_conflicts_when_a_new_row_matches_after_preview(databases):
+    target, store, schema, writer_role = databases
+    first, phantom = uuid4(), uuid4()
+    await _seed(target, [(first, "open", 3, "support")])
+    proposal = _proposal(schema, predicate="support")
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+    preview, _ = await preview_update(
+        target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+    )
+    await target.commit()
+    proposal_id = uuid4()
+    await _journal_proposal(store, proposal_id, proposal, preview)
+
+    await target.execute(
+        "INSERT INTO widgets(id,status,quantity,note) VALUES (%s,'open',7,'support')",
+        (phantom,),
+    )
+    await target.commit()
+    with pytest.raises(ExecutionConflict, match="predicate_row_set_changed"):
+        await apply_update(
+            target,
+            store,
+            proposal_id,
+            proposal,
+            preview,
+            table_policy=policy,
+            approved_digest=preview.diff_digest,
+            policy_version="p1",
+            allowed_approver_ids=("U_APPROVER_A", "U_APPROVER_B"),
+            max_rows=10,
+            writer_role=writer_role,
+        )
+    current = await target.execute(
+        "SELECT status,quantity FROM widgets WHERE id IN (%s,%s) ORDER BY quantity",
+        (first, phantom),
+    )
+    assert await current.fetchall() == [("open", 3), ("open", 7)]
+    await target.commit()
+
+
+@pytest.mark.asyncio
 async def test_undo_rejects_an_unexpected_restored_image(databases, monkeypatch):
     target, store, schema, writer_role = databases
     row_id = uuid4()

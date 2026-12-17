@@ -92,6 +92,8 @@ jobs:
               raise SystemExit(f"{len(skipped)} skipped tests; qualification requires zero")
           print("Qualification report: 0 skipped tests")
           PY
+      - name: Run G1 mutation controls
+        run: uv run python scripts/mutation_check.py --report mutation-report.json
       - name: Retain qualification reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -100,3 +102,4 @@ jobs:
           path: |
             test-results.xml
             regression-results.xml
+            mutation-report.json

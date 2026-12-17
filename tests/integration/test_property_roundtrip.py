@@ -315,6 +315,4 @@ def test_apply_then_undo_restores_stored_values(
 
 @pytest.mark.usefixtures("schemas")
 def test_property_run_exercised_real_applies() -> None:
-    if OUTCOMES["applied"] == 0:
-        pytest.skip("property examples did not run")
-    assert OUTCOMES["applied"] >= MIN_EXAMPLES * 0.8
+    assert OUTCOMES["applied"] == MIN_EXAMPLES

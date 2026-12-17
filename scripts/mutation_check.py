@@ -64,8 +64,9 @@ def summary(output: str) -> str:
 
 def run_baseline(label: str, results: list[dict[str, object]]) -> bool:
     code, output = pytest_run("tests/integration")
-    ok = code == 0 and "skipped" not in summary(output) and "error" not in summary(output)
-    results.append({"name": label, "ok": ok, "summary": summary(output)})
+    result_summary = summary(output)
+    ok = code == 0 and not re.search(r"\b(?:skipped|error|failed)\b", result_summary)
+    results.append({"name": label, "ok": ok, "summary": result_summary})
     return ok
 
 
