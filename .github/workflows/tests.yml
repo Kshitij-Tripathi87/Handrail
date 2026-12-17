@@ -32,6 +32,8 @@ jobs:
       HANDRAIL_TEST_STORE_DSN: postgresql://postgres:dev@localhost:5432/hr_store
       HANDRAIL_REQUIRE_INTEGRATION: "1"
     steps:
+      - name: Configure Git for the repository object format
+        run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
