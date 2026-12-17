@@ -35,7 +35,7 @@ that planned changes below are already implemented.
 | --- | --- | --- |
 | D-01 | Keep one-table, bounded, typed equality `UPDATE` proposals as the MVP boundary. | Retain the current allowlists, stable single-column primary key, indexed predicates, and configured row limit (current hard maximum: 25). Existing equality terms can already be combined with AND. Broader predicates require customer evidence. |
 | D-02 | Default to two distinct authorized approvers. Allow a configurable threshold with one independent human approver as the minimum. | Two is currently enforced in configuration, repository transitions, executor checks, and Slack copy. Configuration of the threshold is planned; changing only one layer is insufficient. Four-eyes means the requester cannot approve their own proposal, including in one-approver mode. |
-| D-03 | Conflict if the matching set changes after preview, including newly matching phantom rows. | Keep the existing predicate-set revalidation. Add an explicit phantom-row integration test. A conflict requires a new preview and approvals. |
+| D-03 | Conflict if the matching set changes after preview, including newly matching phantom rows. | Keep the existing predicate-set revalidation. The explicit phantom-row integration test is now present and passing. A conflict requires a new preview and approvals. |
 | D-04 | Support PostgreSQL 16 and 17; qualify older versions separately. | The qualification run `49975726555` passed both matrix jobs with zero skips, including the old-executor regression check. `doctor` and server preflight now require 16 or later and the function. PostgreSQL 13/15 remain unqualified. |
 | D-05 | Add agent cancellation for proposals that have not begun execution. | `cancel_proposal` is planned. Define ownership, eligible states, idempotent retries, and a race-safe transition against approval/execution. Cancellation must never undo a committed write or bypass approval. |
 | D-06 | Keep undo human-only and add an operator CLI fallback. | Slack undo exists; the CLI fallback is planned. It must retain actor identity, expiry, conflict checks, and audit evidence. No agent undo tool. |
@@ -45,9 +45,9 @@ that planned changes below are already implemented.
 
 ## Evidence status on 16 December
 
-- Local suite: **24 passed, 10 skipped** because disposable database DSNs were
-  absent. The ten skips include the index-plan regression. This is unit coverage,
-  not G0 completion.
+- Local suite: **24 passed, 16 skipped** because disposable database DSNs were
+  absent. The skips include the database-backed property and regression tests.
+  This is unit coverage, not database qualification.
 - `HANDRAIL_REQUIRE_INTEGRATION=1` converts missing DSNs into fixture errors.
   CI also checks the test report for zero skips and runs the old-executor
   negative control before restoring the fix and running the full suite. The
@@ -63,6 +63,13 @@ that planned changes below are already implemented.
   tests, and a successful old-executor negative control. The retained artifacts
   contain the JUnit and regression reports. This closes the database-version and
   index-regression gates for the candidate commit.
+- G1 database evidence is recorded by [workflow run 50028957611](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611)
+  on commit `0aa76ad`: the [PostgreSQL 16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611/job/154221409152)
+  and [PostgreSQL 17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611/job/154221409330)
+  passed the 40-test suite with zero skipped tests. The run also passed the
+  old-executor index negative control, the 200-case database-backed apply/Undo
+  property test, and the source-restoring R-07 mutation runner. The retained
+  artifacts include JUnit, regression, and mutation reports.
 - Live Slack, HTTP MCP end to end, real crash recovery, KMS wrapping/rotation,
   customer discovery, and a design-partner agreement remain unverified.
 
@@ -83,10 +90,10 @@ scenario names identify acceptance work, not files that already exist.
 | R-01 / G0 | Supported database qualification with zero skips. | [CI workflow](../.github/workflows/tests.yml); required-DSN fixture in [integration tests](../tests/integration/test_engine.py); [qualification run 49975726555](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555). | **Passed for PostgreSQL 16 and 17** on `15f9e52`; [16 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559546) and [17 job](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/49975726555/job/154044559245) reported success and the zero-skip step passed. |
 | R-02 / G0 | Equality predicates can use the configured index. | `test_predicate_uses_the_index_not_a_sequential_scan` in [integration tests](../tests/integration/test_engine.py), including a NULL predicate case. | **Passed on PostgreSQL 16 and 17** with the fixed executor. The CI negative-control step restored `b1090bd`, observed the expected assertion containing `Seq Scan`, and restored the fixed executor before the full suite. |
 | R-03 / G1 | Bounded updates cannot bypass identifiers, policy, row limits, or primary-key protection. | `test_proposal_rejects_unqualified_and_injected_identifiers`, `test_policy_fails_closed_and_applies_blast_radius_and_catalog_rules` in [core tests](../tests/unit/test_core.py); `test_primary_key_cannot_be_mutated_even_if_allowlisted` in [integration tests](../tests/integration/test_engine.py). | Retain passing unit and database runs; exercise rejection through the demo client as well. |
-| R-04 / G1 | Preview does not mutate data; approved apply uses the previewed state. | `test_preview_apply_and_undo_are_database_backed` and `test_apply_conflicts_if_any_row_changes_during_approval` in [integration tests](../tests/integration/test_engine.py). | Add named phantom-row coverage and record the live `DEMO-STALE` scenario. |
-| R-05 / G1 | Apply followed by undo restores the original database values when no relevant later edit occurs. | One fixed example in `test_preview_apply_and_undo_are_database_backed`. | A database-backed property test with **at least 200 generated cases**, covering allowed values, NULLs, multiple rows, and supported types. Compare actual stored values, not only returned snapshots. |
+| R-04 / G1 | Preview does not mutate data; approved apply uses the previewed state. | `test_preview_apply_and_undo_are_database_backed`, `test_apply_conflicts_if_any_row_changes_during_approval`, `test_apply_conflicts_when_a_non_predicate_column_changes`, and `test_apply_conflicts_when_a_new_row_matches_after_preview` in [integration tests](../tests/integration/test_engine.py). | **Database evidence passed on PostgreSQL 16 and 17** in [workflow run 50028957611](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611). The live `DEMO-STALE` scenario remains required. |
+| R-05 / G1 | Apply followed by undo restores the original database values when no relevant later edit occurs. | `test_apply_then_undo_restores_stored_values` in [property tests](../tests/integration/test_property_roundtrip.py) runs exactly 200 generated database-backed cases over enum, integer, bigint, boolean, numeric, timestamptz, UUID, text, NULLs, and multiple rows. It compares persisted PostgreSQL values before preview, after apply, and after Undo. | **Passed on PostgreSQL 16 and 17** in [workflow run 50028957611](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611); the final property guard requires all 200 cases to reach apply and Undo. |
 | R-06 / G1 | Undo is conditional and all-or-nothing while preserving unrelated edits. | `test_undo_conflict_is_all_or_nothing` and `test_undo_preserves_unrelated_edit` in [integration tests](../tests/integration/test_engine.py). | Include these invariants in generated cases and `DEMO-UNDO-CONFLICT`; a conflict changes no row. |
-| R-07 / G1 | Tests detect deliberate removal of safety checks. | No mutation runner or retained mutation results. | Proposed controls: `MUT-STALE` removes apply's pre-state comparison; `MUT-UNDO` removes undo's post-state comparison. Each mutant must make its named conflict assertion fail, rather than cause an unrelated import/setup failure. The clean implementation passes before and after. R-02 is a separate index mutation control. |
+| R-07 / G1 | Tests detect deliberate removal of safety checks. | `scripts/mutation_check.py` runs the clean integration suite before and after each deliberate source mutation and restores `handrail/pg/executor.py` in `finally`. `MUT-STALE` removes apply's pre-state comparison and targets `test_apply_conflicts_when_a_non_predicate_column_changes`; `MUT-UNDO` removes Undo's post-state comparison and targets `test_undo_rejects_an_unexpected_restored_image`. | **Passed on PostgreSQL 16 and 17** in [workflow run 50028957611](https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/50028957611). Both mutants were caught by their named assertions without setup errors, and the clean suite passed after restoration. R-02 remains a separate index mutation control. |
 | R-08 / G2 | Intent precedes target commit; recovery resolves known outcomes without a second apply. | `test_reconciler_marks_aborted_target_transaction` in [integration tests](../tests/integration/test_engine.py) covers one aborted apply. | Add committed and aborted apply/undo recovery, duplicate recovery, connection loss, worker death, and sidecar outage at every checkpoint described below. Run **50 complete fault-matrix iterations** without a wrong receipt, double apply, or lost committed result. |
 | R-09 / G2 | Unknown transaction outcomes require operator investigation and cannot replay automatically. | `UnknownTransactionOutcome` and reconciliation in [reconcile.py](../handrail/pg/reconcile.py); no dedicated persisted hold state is established by this test inventory. | Force unavailable transaction status; after restart prove the journal retains the unresolved intent, automatic execution is blocked, and an operator can identify the hold and follow its runbook. Define and test any durable state needed. |
 | R-10 / G2 | Audit verification detects stored tampering. | `handrail verify-audit` is implemented in [CLI](../handrail/cli.py); no tamper test. | `AUDIT-TAMPER`: change one byte of a stored event/hash and require a nonzero CLI exit identifying failure; an untouched chain verifies. This is tamper evidence, not protection from a database owner rewriting a chain. |
@@ -115,8 +122,10 @@ their absence does not justify marking a gate passed.
    suite and negative control have retained evidence. A commit protects work; it
    does not claim verification.
 2. Add the database-backed 200-case property test and the two R-07 mutation
-   checks. Record the seed/case count and the failing safety assertion for each
-   mutant; restore the source even if a check errors.
+   checks. **Completed on `0aa76ad` in workflow run `50028957611`** for
+   PostgreSQL 16 and 17: all 200 generated cases reached apply and Undo, both
+   named mutants failed on the intended safety assertion, and the executor
+   source was restored before the final clean run.
 3. Build fault injection around apply and undo: before intent, after durable
    intent but before target mutation, after mutation but before commit, during
    target commit/connection loss, after commit but before sidecar receipt, and
