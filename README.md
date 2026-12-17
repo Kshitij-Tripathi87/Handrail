@@ -1,7 +1,8 @@
 # Handrail v0.1
 
-See [the checkpoint status](docs/checkpoint.md) for verified checks, pilot gaps,
-and differences between the implementation and the planning documents.
+See [the MVP baseline and evidence plan](docs/mvp-baseline.md) for the scope,
+acceptance criteria, and remaining evidence. The [checkpoint status](docs/checkpoint.md)
+records earlier verification and differences from the planning documents.
 
 Handrail creates bounded PostgreSQL `UPDATE` proposals for operational agents. It resolves and previews the exact affected rows, stores encrypted snapshots in a separate sidecar PostgreSQL database, obtains two approvals from distinct configured Slack users, then locks and revalidates the frozen rows before applying. A human can request a conditional, all-or-nothing undo from Slack.
 
@@ -15,7 +16,7 @@ The sidecar is a separate database as requested in the implementation plan. Post
 
 ## Local setup
 
-1. Install Python 3.12, `uv`, and PostgreSQL 17 or later. `pg_xact_status(xid8)` is required for recovery.
+1. Install Python 3.12, `uv`, and PostgreSQL 16 or later. `pg_xact_status(xid8)` is required for recovery.
    For the included local Docker Compose databases, set `HANDRAIL_DEV_TARGET_PASSWORD` and `HANDRAIL_DEV_STORE_PASSWORD` in your shell or an untracked `.env` file before starting the services.
 2. Run `uv sync --extra dev`.
 3. Run `uv run handrail init` and edit `handrail.yaml`. Add target and sidecar runtime connections, separate sidecar migration/operator connections, Slack app settings, at least two Slack user IDs, an agent token, and table/column allowlists.
@@ -53,7 +54,7 @@ handrail --config handrail.yaml kill-switch off
 
 ## Checks
 
-Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. It exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
+Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow tests PostgreSQL 16 and 17, and both jobs passed with zero skipped tests on the qualification run recorded in the MVP evidence plan. `doctor` and server preflight require PostgreSQL 16 or later and the `pg_xact_status(xid8)` function. The suite exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
 
 ## Known gaps before a customer pilot
 

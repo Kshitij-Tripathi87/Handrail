@@ -88,9 +88,10 @@ async def read_rows(
     args: list[Any] = []
     for name in sorted(where_eq):
         cast = await _column_cast(conn, schema, table, name)
-        predicates.append(
-            sql.SQL("{} IS NOT DISTINCT FROM %s::{}").format(sql.Identifier(name), cast)
-        )
+        if where_eq[name] is None:
+            predicates.append(sql.SQL("{} IS NULL").format(sql.Identifier(name)))
+            continue
+        predicates.append(sql.SQL("{} = %s::{}").format(sql.Identifier(name), cast))
         args.append(_type_value(where_eq[name], meta.columns[name].type_name))
     query = sql.SQL("SELECT {} FROM {} WHERE {} ORDER BY {} LIMIT %s").format(
         sql.SQL(", ").join(sql.Identifier(name) for name in selected),
