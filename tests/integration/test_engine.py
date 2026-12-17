@@ -507,3 +507,61 @@ async def test_predicate_uses_the_index_not_a_sequential_scan(databases):
     null_proposal = proposal.model_copy(update={"where_eq": {"note": None}})
     where, args = await _predicate(target, null_proposal, meta)
     assert args == [] and "IS NULL" in where.as_string(target)
+
+
+@pytest.mark.asyncio
+async def test_apply_conflicts_if_new_row_matches_preview_predicate(databases):
+    """A newly matching row must invalidate the approved membership set."""
+    target, store, schema, writer_role = databases
+    original_id = uuid4()
+    await _seed(target, [(original_id, "open", 3, "a")])
+    proposal = _proposal(schema, predicate="support")
+    policy = TablePolicy(writable=("status", "quantity"), where_columns=("note",))
+
+    preview, _ = await preview_update(
+        target, proposal, policy, policy_version="p1", max_rows=10, writer_role=writer_role
+    )
+    assert {row.pk for row in preview.rows} == {original_id}
+    await target.commit()
+
+    proposal_id = uuid4()
+    await _journal_proposal(store, proposal_id, proposal, preview)
+
+    # This row did not exist in the approved preview, but now matches the
+    # original equality predicate. Applying only the frozen row would be a
+    # partial execution of the request the approvers actually reviewed.
+    phantom_id = uuid4()
+    await target.execute(
+        "INSERT INTO widgets(id,status,quantity,note) VALUES (%s,'open',7,'support')",
+        (phantom_id,),
+    )
+    await target.commit()
+
+    with pytest.raises(ExecutionConflict, match="predicate_row_set_changed"):
+        await apply_update(
+            target,
+            store,
+            proposal_id,
+            proposal,
+            preview,
+            table_policy=policy,
+            approved_digest=preview.diff_digest,
+            policy_version="p1",
+            allowed_approver_ids=("U_APPROVER_A", "U_APPROVER_B"),
+            max_rows=10,
+            writer_role=writer_role,
+        )
+
+    current = await target.execute(
+        "SELECT id,status,quantity,note FROM widgets ORDER BY id"
+    )
+    rows = {row[0]: row[1:] for row in await current.fetchall()}
+    assert rows == {
+        original_id: ("open", 3, "support"),
+        phantom_id: ("open", 7, "support"),
+    }
+    proposal_state = await store.execute(
+        "SELECT state FROM proposals WHERE id=%s", (proposal_id,)
+    )
+    assert (await proposal_state.fetchone())[0] == "approved"
+    await store.commit()
