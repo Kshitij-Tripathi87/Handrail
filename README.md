@@ -16,7 +16,7 @@ The sidecar is a separate database as requested in the implementation plan. Post
 
 ## Local setup
 
-1. Install Python 3.12, `uv`, and PostgreSQL 17 or later. `pg_xact_status(xid8)` is required for recovery.
+1. Install Python 3.12, `uv`, and PostgreSQL 16 or later. `pg_xact_status(xid8)` is required for recovery.
    For the included local Docker Compose databases, set `HANDRAIL_DEV_TARGET_PASSWORD` and `HANDRAIL_DEV_STORE_PASSWORD` in your shell or an untracked `.env` file before starting the services.
 2. Run `uv sync --extra dev`.
 3. Run `uv run handrail init` and edit `handrail.yaml`. Add target and sidecar runtime connections, separate sidecar migration/operator connections, Slack app settings, at least two Slack user IDs, an agent token, and table/column allowlists.
@@ -54,7 +54,7 @@ handrail --config handrail.yaml kill-switch off
 
 ## Checks
 
-Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow tests PostgreSQL 16 and 17. Both versions must pass before changing the current PostgreSQL 17 minimum in `doctor` and server preflight; availability of `pg_xact_status(xid8)` alone is not proof of compatibility. The suite exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
+Run unit and adapter checks with `uv run pytest`. The real PostgreSQL integration suite requires disposable target and sidecar databases through `HANDRAIL_TEST_TARGET_DSN` and `HANDRAIL_TEST_STORE_DSN`. Set `HANDRAIL_REQUIRE_INTEGRATION=1` in CI to fail when either DSN is missing. The GitHub Actions workflow tests PostgreSQL 16 and 17, and both jobs passed with zero skipped tests on the qualification run recorded in the MVP evidence plan. `doctor` and server preflight require PostgreSQL 16 or later and the `pg_xact_status(xid8)` function. The suite exercises preview rollback, locked apply, stale-row conflicts, all-or-nothing undo, and primary-key protections. Do not enable a production write pilot until that suite and the pilot gates in `docs/` are complete.
 
 ## Known gaps before a customer pilot
 

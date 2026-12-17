@@ -141,7 +141,7 @@ async def _doctor(config_path: str) -> None:
                 "SELECT current_setting('server_version_num')::integer, to_regprocedure('pg_catalog.pg_xact_status(xid8)') IS NOT NULL"
             )
             server = await cur.fetchone()
-            if server is None or server[0] < 170_000 or not server[1]:
+            if server is None or server[0] < 160_000 or not server[1]:
                 errors.append("postgresql_pg_xact_status_xid8_required")
     async with await AsyncConnection.connect(store_dsn) as store:
         async with store.transaction():
