@@ -100,3 +100,46 @@ def test_operation_loader_does_not_index_removed_table_policy(monkeypatch):
     assert preview.pk_column == "id"
     assert item["state"] == "approved"
     assert actor is None
+
+
+def test_reconcile_sends_undo_conflict_notification_for_aborted_undo(monkeypatch):
+    from types import SimpleNamespace
+
+    from handrail.services import worker as worker_module
+
+    proposal_id = uuid4()
+    notifications = []
+
+    class RecordingStore:
+        def __init__(self, *_args):
+            pass
+
+        async def enqueue_notification(self, received_id, kind):
+            notifications.append((received_id, kind))
+
+    async def reconcile_all(_target, _journal):
+        return [SimpleNamespace(proposal_id=proposal_id, kind="undo", status="aborted")]
+
+    config = HandrailConfig.model_validate(
+        {
+            "slack": {
+                "workspace_id": "T1",
+                "channel_id": "C1",
+                "approver_user_ids": ["U1", "U2"],
+            },
+            "tables": {
+                "public.subscriptions": {"writable": ["status"], "where_columns": ["id"]}
+            },
+        }
+    )
+    backend = SimpleNamespace(
+        target_dsn="target", store_dsn="store", cipher=object()
+    )
+    monkeypatch.setattr(worker_module, "AsyncConnection", Connections)
+    monkeypatch.setattr(worker_module, "ProposalStore", RecordingStore)
+    monkeypatch.setattr(worker_module, "reconcile_all", reconcile_all)
+
+    worker = HandrailWorker(config, backend)
+    asyncio.run(worker.reconcile_once())
+
+    assert notifications == [(proposal_id, "undo_conflict_message")]

@@ -138,12 +138,13 @@ async def inspect_table(
             WHERE con.contype='f'
               AND ((child_ns.nspname=%s AND child.relname=%s)
                 OR (parent_ns.nspname=%s AND parent.relname=%s))
-              AND (con.confdeltype='c' OR con.confupdtype='c')""",
+              AND (con.confdeltype IN ('c','n','d')
+                OR con.confupdtype IN ('c','n','d'))""",
         (schema, table, schema, table),
     )
     fk_rows = await fk_cur.fetchall()
     if fk_rows:
-        raise UnsupportedRelation("cascading_foreign_key_present")
+        raise UnsupportedRelation("foreign_key_action_unsupported")
 
     constraint_cur = await conn.execute(
         """SELECT con.conname, pg_get_constraintdef(con.oid, true)

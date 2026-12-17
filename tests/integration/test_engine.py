@@ -21,6 +21,7 @@ from handrail.pg.catalog import UnsupportedRelation, inspect_table
 from handrail.pg.executor import ExecutionBlocked, ExecutionConflict, apply_update, undo_update
 from handrail.pg.preview import ProposalBlocked, preview_update
 from handrail.pg.reconcile import reconcile_intent
+from handrail.store.repository import proposal_request_digest
 
 
 @pytest_asyncio.fixture
@@ -133,7 +134,13 @@ async def _journal_proposal(store: AsyncConnection, proposal_id, proposal, previ
             preview.schema_fp,
             preview.policy_version,
             preview.diff_digest,
-            "test-request-digest",
+            proposal_request_digest(
+                table=proposal.table,
+                set_values=proposal.set_values,
+                where_eq=proposal.where_eq,
+                reason=proposal.reason,
+                ticket_ref=proposal.ticket_ref,
+            ),
         ),
     )
     for approver in ("U_APPROVER_A", "U_APPROVER_B"):
@@ -422,6 +429,51 @@ async def test_catalog_fingerprint_changes_for_typmod_default_and_enum(databases
     widget_after = await inspect_table(target, schema, "widgets")
     assert widget_before.schema_fingerprint != widget_after.schema_fingerprint
     await target.commit()
+
+
+@pytest.mark.parametrize("update_action", ["SET NULL", "SET DEFAULT"])
+@pytest.mark.asyncio
+async def test_catalog_rejects_foreign_key_update_side_effects(databases, update_action):
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_parent "
+            "(id uuid PRIMARY KEY, external_key text UNIQUE)"
+        ).format(sql.Identifier(schema))
+    )
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_child "
+            "(id uuid PRIMARY KEY, parent_key text DEFAULT 'fallback', "
+            "CONSTRAINT fk_child_parent FOREIGN KEY (parent_key) "
+            "REFERENCES {}.fk_parent(external_key) ON UPDATE {} ON DELETE RESTRICT)"
+        ).format(sql.Identifier(schema), sql.Identifier(schema), sql.SQL(update_action))
+    )
+
+    with pytest.raises(UnsupportedRelation, match="foreign_key_action_unsupported"):
+        await inspect_table(target, schema, "fk_parent")
+
+
+@pytest.mark.asyncio
+async def test_catalog_allows_restrictive_foreign_key_actions(databases):
+    target, _store, schema, _writer_role = databases
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_parent "
+            "(id uuid PRIMARY KEY, external_key text UNIQUE)"
+        ).format(sql.Identifier(schema))
+    )
+    await target.execute(
+        sql.SQL(
+            "CREATE TABLE {}.fk_child "
+            "(id uuid PRIMARY KEY, parent_key text, "
+            "CONSTRAINT fk_child_parent FOREIGN KEY (parent_key) "
+            "REFERENCES {}.fk_parent(external_key) ON UPDATE NO ACTION ON DELETE RESTRICT)"
+        ).format(sql.Identifier(schema), sql.Identifier(schema))
+    )
+
+    meta = await inspect_table(target, schema, "fk_parent")
+    assert meta.primary_key == "id"
 
 
 @pytest.mark.asyncio

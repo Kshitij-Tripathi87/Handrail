@@ -223,8 +223,8 @@ class HandrailWorker:
                 continue
             if result.status == "committed":
                 kind = "applied_message" if result.kind == "apply" else "undone_message"
-            elif result.kind == "apply":
-                kind = "conflict_message"
+            elif result.kind == "undo":
+                kind = "undo_conflict_message"
             else:
                 kind = "conflict_message"
             async with await AsyncConnection.connect(self.backend.store_dsn) as conn:
