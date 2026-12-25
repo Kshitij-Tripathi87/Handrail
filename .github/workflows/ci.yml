@@ -398,20 +398,23 @@ jobs:
             echo "ERROR: pilot-edge compose must fail when secrets are missing!" >&2
             exit 1
           fi
-          touch /tmp/ci_priv.pem /tmp/ci_pub.pem
-          CP_POSTGRES_USER=u CP_POSTGRES_PASSWORD=p DATABASE_URL=postgresql://u:p@cp-postgres:5432/db \
-            COOKIE_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa CSRF_SECRET=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-            HANDRAIL_SIGNING_KID=k1 HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH=/tmp/ci_priv.pem \
-            HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH=/tmp/ci_pub.pem HANDRAIL_EDGE_TOKEN=t \
+          touch /tmp/ci_priv.pem /tmp/ci_pub.pem /tmp/ci_bootstrap_pw /tmp/ci_database_url \
+            /tmp/ci_cookie_secret /tmp/ci_csrf_secret /tmp/ci_edge_token \
+            /tmp/ci_edge_db_url /tmp/ci_partner_pg_ca.pem
+          CP_POSTGRES_SUPERUSER=handrail_cp_bootstrap CP_POSTGRES_PASSWORD_HOST_PATH=/tmp/ci_bootstrap_pw \
+            DATABASE_URL_HOST_PATH=/tmp/ci_database_url COOKIE_SECRET_HOST_PATH=/tmp/ci_cookie_secret \
+            CSRF_SECRET_HOST_PATH=/tmp/ci_csrf_secret HANDRAIL_SIGNING_KID=k1 \
+            HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH=/tmp/ci_priv.pem HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH=/tmp/ci_pub.pem \
+            HANDRAIL_EDGE_TOKEN_HOST_PATH=/tmp/ci_edge_token \
             HANDRAIL_EDGE_ID=00000000-0000-4000-8000-000000000003 HANDRAIL_TENANT_ID=00000000-0000-4000-8000-000000000001 \
             HANDRAIL_ENVIRONMENT_ID=00000000-0000-4000-8000-000000000002 HANDRAIL_OIDC_ISSUER=https://idp.example \
-            HANDRAIL_OIDC_CLIENT_ID=cid HANDRAIL_OIDC_REDIRECT_URI=https://cp.example/auth/oidc/callback \
-            HANDRAIL_PUBLIC_HOST=cp.example \
+            HANDRAIL_OIDC_CLIENT_ID=cid HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS=handrail-observers \
+            HANDRAIL_OIDC_REDIRECT_URI=https://cp.example/auth/oidc/callback HANDRAIL_PUBLIC_HOST=cp.example \
             docker compose -f deploy/compose/compose.pilot-control-plane.yaml config --quiet
-          HANDRAIL_CONTROL_PLANE_URL=https://cp.example HANDRAIL_EDGE_TOKEN=t \
+          HANDRAIL_CONTROL_PLANE_URL=https://cp.example HANDRAIL_EDGE_TOKEN_HOST_PATH=/tmp/ci_edge_token \
             HANDRAIL_EDGE_ID=00000000-0000-4000-8000-000000000003 HANDRAIL_TENANT_ID=00000000-0000-4000-8000-000000000001 \
             HANDRAIL_ENVIRONMENT_ID=00000000-0000-4000-8000-000000000002 \
-            HANDRAIL_DB_URL=postgresql://handrail_shadow_reader:p@pg.internal:5432/crm \
+            HANDRAIL_DB_URL_HOST_PATH=/tmp/ci_edge_db_url HANDRAIL_DB_CA_HOST_PATH=/tmp/ci_partner_pg_ca.pem \
             docker compose -f deploy/compose/compose.pilot-edge.yaml config --quiet
       - name: Build hardened Node 24 multi-stage runtime images
         shell: bash
