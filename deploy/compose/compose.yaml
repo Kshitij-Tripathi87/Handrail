@@ -1,77 +1,102 @@
-# Disposable Day 3 shadow-only stack. Do not use on customer data.
 services:
-  state-db:
+  cp-postgres:
     image: postgres:16-alpine
+    profiles: ["local-dev", "pilot-hybrid"]
     environment:
-      POSTGRES_USER: handrail
-      POSTGRES_PASSWORD: handrail
-      POSTGRES_DB: handrail
-    networks: [state-net]
+      POSTGRES_USER: handrail_cp
+      POSTGRES_PASSWORD: handrail_cp_dev_only
+      POSTGRES_DB: handrail_control_plane
     volumes:
-      - state-db-data:/var/lib/postgresql/data
       - ../../db/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U handrail -d handrail && psql -U handrail -d handrail -tAc 'SELECT count(*) FROM handrail.human_sessions'"]
+      test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s
-      timeout: 5s
-      retries: 15
-  target-db:
+      timeout: 3s
+      retries: 10
+    networks:
+      - control-plane-net
+
+  target-postgres:
     image: postgres:16-alpine
+    profiles: ["local-dev"]
     environment:
       POSTGRES_USER: handrail_target
-      POSTGRES_PASSWORD: target
-      POSTGRES_DB: handrail_target
-    networks: [target-net]
+      POSTGRES_PASSWORD: handrail_target_dev_only
+      POSTGRES_DB: crm_target
     volumes:
-      - target-db-data:/var/lib/postgresql/data
       - ../../db/target:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U handrail_target -d handrail_target && psql -U handrail_target -d handrail_target -tAc \"SELECT 1 FROM pg_roles WHERE rolname='handrail_target_worker'\" | grep -qx 1"]
+      test: ["CMD-SHELL", "pg_isready -U handrail_target -d crm_target"]
       interval: 5s
-      timeout: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - customer-private-net
+
+  target-mysql:
+    image: mysql:8.4
+    profiles: ["local-dev"]
+    environment:
+      MYSQL_USER: handrail_target
+      MYSQL_PASSWORD: handrail_target_dev_only
+      MYSQL_ROOT_PASSWORD: handrail_root_dev_only
+      MYSQL_DATABASE: crm_target
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u handrail_target -phandrail_target_dev_only"]
+      interval: 5s
+      timeout: 3s
       retries: 15
-  api:
-    networks: [state-net, target-net, ingress-net]
+    networks:
+      - customer-private-net
+
+  control-plane-api:
     build:
       context: ../..
-      dockerfile: deploy/compose/Dockerfile.api
+      dockerfile: deploy/compose/Dockerfile.control-plane
+    profiles: ["local-dev", "pilot-hybrid"]
     depends_on:
-      state-db: {condition: service_healthy}
-      target-db: {condition: service_healthy}
+      cp-postgres:
+        condition: service_healthy
     environment:
-      DATABASE_URL: postgres://handrail_api:local_demo_state_api@state-db:5432/handrail
-      TARGET_DATABASE_URL: postgres://handrail_reader:local_demo_target_reader@target-db:5432/handrail_target
-      PORT: 3000
       NODE_ENV: development
-      HANDRAIL_CONSOLE_ORIGIN: http://127.0.0.1:5173
-    ports: ["127.0.0.1:3000:3000"]
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 5s
-      timeout: 5s
-      retries: 15
-  worker:
-    networks: [state-net, target-net]
+      PORT: "3000"
+      DATABASE_URL: postgres://handrail_cp:handrail_cp_dev_only@cp-postgres:5432/handrail_control_plane
+      COOKIE_SECRET: local-dev-cookie-secret-do-not-use-in-prod
+      CSRF_SECRET: local-dev-csrf-secret-do-not-use-in-prod
+      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:-edge-local-dev-token}
+      HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:-00000000-0000-4000-8000-000000000002}
+    ports:
+      - "3000:3000"
+      - "5173:5173"
+    networks:
+      - control-plane-net
+
+  # Edge Execution Gateway runs on customer side, dialing OUTBOUND only to control-plane-api.
+  # Control plane NEVER has network access or credentials to target-postgres / target-mysql.
+  edge-gateway:
     build:
       context: ../..
-      dockerfile: deploy/compose/Dockerfile.worker
-    depends_on:
-      state-db: {condition: service_healthy}
-      target-db: {condition: service_healthy}
+      dockerfile: deploy/compose/Dockerfile.edge
+    profiles: ["local-dev", "pilot-hybrid"]
     environment:
-      DATABASE_URL: postgres://handrail_worker:local_demo_state_worker@state-db:5432/handrail
-      TARGET_DATABASE_URL: postgres://handrail_target_worker:local_demo_target_worker@target-db:5432/handrail_target
       NODE_ENV: development
-    healthcheck:
-      test: ["CMD", "node", "-e", "const t=Number(require('fs').readFileSync('/tmp/handrail-worker-ready','utf8')); process.exit(Date.now()-t<20000?0:1)"]
-      interval: 5s
-      timeout: 5s
-      retries: 15
-volumes:
-  state-db-data:
-  target-db-data:
+      HANDRAIL_CONTROL_PLANE_URL: ${HANDRAIL_CONTROL_PLANE_URL:-http://control-plane-api:3000}
+      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:-edge-local-dev-token}
+      HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:-00000000-0000-4000-8000-000000000003}
+      HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:-00000000-0000-4000-8000-000000000002}
+      HANDRAIL_ENVIRONMENT_NAME: ${HANDRAIL_ENVIRONMENT_NAME:-staging}
+      HANDRAIL_DB_ENGINE: ${HANDRAIL_DB_ENGINE:-postgres}
+      HANDRAIL_DB_URL: ${HANDRAIL_DB_URL:-postgres://handrail_target:handrail_target_dev_only@target-postgres:5432/crm_target}
+      HANDRAIL_PREIMAGE_KEY_HEX: ${HANDRAIL_PREIMAGE_KEY_HEX:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+    networks:
+      - control-plane-net
+      - customer-private-net
 
 networks:
-  state-net: {internal: true}
-  target-net: {internal: true}
-  ingress-net: {}
+  control-plane-net:
+    driver: bridge
+  customer-private-net:
+    driver: bridge
+    internal: true

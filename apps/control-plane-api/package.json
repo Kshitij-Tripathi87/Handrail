@@ -1,0 +1,40 @@
+{
+  "name": "@handrail/control-plane-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc --build tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.0",
+    "@fastify/csrf-protection": "^7.0.0",
+    "@fastify/helmet": "^13.0.1",
+    "@handrail/action-contracts": "workspace:*",
+    "@handrail/contracts": "workspace:*",
+    "@handrail/edge-gateway-core": "workspace:*",
+    "@handrail/evidence": "workspace:*",
+    "@handrail/observability": "workspace:*",
+    "@handrail/policy": "workspace:*",
+    "@handrail/proposal-domain": "workspace:*",
+    "bcryptjs": "^2.4.3",
+    "fastify": "^5.2.0",
+    "pg": "^8.12.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/node": "^20.14.0",
+    "@types/pg": "^8.11.6",
+    "tsx": "^4.16.0",
+    "typescript": "^5.6.0",
+    "vitest": "^1.6.0"
+  }
+}

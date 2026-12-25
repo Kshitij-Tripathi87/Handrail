@@ -1,0 +1,6 @@
+apiVersion: v2
+name: handrail-edge-gateway
+description: Customer-side outbound-only Handrail Edge Execution Gateway
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

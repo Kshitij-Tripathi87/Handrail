@@ -1,0 +1,26 @@
+FROM node:22-alpine
+
+WORKDIR /app
+RUN corepack enable
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
+COPY apps/control-plane-api/package.json ./apps/control-plane-api/
+COPY apps/web/package.json ./apps/web/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/action-contracts/package.json ./packages/action-contracts/
+COPY packages/policy/package.json ./packages/policy/
+COPY packages/evidence/package.json ./packages/evidence/
+COPY packages/db-adapters/package.json ./packages/db-adapters/
+COPY packages/edge-gateway/package.json ./packages/edge-gateway/
+COPY packages/proposal-domain/package.json ./packages/proposal-domain/
+COPY packages/observability/package.json ./packages/observability/
+COPY packages/sdk/package.json ./packages/sdk/
+
+RUN pnpm install --frozen-lockfile=false
+
+COPY . .
+
+RUN pnpm --filter @handrail/control-plane-api... build && pnpm --filter @handrail/web build
+
+EXPOSE 3000 5173
+CMD ["sh", "-c", "node apps/control-plane-api/dist/index.js & npx vite preview --config apps/web/vite.config.ts --host 0.0.0.0 --port 5173"]

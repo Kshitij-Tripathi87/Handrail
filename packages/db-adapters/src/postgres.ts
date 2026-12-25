@@ -1,0 +1,349 @@
+import type { Pool, PoolClient } from "pg";
+import { v4 as uuidv4 } from "uuid";
+import { canonicalizeJson } from "@handrail/contracts";
+import {
+  buildPreviewSnapshot,
+  classifyPreApplyRows,
+  classifyUndoRows,
+  quoteIdent,
+  sha256Canonical,
+  type ApplyOutcome,
+  type Capabilities,
+  type CompiledPlan,
+  type DatabaseAdapter,
+  type DecryptedPreimage,
+  type FaultInjector,
+  type LeaseContext,
+  type PreviewResult,
+  type PreviewSnapshot,
+  type ReceiptRecord,
+  type UndoOutcome,
+} from "./core.js";
+
+export interface PostgresAdapterOptions {
+  statementTimeoutMs?: number;
+  lockTimeoutMs?: number;
+}
+
+function buildPgWhere(cols: string[], values: Record<string, unknown>, startIdx = 1): { clause: string; params: unknown[] } {
+  const parts = cols.map((c, idx) => `${quoteIdent(c, "postgres")} = $${startIdx + idx}`);
+  const params = cols.map((c) => values[c]);
+  return { clause: parts.join(" AND "), params };
+}
+
+export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions = {}): DatabaseAdapter {
+  const statementTimeoutMs = opts.statementTimeoutMs ?? Number(process.env.HANDRAIL_DB_STATEMENT_TIMEOUT_MS ?? 5000);
+  const lockTimeoutMs = opts.lockTimeoutMs ?? Number(process.env.HANDRAIL_DB_LOCK_TIMEOUT_MS ?? 1500);
+
+  const capabilities: Capabilities = {
+    engine: "postgres",
+    supportsSelectForUpdate: true,
+    supportsRepeatableRead: true,
+    transactionMode: "repeatable_read",
+  };
+
+  async function selectMatchingRows(
+    executor: Pool | PoolClient,
+    plan: CompiledPlan,
+    forUpdate: boolean
+  ): Promise<Array<Record<string, unknown>>> {
+    const colsSql = plan.readColumns.map((c) => quoteIdent(c, "postgres")).join(", ");
+    const tableSql = quoteIdent(plan.table, "postgres");
+    const orderSql = plan.primaryKey.map((k) => `${quoteIdent(k, "postgres")} ASC`).join(", ");
+    const { clause, params } = buildPgWhere(plan.selectorColumns, plan.selectorValues, 1);
+    const lockSql = forUpdate ? " FOR UPDATE" : "";
+    const sql = `SELECT ${colsSql} FROM ${tableSql} WHERE ${clause} ORDER BY ${orderSql} LIMIT $${params.length + 1}${lockSql}`;
+    const res = await executor.query(sql, [...params, plan.maxRows + 1]);
+    return res.rows as Array<Record<string, unknown>>;
+  }
+
+  async function selectRowsByPks(
+    client: PoolClient,
+    plan: CompiledPlan,
+    pkList: Array<Record<string, unknown>>
+  ): Promise<Array<Record<string, unknown>>> {
+    const colsSql = plan.readColumns.map((c) => quoteIdent(c, "postgres")).join(", ");
+    const tableSql = quoteIdent(plan.table, "postgres");
+    const out: Array<Record<string, unknown>> = [];
+    for (const pkVals of pkList) {
+      const { clause, params } = buildPgWhere(plan.primaryKey, pkVals, 1);
+      const res = await client.query(`SELECT ${colsSql} FROM ${tableSql} WHERE ${clause} FOR UPDATE`, params);
+      out.push(...(res.rows as Array<Record<string, unknown>>));
+    }
+    return out;
+  }
+
+  async function insertReceipt(
+    client: PoolClient,
+    kind: "apply" | "undo",
+    lease: LeaseContext,
+    targetSetDigest: string,
+    affectedCount: number,
+    appliedValues: Record<string, unknown>
+  ): Promise<ReceiptRecord> {
+    const receiptId = uuidv4();
+    const effectDigest = sha256Canonical({
+      proposalId: lease.proposalId,
+      kind,
+      affectedCount,
+      appliedValues,
+      targetSetDigest,
+    });
+    await client.query(
+      `INSERT INTO handrail_execution_receipt (
+        receipt_id, proposal_id, kind, request_digest, target_set_digest,
+        affected_count, effect_digest, lease_id, epoch, action_version,
+        policy_version, applied_values_json, executed_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)`,
+      [
+        receiptId,
+        lease.proposalId,
+        kind,
+        lease.requestDigest,
+        targetSetDigest,
+        affectedCount,
+        effectDigest,
+        lease.leaseId,
+        lease.epoch,
+        lease.actionVersion,
+        lease.policyVersion,
+        canonicalizeJson(appliedValues),
+        lease.executedAtIso,
+      ]
+    );
+    return {
+      receiptId,
+      proposalId: lease.proposalId,
+      kind,
+      requestDigest: lease.requestDigest,
+      targetSetDigest,
+      affectedCount,
+      effectDigest,
+      leaseId: lease.leaseId,
+      epoch: lease.epoch,
+      actionVersion: lease.actionVersion,
+      policyVersion: lease.policyVersion,
+      appliedValues,
+      executedAt: lease.executedAtIso,
+    };
+  }
+
+  return {
+    capabilities,
+
+    async preview(plan: CompiledPlan): Promise<PreviewResult> {
+      const rows = await selectMatchingRows(pool, plan, false);
+      return buildPreviewSnapshot(plan, rows);
+    },
+
+    async apply(
+      plan: CompiledPlan,
+      expected: PreviewSnapshot,
+      lease: LeaseContext,
+      faultInjector?: FaultInjector
+    ): Promise<ApplyOutcome> {
+      const client = await pool.connect();
+      let committed = false;
+      try {
+        await client.query("BEGIN");
+        await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query(`SET LOCAL statement_timeout = '${Math.trunc(statementTimeoutMs)}ms'`);
+        await client.query(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+
+        const lockedRows = await selectMatchingRows(client, plan, true);
+        const check = classifyPreApplyRows(plan, expected, lockedRows);
+        if (!check.ok) {
+          await client.query("ROLLBACK");
+          if (check.kind === "ROW_LIMIT_EXCEEDED") {
+            return { status: "ROW_LIMIT_EXCEEDED", observedCount: check.observedCount };
+          }
+          return { status: "STALE", reason: check.reason };
+        }
+
+        await faultInjector?.check("before_update");
+
+        const tableSql = quoteIdent(plan.table, "postgres");
+        for (const row of check.rowsToMutate) {
+          const setSql = plan.updateColumns
+            .map((c, idx) => `${quoteIdent(c, "postgres")} = $${idx + 1}`)
+            .join(", ");
+          const setParams = plan.updateColumns.map((c) => plan.updateValues[c]);
+          const tsIdx = setParams.length + 1;
+          const { clause, params: pkParams } = buildPgWhere(plan.primaryKey, row.pkValues, tsIdx + 1);
+          const res = await client.query(
+            `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = $${tsIdx} WHERE ${clause}`,
+            [...setParams, lease.executedAtIso, ...pkParams]
+          );
+          if ((res.rowCount ?? 0) !== 1) {
+            throw new Error(`Expected 1 row updated, got ${res.rowCount}`);
+          }
+        }
+
+        await faultInjector?.check("before_receipt_insert");
+
+        const receipt = await insertReceipt(
+          client,
+          "apply",
+          lease,
+          expected.targetSetDigest,
+          check.rowsToMutate.length,
+          plan.updateValues
+        );
+
+        await faultInjector?.check("before_db_commit");
+        await client.query("COMMIT");
+        committed = true;
+
+        await faultInjector?.check("after_db_commit_before_sync");
+
+        return {
+          status: "APPLIED",
+          receipt,
+          preimageRows: check.preimageRows,
+          changedCount: check.rowsToMutate.length,
+        };
+      } catch (err) {
+        if (!committed) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
+        if (committed) throw err;
+        const pgErr = err as { code?: string; message: string };
+        if (pgErr.code === "55P03" || pgErr.code === "40P01" || pgErr.code === "40001") {
+          return {
+            status: "FAILED",
+            errorCode: "RATE_LIMITED",
+            message: `Lock/serialization failure (${pgErr.code}): ${pgErr.message}`,
+          };
+        }
+        return { status: "FAILED", errorCode: "INTERNAL_ERROR", message: pgErr.message };
+      } finally {
+        client.release();
+      }
+    },
+
+    async undo(
+      plan: CompiledPlan,
+      preimage: DecryptedPreimage,
+      lease: LeaseContext,
+      faultInjector?: FaultInjector
+    ): Promise<UndoOutcome> {
+      if (plan.undoMode === "none") {
+        return { status: "FAILED", errorCode: "UNDO_NOT_ALLOWED", message: "Undo is disabled for this action" };
+      }
+
+      const client = await pool.connect();
+      let committed = false;
+      try {
+        await client.query("BEGIN");
+        await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query(`SET LOCAL statement_timeout = '${Math.trunc(statementTimeoutMs)}ms'`);
+        await client.query(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+
+        const lockedRows = await selectRowsByPks(
+          client,
+          plan,
+          preimage.rows.map((r) => r.pkValues)
+        );
+        const check = classifyUndoRows(plan, preimage, lockedRows);
+        if (!check.ok) {
+          await client.query("ROLLBACK");
+          return {
+            status: "UNDO_BLOCKED",
+            reason: check.reason,
+            divergedColumns: check.divergedColumns,
+          };
+        }
+
+        await faultInjector?.check("before_update");
+
+        const tableSql = quoteIdent(plan.table, "postgres");
+        for (const restore of check.restores) {
+          const cols = Object.keys(restore.restoreValues).sort();
+          const setSql = cols.map((c, idx) => `${quoteIdent(c, "postgres")} = $${idx + 1}`).join(", ");
+          const setParams = cols.map((c) => restore.restoreValues[c]);
+          const tsIdx = setParams.length + 1;
+          const { clause, params: pkParams } = buildPgWhere(plan.primaryKey, restore.pkValues, tsIdx + 1);
+          const res = await client.query(
+            `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = $${tsIdx} WHERE ${clause}`,
+            [...setParams, lease.executedAtIso, ...pkParams]
+          );
+          if ((res.rowCount ?? 0) !== 1) {
+            throw new Error(`Expected 1 row restored, got ${res.rowCount}`);
+          }
+        }
+
+        await faultInjector?.check("before_receipt_insert");
+
+        const targetSetDigest = sha256Canonical(preimage.rows.map((r) => r.pkKey).sort());
+        const receipt = await insertReceipt(
+          client,
+          "undo",
+          lease,
+          targetSetDigest,
+          check.restores.length,
+          preimage.rows[0]?.beforeValues ?? {}
+        );
+
+        await faultInjector?.check("before_db_commit");
+        await client.query("COMMIT");
+        committed = true;
+
+        await faultInjector?.check("after_db_commit_before_sync");
+        return { status: "UNDONE", receipt, restoredCount: check.restores.length };
+      } catch (err) {
+        if (!committed) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
+        if (committed) throw err;
+        return { status: "FAILED", errorCode: "INTERNAL_ERROR", message: (err as Error).message };
+      } finally {
+        client.release();
+      }
+    },
+
+    async readReceipt(
+      proposalId: string,
+      kind: "apply" | "undo",
+      requestDigest: string,
+      faultInjector?: FaultInjector
+    ): Promise<ReceiptRecord | null> {
+      await faultInjector?.check("receipt_read_unavailable");
+      const res = await pool.query(
+        `SELECT receipt_id, proposal_id, kind, request_digest, target_set_digest,
+                affected_count, effect_digest, lease_id, epoch, action_version,
+                policy_version, applied_values_json, executed_at
+         FROM handrail_execution_receipt
+         WHERE proposal_id = $1 AND kind = $2 AND request_digest = $3`,
+        [proposalId, kind, requestDigest]
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        receiptId: row.receipt_id,
+        proposalId: row.proposal_id,
+        kind: row.kind,
+        requestDigest: row.request_digest,
+        targetSetDigest: row.target_set_digest,
+        affectedCount: Number(row.affected_count),
+        effectDigest: row.effect_digest,
+        leaseId: row.lease_id,
+        epoch: Number(row.epoch),
+        actionVersion: Number(row.action_version),
+        policyVersion: Number(row.policy_version),
+        appliedValues: typeof row.applied_values_json === "string"
+          ? (JSON.parse(row.applied_values_json) as Record<string, unknown>)
+          : (row.applied_values_json as Record<string, unknown>),
+        executedAt: String(row.executed_at),
+      };
+    },
+
+    async healthCheck() {
+      try {
+        const res = await pool.query<{ server_version: string }>("SHOW server_version");
+        return { ok: true, serverVersion: res.rows[0]?.server_version };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  };
+}

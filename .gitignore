@@ -3,7 +3,11 @@ dist/
 *.log
 .env
 .env.*
+!.env.test.example
 .DS_Store
+.tmp/
+*.sqlite
+*.sqlite-*
 coverage/
 generated_docs/
 *.tsbuildinfo

@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: handrail-edge-egress-only
+spec:
+  podSelector:
+    matchLabels:
+      app: handrail-edge-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  # Zero inbound connections permitted into the customer Edge Gateway
+  ingress: []
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 3306
+    - ports:
+        - protocol: UDP
+          port: 53

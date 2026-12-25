@@ -1,209 +1,267 @@
 /**
- * Handrail TypeScript SDK — v1.
- * Agent/client integration. Stable idempotency semantics.
- *
- * Usage:
- *   const client = new HandrailClient({ baseUrl, token });
- *   const result = await client.propose(proposal, { idempotencyKey });
- *   const status = await client.getAction(result.actionId);
- *   const receipt = await client.getReceipt(result.actionId);
- *   await client.cancel(result.actionId);
+ * Handrail TypeScript SDK — v1 (aligned to Handbook §7.3 /v1/change-proposals).
+ * Agent integration client with stable idempotency and typed canonical errors.
+ * Never exposes human-only approval, policy-publish, or kill-switch endpoints.
  */
 
-import type {
-  Proposal,
-  ActionState,
-  PolicyResult,
-  ActionReadback,
-  ActionEvent,
-  ErrorCode,
+import {
+  isCanonicalHandbookErrorBody,
+  TERMINAL_PROPOSAL_STATES,
+  type CanonicalErrorCode,
+  type CreateChangeProposalRequest,
+  type ProposalState,
 } from "@handrail/contracts";
 
 export interface HandrailClientOptions {
   baseUrl: string;
   token: string;
   requestTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  cookie?: string;
+  csrfToken?: string;
 }
 
-export interface ProposeOptions {
-  idempotencyKey: string;
-  organizationId: string;
-  agentId: string;
+export interface ProposeChangeResponse {
+  proposal_id: string;
+  status: ProposalState;
+  request_digest: string;
+  duplicate: boolean;
 }
 
-export interface ProposeResult {
-  actionId: string;
-  state: ActionState;
-  requestDigest: string;
-  policyResult?: PolicyResult;
-  error?: { code: ErrorCode; message: string; details?: unknown };
+export interface ChangeStatusResponse {
+  proposal: {
+    id: string;
+    tenant_id: string;
+    environment_id: string;
+    action_name: string;
+    action_version: number;
+    policy_version: number;
+    mode: "shadow" | "live";
+    status: ProposalState;
+    terminal_reason: string | null;
+    decision_source: string | null;
+    reconciliation_required: boolean;
+    request_digest: string;
+    preview_digest: string | null;
+    target_set_digest: string | null;
+    revision: number;
+    expires_at: string;
+    undo_expires_at: string | null;
+    created_at: string;
+    updated_at: string;
+  };
+  snapshot: {
+    row_count: number;
+    pk_set_digest: string;
+    redacted_diff: Array<{
+      before: Record<string, unknown>;
+      after: Record<string, unknown>;
+      redacted_columns: string[];
+    }>;
+  } | null;
+  approval: {
+    id: string;
+    decision: "approved" | "rejected";
+    reviewer_id: string;
+    reason: string;
+    expires_at: string;
+  } | null;
 }
 
-export interface GetActionResult {
-  actionId: string;
-  state: ActionState;
-  currentSupportTier?: string;
-  proposedSupportTier?: string;
-  observedResourceVersion?: number;
-  events: ActionEvent[];
-  readback?: ActionReadback;
-  error?: { code: ErrorCode; message: string };
+export interface ApplyChangeResponse {
+  proposal_id: string;
+  status: ProposalState;
 }
 
-export interface GetReceiptResult {
-  actionId: string;
-  state: ActionState;
-  events: ActionEvent[];
-  readback?: ActionReadback;
-  checkpointAnchor?: { sequence: number; digest: string; exportedAt: string };
-  redactedFields: string[];
-  limitations: string[];
-  error?: { code: ErrorCode; message: string };
+export interface CancelChangeResponse {
+  proposal_id: string;
+  status: ProposalState;
+  terminal_reason: string;
 }
 
-export interface CancelResult {
-  actionId: string;
-  state: ActionState;
-  error?: { code: ErrorCode; message: string };
+export interface AllowedActionDescriptor {
+  action: string;
+  version: number;
+  inputSchema: Record<string, unknown>;
 }
 
-export function isHandrailError(v: unknown): v is { code: ErrorCode; message: string } {
-  if (typeof v !== "object" || v === null) return false;
-  const e = v as Record<string, unknown>;
-  return (
-    typeof (e as { code?: unknown }).code === "string" &&
-    typeof (e as { message?: unknown }).message === "string"
-  );
+export class HandrailSdkError extends Error {
+  public readonly code: CanonicalErrorCode;
+  public readonly status: number;
+  public readonly requestId?: string;
+  public readonly details?: unknown;
+
+  constructor(params: {
+    code: CanonicalErrorCode;
+    message: string;
+    status: number;
+    requestId?: string;
+    details?: unknown;
+  }) {
+    super(params.message);
+    this.name = "HandrailSdkError";
+    this.code = params.code;
+    this.status = params.status;
+    this.requestId = params.requestId;
+    this.details = params.details;
+  }
+}
+
+export function isHandrailSdkError(v: unknown): v is HandrailSdkError {
+  return v instanceof HandrailSdkError;
 }
 
 export class HandrailClient {
   private readonly baseUrl: string;
   private readonly token: string;
-  private readonly timeout: number;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly cookie?: string;
+  private readonly csrfToken?: string;
 
   constructor(options: HandrailClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.token = options.token;
-    this.timeout = options.requestTimeoutMs ?? 30_000;
+    this.timeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.cookie = options.cookie;
+    this.csrfToken = options.csrfToken;
   }
 
   private async request<T>(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST",
     path: string,
     body?: unknown,
-    headers?: Record<string, string>
+    extraHeaders?: Record<string, string>,
+    rawText = false
   ): Promise<T> {
-    const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeout);
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const response = await fetch(url, {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        ...(this.cookie ? { Cookie: this.cookie } : {}),
+        ...(this.csrfToken ? { "x-csrf-token": this.csrfToken } : {}),
+        ...extraHeaders,
+      };
+      const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.token}`,
-          ...headers,
-        },
-        body: body != null ? JSON.stringify(body) : undefined,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-
       clearTimeout(timer);
 
-      const data = await response.json() as T;
-
-      if (!response.ok && !(response.status === 422 && (data as {state?: string}).state === "DENIED")) {
-        const err = (data as { error?: { code: ErrorCode; message: string } }).error;
-        throw Object.assign(
-          new Error(err?.message ?? `HTTP ${response.status}`),
-          { code: err?.code ?? "INTERNAL_ERROR", status: response.status }
-        );
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as unknown;
+        if (isCanonicalHandbookErrorBody(errData)) {
+          throw new HandrailSdkError({
+            code: errData.error.code,
+            message: errData.error.message,
+            status: res.status,
+            requestId: errData.error.request_id,
+            details: errData.error.details,
+          });
+        }
+        throw new HandrailSdkError({
+          code: "INTERNAL_ERROR",
+          message: `HTTP ${res.status}`,
+          status: res.status,
+        });
       }
-
-      return data;
+      if (rawText) {
+        return (await res.text()) as T;
+      }
+      return (await res.json()) as T;
     } catch (err) {
       clearTimeout(timer);
       throw err;
     }
   }
 
-  /**
-   * Submit a typed proposal. Idempotent within the same organization.
-   * Same key + same content = same action (returns cached actionId).
-   * Same key + different content = 409 Conflict.
-   */
-  async propose(
-    proposal: Proposal,
-    options: ProposeOptions
-  ): Promise<ProposeResult> {
-    return this.request<ProposeResult>("POST", "/v1/actions", {
-      proposal,
-    }, {
+  async listAllowedActions(environment: string): Promise<AllowedActionDescriptor[]> {
+    const res = await this.request<{ actions: AllowedActionDescriptor[] }>(
+      "GET",
+      `/v1/allowed-actions?environment=${encodeURIComponent(environment)}`
+    );
+    return res.actions;
+  }
+
+  async proposeChange(
+    input: CreateChangeProposalRequest,
+    options: { idempotencyKey: string }
+  ): Promise<ProposeChangeResponse> {
+    return this.request<ProposeChangeResponse>("POST", "/v1/change-proposals", input, {
       "Idempotency-Key": options.idempotencyKey,
     });
   }
 
-  /**
-   * Poll for action status.
-   * Do not treat a non-terminal state as failure.
-   * Do not treat a terminal state as automatically verified — inspect readback.
-   */
-  async getAction(actionId: string, organizationId: string): Promise<GetActionResult> {
-    return this.request<GetActionResult>(
-      "GET",
-      `/v1/actions/${actionId}?organizationId=${encodeURIComponent(organizationId)}`
+  async getChangeStatus(proposalId: string): Promise<ChangeStatusResponse> {
+    return this.request<ChangeStatusResponse>("GET", `/v1/change-proposals/${encodeURIComponent(proposalId)}`);
+  }
+
+  async getProposalEvents(proposalId: string): Promise<{
+    proposal_id: string;
+    events: Array<Record<string, unknown>>;
+    chain_valid: { valid: boolean; brokenAt?: number };
+  }> {
+    return this.request("GET", `/v1/change-proposals/${encodeURIComponent(proposalId)}/events`);
+  }
+
+  async applyChange(proposalId: string): Promise<ApplyChangeResponse> {
+    return this.request<ApplyChangeResponse>(
+      "POST",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/apply`,
+      {}
     );
   }
 
-  /**
-   * Retrieve scoped evidence receipt for an action.
-   */
-  async getReceipt(actionId: string, organizationId: string): Promise<GetReceiptResult> {
-    return this.request<GetReceiptResult>(
-      "GET",
-      `/v1/actions/${actionId}/receipt?organizationId=${encodeURIComponent(organizationId)}`
+  async cancelChange(proposalId: string): Promise<CancelChangeResponse> {
+    return this.request<CancelChangeResponse>(
+      "POST",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/cancel`,
+      {}
     );
   }
 
-  /**
-   * Cancel a pending action (only valid before dispatch).
-   */
-  async cancel(actionId: string, organizationId: string): Promise<CancelResult> {
-    return this.request<CancelResult>("POST", `/v1/actions/${actionId}/cancel`, {
-      organizationId,
-    });
+  async requestUndo(proposalId: string, reason: string): Promise<{ proposal_id: string; status: ProposalState }> {
+    return this.request<{ proposal_id: string; status: ProposalState }>(
+      "POST",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/undo`,
+      { reason }
+    );
   }
 
-  /**
-   * Wait for a terminal state with bounded polling.
-   * Returns when state is terminal OR timeout reached.
-   * Does NOT treat pending as failure.
-   */
+  async exportAudit(format: "jsonl" | "csv" = "jsonl"): Promise<string> {
+    return this.request<string>(
+      "GET",
+      `/v1/audit/exports?format=${format}`,
+      undefined,
+      undefined,
+      true
+    );
+  }
+
   async waitForTerminal(
-    actionId: string,
-    organizationId: string,
+    proposalId: string,
     options: { maxWaitMs?: number; pollIntervalMs?: number } = {}
-  ): Promise<GetActionResult> {
-    const maxWait = options.maxWaitMs ?? 60_000;
-    const interval = options.pollIntervalMs ?? 2_000;
-    const deadline = Date.now() + maxWait;
+  ): Promise<ChangeStatusResponse> {
+    const maxWaitMs = options.maxWaitMs ?? 60_000;
+    const intervalMs = options.pollIntervalMs ?? 500;
+    const deadline = Date.now() + maxWaitMs;
 
     while (Date.now() < deadline) {
-      const result = await this.getAction(actionId, organizationId);
-      const terminalStates: ActionState[] = [
-        "VERIFIED", "FAILED", "RECONCILIATION_REQUIRED",
-        "DENIED", "REJECTED", "CANCELLED", "EXPIRED",
-      ];
-      if (terminalStates.includes(result.state)) {
-        return result;
+      const current = await this.getChangeStatus(proposalId);
+      const st = current.proposal.status;
+      if (st === "APPLIED" || TERMINAL_PROPOSAL_STATES.has(st)) {
+        return current;
       }
-      await new Promise((r) => setTimeout(r, interval));
+      await new Promise((r) => setTimeout(r, intervalMs));
     }
-
-    // Timed out — return last known state (not a failure, just unresolved)
-    return this.getAction(actionId, organizationId);
+    return this.getChangeStatus(proposalId);
   }
 }
 
-export type { ActionState, Proposal, PolicyResult, ActionReadback, ActionEvent, ErrorCode };
+export type { CanonicalErrorCode, CreateChangeProposalRequest, ProposalState };

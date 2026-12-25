@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: handrail-edge-gateway
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: handrail-edge-gateway
+  template:
+    metadata:
+      labels:
+        app: handrail-edge-gateway
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: edge-gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - secretRef:
+                name: handrail-edge-secrets
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: HANDRAIL_CONTROL_PLANE_URL
+              value: "{{ .Values.controlPlane.url }}"
+            - name: HANDRAIL_ENVIRONMENT_NAME
+              value: "{{ .Values.controlPlane.environmentName }}"
+            - name: HANDRAIL_POLL_INTERVAL_MS
+              value: "{{ .Values.controlPlane.pollIntervalMs }}"
+            - name: HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS
+              value: "{{ .Values.controlPlane.policyBundleMaxAgeSeconds }}"
+            - name: HANDRAIL_DB_ENGINE
+              value: "{{ .Values.targetDatabase.engine }}"
+            - name: HANDRAIL_DB_CONNECTION_NAME
+              value: "{{ .Values.targetDatabase.connectionName }}"
+            - name: HANDRAIL_EDGE_LOCAL_DB
+              value: "/var/lib/handrail-edge/edge-local.sqlite"
+          volumeMounts:
+            - name: edge-state
+              mountPath: /var/lib/handrail-edge
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: edge-state
+          emptyDir: {}

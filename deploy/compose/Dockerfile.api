@@ -1,8 +1,0 @@
-FROM node:24-alpine
-WORKDIR /app
-RUN npm install -g pnpm@11.24.0
-COPY . .
-RUN pnpm install --frozen-lockfile
-RUN pnpm --filter @handrail/api... build
-USER node
-CMD ["node","apps/api/dist/index.js"]

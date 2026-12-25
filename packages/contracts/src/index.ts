@@ -49,7 +49,7 @@ export type SupportTier = (typeof SUPPORT_TIER_VALUES)[number];
 
 export const SetSupportTierArguments = z.object({
   supportTier: z.enum(SUPPORT_TIER_VALUES),
-}).strict();
+});
 export type SetSupportTierArguments = z.infer<typeof SetSupportTierArguments>;
 
 export const OperationName = z.enum(["account.set_support_tier"]);
@@ -115,7 +115,7 @@ export const ProposalSchema = z.object({
   arguments: SetSupportTierArguments,
   reason: z.string().max(2000).optional().default(""),
   mode: ExecutionMode.default("shadow"),
-}).strict();
+});
 export type Proposal = z.infer<typeof ProposalSchema>;
 
 // Canonical normalized request used for digest and idempotency.
@@ -216,8 +216,6 @@ export const ErrorCode = z.enum([
   "TARGET_UNAVAILABLE",
   "STALE_VERSION",
   "INTERNAL_ERROR",
-  "NOT_QUALIFIED",
-  "RATE_LIMIT",
 ]);
 export type ErrorCode = z.infer<typeof ErrorCode>;
 
@@ -228,3 +226,24 @@ export function isCanonicalErrorJson(v: unknown): v is { error: { code: ErrorCod
   const code = (e as Record<string, unknown>).code;
   return typeof code === "string" && (ErrorCode.options as readonly string[]).includes(code);
 }
+
+/**
+ * Deterministic recursive canonical JSON serialization.
+ * Sorts object keys at every depth and omits undefined object properties.
+ */
+export function canonicalizeJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(obj[k])}`).join(",")}}`;
+}
+
+export * from "./errors.js";
+export * from "./change-proposal.js";

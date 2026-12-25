@@ -34,7 +34,7 @@ CREATE TABLE handrail.operation_ledger (
   request_digest text NOT NULL,
   result text NOT NULL CHECK (result IN ('success', 'no-effect', 'conflict', 'failed')),
   created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (action_id)
+  UNIQUE (action_id, request_digest)
 );
 
 -- Seed rows (synthetic demo data only)
@@ -71,8 +71,8 @@ BEGIN
   IF existing_action IS NOT NULL THEN
     IF existing_digest = p_request_digest THEN
       -- Same content: return stored result (no duplicate effect)
-      SELECT version INTO result_version FROM handrail.account WHERE account_id = p_resource_id;
-      RETURN QUERY SELECT true, result_version, existing_action;
+      SELECT result_version INTO result_version FROM handrail.account WHERE account_id = p_resource_id;
+      RETURN QUERY SELECT true, result_version, ledger_id;
     ELSE
       -- Same action ID, different content: conflict
       RETURN QUERY SELECT false, NULL::bigint, NULL::uuid;
