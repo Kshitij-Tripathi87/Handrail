@@ -420,24 +420,29 @@ export class EdgeGateway {
                 appliedValues,
               };
             });
+
+            // Persist the encrypted undo preimage BEFORE the target transaction commits.
+            // If the process dies after COMMIT but before receiving the adapter response,
+            // the target receipt can be reconciled and the preimage is still available.
+            const undoExpiresAt = new Date(
+              now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
+            ).toISOString();
+            this.localStore.saveEncryptedPreimage(
+              this.config.tenantId,
+              {
+                proposalId: lease.proposalId,
+                actionVersion: lease.actionVersion,
+                rows: pendingPreimageRows,
+              },
+              this.config.preimageKeyId,
+              this.config.preimageKeysById[this.config.preimageKeyId],
+              undoExpiresAt,
+              now.toISOString()
+            );
+
             applyDispatched = true;
             const applyRes = await adapter.apply(plan, currentPreview.snapshot, lease, this.faultInjector);
             if (applyRes.status === "APPLIED") {
-              const undoExpiresAt = new Date(
-                now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
-              ).toISOString();
-              this.localStore.saveEncryptedPreimage(
-                this.config.tenantId,
-                {
-                  proposalId: lease.proposalId,
-                  actionVersion: lease.actionVersion,
-                  rows: applyRes.preimageRows,
-                },
-                this.config.preimageKeyId,
-                this.config.preimageKeysById[this.config.preimageKeyId],
-                undoExpiresAt,
-                now.toISOString()
-              );
               completion = {
                 lease_id: assignment.lease_id,
                 epoch: assignment.epoch,
@@ -446,25 +451,30 @@ export class EdgeGateway {
                 outcome: "APPLIED",
                 receipt: applyRes.receipt,
               };
-            } else if (applyRes.status === "STALE") {
-              completion = {
-                lease_id: assignment.lease_id,
-                epoch: assignment.epoch,
-                proposal_id: lease.proposalId,
-                task_type: "APPLY",
-                outcome: "STALE",
-                message: applyRes.reason,
-              };
             } else {
-              completion = {
-                lease_id: assignment.lease_id,
-                epoch: assignment.epoch,
-                proposal_id: lease.proposalId,
-                task_type: "APPLY",
-                outcome: "FAILED",
-                error_code: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "ROW_LIMIT_EXCEEDED" : applyRes.errorCode,
-                message: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "Row limit exceeded" : applyRes.message,
-              };
+              // A definite non-commit outcome does not need an undo preimage.
+              this.localStore.deletePreimage(this.config.tenantId, lease.proposalId);
+              pendingPreimageRows = null;
+              if (applyRes.status === "STALE") {
+                completion = {
+                  lease_id: assignment.lease_id,
+                  epoch: assignment.epoch,
+                  proposal_id: lease.proposalId,
+                  task_type: "APPLY",
+                  outcome: "STALE",
+                  message: applyRes.reason,
+                };
+              } else {
+                completion = {
+                  lease_id: assignment.lease_id,
+                  epoch: assignment.epoch,
+                  proposal_id: lease.proposalId,
+                  task_type: "APPLY",
+                  outcome: "FAILED",
+                  error_code: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "ROW_LIMIT_EXCEEDED" : applyRes.errorCode,
+                  message: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "Row limit exceeded" : applyRes.message,
+                };
+              }
             }
           }
         }
@@ -552,23 +562,7 @@ export class EdgeGateway {
     } catch (err) {
       const code = err instanceof HandrailError ? err.code : "INTERNAL_ERROR";
       if (applyDispatched) {
-        if (pendingPreimageRows) {
-          const undoExpiresAt = new Date(
-            now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
-          ).toISOString();
-          this.localStore.saveEncryptedPreimage(
-            this.config.tenantId,
-            {
-              proposalId: assignment.proposal.proposal_id,
-              actionVersion: assignment.proposal.action_version,
-              rows: pendingPreimageRows,
-            },
-            this.config.preimageKeyId,
-            this.config.preimageKeysById[this.config.preimageKeyId],
-            undoExpiresAt,
-            now.toISOString()
-          );
-        }
+        // The encrypted preimage was durably stored before APPLY was dispatched.
         completion = {
           lease_id: assignment.lease_id,
           epoch: assignment.epoch,
