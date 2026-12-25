@@ -140,6 +140,10 @@ export class EdgeGateway {
       reg.register(def);
     }
 
+    // Persist the highest accepted signed policy version so a restart cannot accept an older
+    // but still-validly-signed bundle replayed by a stale or compromised control-plane path.
+    this.localStore.acceptBundleWatermark(parsed.bundle_version, sha256Canonical(parsed));
+
     this.cachedBundle = parsed;
     this.bundleFetchedAt = this.now();
     this.localRegistry = reg;
