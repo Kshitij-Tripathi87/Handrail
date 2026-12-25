@@ -378,7 +378,6 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     const wrongEdgeResult = await wrongEdgeGateway.gateway.executeAssignment(wrongEdgeAssignment);
     expect(wrongEdgeResult.outcome).toBe("FAILED");
     expect(wrongEdgeResult.error_code).toBe("FORBIDDEN");
-    wrongEdgeGateway.gateway["localStore"].close();
 
     const revokedGateway = setupGateway(clock, undefined, [agentId]);
     await revokedGateway.gateway.refreshBundle();
