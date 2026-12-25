@@ -84,7 +84,7 @@ export const ActionDefinitionSchema = z
       .object({
         max_rows: z.number().int().positive().max(1000),
         allowed_environments: z.array(z.string().min(1)).min(1),
-        production_requires_human_approval: z.literal(true).or(z.boolean()),
+        production_requires_human_approval: z.literal(true),
       })
       .strict(),
     sensitivity: z
