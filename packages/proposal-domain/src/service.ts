@@ -974,7 +974,8 @@ export class ControlPlaneService {
     };
   }
 
-  async edgeClaimWork(tenantId: string, environmentId: string, leaseTtlMs = 30_000): Promise<EdgeTaskAssignment | null> {
+  async edgeClaimWork(tenantId: string, environmentId: string, edgeId: string, leaseTtlMs = 30_000): Promise<EdgeTaskAssignment | null> {
+    if (!edgeId) throw new HandrailError("INVALID_REQUEST", "Edge identity is required to claim work");
     const now = this.now();
     const leaseId = randomUUID();
     const claimed = await this.store.claimOutboxWork({
@@ -989,6 +990,7 @@ export class ControlPlaneService {
     const { outbox, proposal, approval } = claimed;
     const unsigned = {
       schema_version: 1 as const,
+      edge_id: edgeId,
       message_id: randomUUID(),
       nonce: randomBytes(16).toString("base64url"),
       lease_id: leaseId,
@@ -997,6 +999,7 @@ export class ControlPlaneService {
       expires_at: outbox.lease_expires_at ?? new Date(now.getTime() + leaseTtlMs).toISOString(),
       proposal: {
         proposal_id: proposal.id,
+        agent_id: proposal.agent_id,
         revision: proposal.revision,
         tenant_id: proposal.tenant_id,
         environment_id: proposal.environment_id,
