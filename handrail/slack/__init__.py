@@ -1,1 +1,0 @@
-"""Slack human approval integration."""

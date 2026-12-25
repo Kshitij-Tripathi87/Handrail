@@ -1,0 +1,8 @@
+flowchart TD
+    A[Set up target and agent] --> B[Run shadow proposals]
+    B --> C[Review 30-day report]
+    C --> D{Authorize separate live phase}
+    D -->|No| E[Stop or extend shadow]
+    D -->|Yes| F[Review and execute action]
+    F --> G[Verified]
+    F --> H[Reconciliation required]

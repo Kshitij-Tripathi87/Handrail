@@ -1,0 +1,29 @@
+# DESIGN FIXTURE ONLY: no evaluator or enforcement is supplied.
+# Fail closed until a validated parser, policy engine and authenticated context exist.
+schema_version: 1
+policy_id: demo-support-tier-v1
+environment: demo
+default_decision: deny
+valid_until: '2027-01-31T00:00:00Z'
+operations:
+  account.set_support_tier:
+    target: demo-postgres
+    allowed_resource_ids: [acct_demo_101, acct_demo_102]
+    allowed_fields: [support_tier]
+    allowed_transitions:
+      - from: standard
+        to: priority
+        decision: require_approval
+        approver_role: operations_approver
+        approval_ttl_seconds: 900
+    deny_if:
+      - missing_trusted_actor
+      - missing_resource_version
+      - missing_policy_version
+      - caller_has_direct_target_write_access
+      - operation_or_field_unknown
+      - target_or_resource_not_allowlisted
+      - approval_expired_or_already_used
+      - resource_version_changed
+      - policy_or_approver_revoked
+      - kill_switch_enabled

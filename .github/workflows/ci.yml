@@ -1,78 +1,64 @@
-name: CI
-
+name: Handrail v2 Day 3
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
+    branches: [feat/handrail-v2]
+  workflow_dispatch:
 permissions:
   contents: read
-
 jobs:
   verify:
-    name: Tests and static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     services:
-      target-postgres:
-        image: postgres:17
+      state:
+        image: postgres:16-alpine
         env:
-          POSTGRES_DB: handrail_target
-          POSTGRES_USER: handrail_test
-          POSTGRES_PASSWORD: handrail_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U handrail_test -d handrail_target"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      sidecar-postgres:
-        image: postgres:17
+          POSTGRES_PASSWORD: state_admin
+        ports: ["15432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 15
+      target:
+        image: postgres:16-alpine
         env:
-          POSTGRES_DB: handrail_store
-          POSTGRES_USER: handrail_test
-          POSTGRES_PASSWORD: handrail_test
-        ports:
-          - 55433:5432
-        options: >-
-          --health-cmd "pg_isready -U handrail_test -d handrail_store"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    env:
-      HANDRAIL_TEST_TARGET_DSN: postgresql://handrail_test:handrail_test@127.0.0.1:55432/handrail_target
-      HANDRAIL_TEST_STORE_DSN: postgresql://handrail_test:handrail_test@127.0.0.1:55433/handrail_store
+          POSTGRES_PASSWORD: target_admin
+        ports: ["15433:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
-      - name: Fetch source into a SHA-256 Git repository
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r --workspace-concurrency=1 build
+      - run: pnpm -r typecheck
+      - run: pnpm --filter @handrail/contracts test
+      - run: pnpm --filter @handrail/policy test
+      - run: pnpm --filter @handrail/evidence test
+      - run: node tools/day3-integration.mjs
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          HANDRAIL_DISPOSABLE_TEST: "yes"
+          STATE_ADMIN_URL: postgres://postgres:state_admin@127.0.0.1:15432/postgres
+          TARGET_ADMIN_URL: postgres://postgres:target_admin@127.0.0.1:15433/postgres
+          DATABASE_URL: postgres://handrail_api:local_demo_state_api@127.0.0.1:15432/postgres
+          TARGET_DATABASE_URL: postgres://handrail_reader:local_demo_target_reader@127.0.0.1:15433/postgres
+          WORKER_DATABASE_URL: postgres://handrail_worker:local_demo_state_worker@127.0.0.1:15432/postgres
+          WORKER_TARGET_DATABASE_URL: postgres://handrail_target_worker:local_demo_target_worker@127.0.0.1:15433/postgres
+      - run: docker compose -f deploy/compose/compose.yaml config --quiet
+      - run: docker compose -f deploy/compose/compose.yaml up -d --build --wait
+      - run: curl --fail http://127.0.0.1:3000/health
+      - name: Compose SDK and independent no-effect oracle
+        shell: bash
         run: |
           set -euo pipefail
-          git init --object-format=sha256
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          if [[ -n "$PR_NUMBER" ]]; then
-            fetch_ref="refs/pull/${PR_NUMBER}/head"
-          else
-            fetch_ref="$GITHUB_REF"
-          fi
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" \
-            fetch --no-tags --depth=1 origin "$fetch_ref"
-          git checkout --detach FETCH_HEAD
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install uv
-        run: python -m pip install --upgrade pip uv
-      - name: Install locked dependencies
-        run: uv sync --frozen --extra dev
-      - name: Run unit and PostgreSQL integration tests
-        run: uv run pytest -q -rs
-      - name: Run Ruff
-        run: uv run ruff check handrail tests
-      - name: Run mypy
-        run: uv run mypy
+          compose=(docker compose -f deploy/compose/compose.yaml)
+          query="SELECT account_id,support_tier,version FROM handrail.account ORDER BY account_id;"
+          before=$("${compose[@]}" exec -T target-db psql -U handrail_target -d handrail_target -Atc "$query")
+          HANDRAIL_TOKEN=handrail-day2-local-demo-token HANDRAIL_BASE_URL=http://127.0.0.1:3000 pnpm --filter @handrail/demo-agent start
+          after=$("${compose[@]}" exec -T target-db psql -U handrail_target -d handrail_target -Atc "$query")
+          test "$before" = "$after"
+          test "$("${compose[@]}" exec -T target-db psql -U handrail_target -d handrail_target -Atc 'SELECT count(*) FROM handrail.operation_ledger')" = 0
+          test "$("${compose[@]}" exec -T state-db psql -U handrail -d handrail -Atc 'SELECT count(*) FROM handrail.outbox')" = 0
+      - run: docker compose -f deploy/compose/compose.yaml logs
+        if: always()
+      - run: docker compose -f deploy/compose/compose.yaml down -v
+        if: always()

@@ -1,0 +1,5 @@
+# Starter artifacts
+
+These are Day-1 design fixtures, not an implementation or deployable security product. `policy.yaml` documents a proposed schema; there is no evaluator. `001_init.sql` creates only Handrail state tables; it does not create the customer's target operation or operation ledger, enforce tenancy, authenticate users, atomically consume approvals, enforce allowed transitions, protect an append-only log, or restrict database privileges. Applying this SQL alone does not stop or verify agent actions. Never use it on production until reviewed, implemented and tested. Separate credentials for agent, worker, customer target and state database are required.
+
+The Mermaid diagrams are preserved in Markdown. The Python builder renders DOCX with Graphviz if `dot` is installed. Rebuild the three documents with `python build_handrail_docx.py` after installing `python-docx`, `Pillow` and Graphviz; see the builder help. The master plan is included in the PRD source. Resulting pagination depends on installed fonts and office renderer.

@@ -1,0 +1,11 @@
+flowchart TD
+    A[Customer agent and SDK] --> B[Authenticated API]
+    B --> C[Preview and deterministic policy]
+    C --> D[(Action state and audit events)]
+    E[Human approval console] --> B
+    D --> F[Durable execution worker]
+    F --> G[Reviewed PostgreSQL operation]
+    G --> H[(Target business state and ledger)]
+    H --> I[Readback and reconciliation]
+    I --> D
+    D --> J[Receipt and evaluation evidence]

@@ -1,0 +1,7 @@
+packages:
+  - apps/*
+  - packages/*
+  - adapters/*
+  - examples/*
+allowBuilds:
+  esbuild: false
