@@ -427,15 +427,24 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
        has_table_privilege(current_user, 'public.customers', 'TRUNCATE') AS can_truncate,
        has_table_privilege(current_user, 'public.customers', 'REFERENCES') AS can_reference,
        has_table_privilege(current_user, 'public.customers', 'TRIGGER') AS can_trigger,
-       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', c.column_name, 'INSERT'))
-                   FROM information_schema.columns c
-                  WHERE c.table_schema = 'public' AND c.table_name = 'customers'), false) AS can_insert_columns,
-       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', c.column_name, 'UPDATE'))
-                   FROM information_schema.columns c
-                  WHERE c.table_schema = 'public' AND c.table_name = 'customers'), false) AS can_update_columns,
-       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', c.column_name, 'REFERENCES'))
-                   FROM information_schema.columns c
-                  WHERE c.table_schema = 'public' AND c.table_name = 'customers'), false) AS can_reference_columns`
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'INSERT'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_insert_columns,
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'UPDATE'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_update_columns,
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'REFERENCES'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_reference_columns`
   );
   const dml = dmlPrivileges.rows[0];
   const noDml = Boolean(dml) && !Object.values(dml).some(Boolean);
