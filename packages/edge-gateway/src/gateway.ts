@@ -99,6 +99,7 @@ export class EdgeGateway {
   private bundleFetchedAt: Date | null = null;
   private localRegistry = new ActionRegistry();
   private localKillSwitch = false;
+  private readonly revokedAgentIds = new Set<string>();
 
   constructor(params: {
     config: EdgeGatewayConfig;
@@ -144,6 +145,7 @@ export class EdgeGateway {
     // but still-validly-signed bundle replayed by a stale or compromised control-plane path.
     this.localStore.acceptBundleWatermark(parsed.bundle_version, sha256Canonical(parsed));
 
+    for (const agentId of parsed.revoked_agent_ids) this.revokedAgentIds.add(agentId);
     this.cachedBundle = parsed;
     this.bundleFetchedAt = this.now();
     this.localRegistry = reg;
@@ -181,7 +183,7 @@ export class EdgeGateway {
     ) {
       throw new HandrailError("FORBIDDEN", "Assignment tenant/environment mismatch");
     }
-    if (bundle.revoked_agent_ids.includes(assignment.proposal.agent_id)) {
+    if (bundle.revoked_agent_ids.includes(assignment.proposal.agent_id) || this.revokedAgentIds.has(assignment.proposal.agent_id)) {
       throw new HandrailError("FORBIDDEN", "Assignment requester agent has been revoked");
     }
     const now = this.now();
@@ -228,6 +230,9 @@ export class EdgeGateway {
     if (hb.kill_switch_active) {
       this.localKillSwitch = true;
     }
+    // Revocation is monotonic at the edge: a revoked principal stays blocked for
+    // this edge identity. Re-enable by provisioning a new agent identity.
+    for (const agentId of hb.revoked_agent_ids) this.revokedAgentIds.add(agentId);
 
     const assignment = await this.client.claimWork({ edge_id: this.config.edgeId, lease_ttl_ms: 30_000 });
     if (!assignment) return false;
