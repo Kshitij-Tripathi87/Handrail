@@ -114,17 +114,27 @@ export class OidcClient {
       this.config.tokenEndpoint &&
       this.config.jwksUri
     ) {
-      return {
+      const explicit = {
         issuer: this.config.issuer,
         authorization_endpoint: this.config.authorizationEndpoint,
         token_endpoint: this.config.tokenEndpoint,
         jwks_uri: this.config.jwksUri,
       };
+      for (const endpoint of [explicit.authorization_endpoint, explicit.token_endpoint, explicit.jwks_uri]) {
+        const endpointUrl = new URL(endpoint);
+        if ((endpointUrl.protocol !== "https:" && !this.config.allowHttpIssuer) || endpointUrl.username || endpointUrl.password || endpointUrl.hash) {
+          throw new HandrailError("POLICY_UNAVAILABLE", "OIDC configuration contains an unsafe endpoint URL");
+        }
+      }
+      return explicit;
     }
     if (this.discoveryCache) return this.discoveryCache;
 
     const wellKnownUrl = `${this.config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`;
-    const res = await this.fetchImpl(wellKnownUrl, { headers: { Accept: "application/json" } });
+    const res = await this.fetchImpl(wellKnownUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!res.ok) {
       throw new HandrailError("POLICY_UNAVAILABLE", `OIDC discovery failed with HTTP ${res.status}`);
     }
