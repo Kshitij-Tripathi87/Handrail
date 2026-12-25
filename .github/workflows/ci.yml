@@ -15,14 +15,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -49,14 +48,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -84,14 +82,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -135,14 +132,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -187,14 +183,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -229,14 +224,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -262,14 +256,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
@@ -295,14 +288,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          FETCH_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${REPOSITORY}.git"
           auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${FETCH_REF}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
           actual_sha="$(git rev-parse FETCH_HEAD)"
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
