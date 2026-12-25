@@ -180,7 +180,7 @@ jobs:
     env:
       HANDRAIL_TEST_ENGINES: mysql
       MYSQL_TARGET_URL: mysql://handrail_test:handrail_test_only@127.0.0.1:3306/handrail_target_test
-      MYSQL_CA_CERT_PATH: ${{ runner.temp }}/mysql-ca.pem
+      MYSQL_CA_CERT_PATH: /tmp/handrail-mysql-ca.pem
     steps:
       - name: Checkout exact SHA-256 source commit
         shell: bash
