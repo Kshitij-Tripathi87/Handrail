@@ -163,6 +163,7 @@ export type EdgeTaskType = z.infer<typeof EdgeTaskType>;
 export const EdgeTaskAssignmentPayloadSchema = z
   .object({
     schema_version: z.literal(1),
+    edge_id: z.string().uuid(),
     message_id: z.string().uuid(),
     nonce: z.string().min(1),
     lease_id: z.string().uuid(),
@@ -172,6 +173,7 @@ export const EdgeTaskAssignmentPayloadSchema = z
     proposal: z
       .object({
         proposal_id: z.string().uuid(),
+        agent_id: z.string().uuid(),
         revision: z.number().int().nonnegative(),
         tenant_id: z.string().uuid(),
         environment_id: z.string().uuid(),
