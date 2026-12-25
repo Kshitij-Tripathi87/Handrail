@@ -611,7 +611,11 @@ export class EdgeGateway {
 
 function computePreviewEnvelope(
   plan: ReturnType<typeof compileActionPlan>,
-  snapshot: { rowCount: number; targetSetDigest: string; rows: Array<{ values: Record<string, unknown> }> },
+  snapshot: {
+    rowCount: number;
+    targetSetDigest: string;
+    rows: Array<{ pkKey: string; pkValues: unknown[]; values: Record<string, unknown> }>;
+  },
   sensitivity: { display_columns: string[]; redact_columns: string[] },
   policyVersion: number,
   policyDigest: string
@@ -621,11 +625,19 @@ function computePreviewEnvelope(
     plan.updateValues,
     sensitivity
   );
+  // Bind approval to the complete unredacted source snapshot and proposed values.
+  // Only the hash is sent to the Control Plane; sensitive values remain local to the edge.
+  const sourceSnapshotDigest = sha256Canonical(
+    snapshot.rows.map((row) => ({ pkKey: row.pkKey, pkValues: row.pkValues, values: row.values }))
+  );
+  const proposedValuesDigest = sha256Canonical(plan.updateValues);
   const previewDigest = sha256Canonical({
     action: plan.action,
     actionVersion: plan.actionVersion,
     targetSetDigest: snapshot.targetSetDigest,
     rowCount: snapshot.rowCount,
+    sourceSnapshotDigest,
+    proposedValuesDigest,
     redactedDiff,
     policyVersion,
     policyDigest,
