@@ -2,10 +2,10 @@ name: Handrail CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections]
   workflow_dispatch:
 
 concurrency:
