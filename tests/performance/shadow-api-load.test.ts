@@ -29,7 +29,7 @@ describe("shadow API throughput qualification", () => {
           const index = nextIndex++;
           if (index >= requestCount) return;
           const scheduledAt = startedAt + index * intervalMs;
-          const wait = scheduledAt - Date.now();
+          const wait = scheduledAt - performance.now();
           if (wait > 0) await sleep(wait);
 
           const requestStarted = performance.now();
@@ -68,9 +68,9 @@ describe("shadow API throughput qualification", () => {
       };
 
       await Promise.all(Array.from({ length: 10 }, () => worker()));
-      const remainingWindow = startedAt + durationMs - Date.now();
+      const remainingWindow = startedAt + durationMs - performance.now();
       if (remainingWindow > 0) await sleep(remainingWindow);
-      const finishedAt = Date.now();
+      const finishedAt = performance.now();
       const sorted = [...latencies].sort((a, b) => a - b);
       const percentile = (p: number) => sorted[Math.min(sorted.length - 1, Math.ceil(p * sorted.length) - 1)] ?? 0;
       const report = {
