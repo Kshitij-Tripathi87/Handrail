@@ -6,7 +6,7 @@
 
 services:
   cp-postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: handrail_cp
       POSTGRES_PASSWORD: handrail_cp_dev_only
@@ -22,7 +22,7 @@ services:
       - control-plane-net
 
   target-postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: handrail_target
       POSTGRES_PASSWORD: handrail_target_dev_only
@@ -38,7 +38,7 @@ services:
       - customer-private-net
 
   target-mysql:
-    image: mysql:8.4
+    image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
     profiles: ["mysql-fixture"]
     environment:
       MYSQL_USER: handrail_target
