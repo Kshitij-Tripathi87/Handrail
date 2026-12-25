@@ -34,6 +34,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
   const tenantId = randomUUID();
   const envId = randomUUID();
   const edgeId = randomUUID();
+  const agentId = randomUUID();
   const preimageKey = randomBytes(32);
 
   const registry = new ActionRegistry();
@@ -49,7 +50,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     targetDb = null;
   });
 
-  function setupGateway(clock: MutableTestClock, fault?: TestFaultInjector) {
+  function setupGateway(clock: MutableTestClock, fault?: TestFaultInjector, revokedAgentIds: string[] = []) {
     targetDb = openSqliteConnection(":memory:");
     targetDb.exec(readFileSync(resolve(root, "db/target/002_customers_sqlite.sql"), "utf8"));
     targetDb.exec(
@@ -68,7 +69,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       issued_at: clock.nowIso(),
       expires_at: new Date(clock.nowMs() + 3600_000).toISOString(),
       kill_switch_active: false,
-      revoked_agent_ids: [] as string[],
+      revoked_agent_ids: revokedAgentIds,
       action_definitions: [customerDef],
       policy_versions: [
         {
@@ -143,6 +144,8 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     params: {
       taskType: "PREVIEW" | "APPLY" | "UNDO" | "RECONCILE";
       proposalId: string;
+      agentId?: string;
+      targetEdgeId?: string;
       targetSetDigest?: string;
       previewDigest?: string;
       kid?: string;
@@ -166,7 +169,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       expires_at: new Date(clock.nowMs() + 60_000).toISOString(),
       proposal: {
         proposal_id: params.proposalId,
-        agent_id: params.agentId ?? randomUUID(),
+        agent_id: params.agentId ?? agentId,
         revision: 1,
         tenant_id: tenantId,
         environment_id: envId,
@@ -361,6 +364,31 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       support_tier: string;
     };
     expect(afterRetry.support_tier).toBe("priority");
+  });
+
+  it("rejects assignments addressed to another edge and assignments from revoked agents", async () => {
+    const clock = new MutableTestClock();
+    const wrongEdgeGateway = setupGateway(clock);
+    await wrongEdgeGateway.gateway.refreshBundle();
+    const wrongEdgeAssignment = makeSignedAssignment(clock, {
+      taskType: "PREVIEW",
+      proposalId: randomUUID(),
+      targetEdgeId: randomUUID(),
+    });
+    const wrongEdgeResult = await wrongEdgeGateway.gateway.executeAssignment(wrongEdgeAssignment);
+    expect(wrongEdgeResult.outcome).toBe("FAILED");
+    expect(wrongEdgeResult.error_code).toBe("FORBIDDEN");
+    wrongEdgeGateway.gateway["localStore"].close();
+
+    const revokedGateway = setupGateway(clock, undefined, [agentId]);
+    await revokedGateway.gateway.refreshBundle();
+    const revokedAssignment = makeSignedAssignment(clock, {
+      taskType: "PREVIEW",
+      proposalId: randomUUID(),
+    });
+    const revokedResult = await revokedGateway.gateway.executeAssignment(revokedAssignment);
+    expect(revokedResult.outcome).toBe("FAILED");
+    expect(revokedResult.error_code).toBe("FORBIDDEN");
   });
 
 });
