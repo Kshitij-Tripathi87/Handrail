@@ -149,12 +149,15 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       privKey?: string;
       nonce?: string;
       approvalArtifact?: SignedApprovalArtifact;
+      agentId?: string;
+      targetEdgeId?: string;
     }
   ): EdgeTaskAssignment {
     const kid = params.kid ?? "k1";
     const privKey = params.privKey ?? keys.privateKey;
     const unsigned = {
       schema_version: 1 as const,
+      edge_id: params.targetEdgeId ?? edgeId,
       message_id: randomUUID(),
       nonce: params.nonce ?? randomUUID(),
       lease_id: randomUUID(),
@@ -163,6 +166,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       expires_at: new Date(clock.nowMs() + 60_000).toISOString(),
       proposal: {
         proposal_id: params.proposalId,
+        agent_id: params.agentId ?? randomUUID(),
         revision: 1,
         tenant_id: tenantId,
         environment_id: envId,
