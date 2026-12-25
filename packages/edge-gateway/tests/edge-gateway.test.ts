@@ -275,4 +275,88 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     );
     expect(undoRes.outcome).toBe("UNDONE");
   });
+  it("retains the encrypted preimage when the target commits but the edge loses the response (T19)", async () => {
+    const clock = new MutableTestClock();
+    const fault = new TestFaultInjector();
+    const { gateway } = setupGateway(clock, fault);
+    await gateway.refreshBundle();
+
+    const pid = randomUUID();
+    const preview = await gateway.executeAssignment(
+      makeSignedAssignment(clock, { taskType: "PREVIEW", proposalId: pid })
+    );
+    expect(preview.outcome).toBe("PREVIEW_OK");
+
+    const unsignedArtifact = {
+      schema_version: 1 as const,
+      artifact_id: randomUUID(),
+      proposal_id: pid,
+      tenant_id: tenantId,
+      environment_id: envId,
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      policy_version: 1,
+      proposal_digest: "req-1",
+      preview_digest: preview.preview_digest!,
+      target_set_digest: preview.target_set_digest!,
+      reviewer_subject_id: "rev-1",
+      approved_at: clock.nowIso(),
+      expires_at: new Date(clock.nowMs() + 300_000).toISOString(),
+      nonce: randomUUID(),
+      kid: "k1",
+    };
+    const artifact: SignedApprovalArtifact = {
+      ...unsignedArtifact,
+      signature: signEnvelope<SignedApprovalArtifact>(unsignedArtifact, keys.privateKey),
+    };
+
+    fault.injectOnce("after_db_commit_before_sync", () => {
+      throw new Error("simulated edge response loss after target commit");
+    });
+
+    const uncertain = await gateway.executeAssignment(
+      makeSignedAssignment(clock, {
+        taskType: "APPLY",
+        proposalId: pid,
+        targetSetDigest: preview.target_set_digest,
+        previewDigest: preview.preview_digest,
+        approvalArtifact: artifact,
+      })
+    );
+    expect(uncertain.outcome).toBe("RECONCILIATION_REQUIRED");
+
+    // The target did commit, and the undo material must survive the lost response.
+    const changed = targetDb!.prepare("SELECT support_tier FROM customers WHERE customer_id = ?").get("cus_101") as {
+      support_tier: string;
+    };
+    expect(changed.support_tier).toBe("priority");
+
+    const preimage = localStore!.loadDecryptedPreimage(
+      tenantId,
+      pid,
+      { "aes-k1": preimageKey },
+      clock.nowDate()
+    );
+    expect(preimage.rows).toHaveLength(1);
+    expect(preimage.rows[0].beforeValues.support_tier).toBe("standard");
+    expect(preimage.rows[0].appliedValues.support_tier).toBe("priority");
+
+    // A retry resolves from the durable target receipt; it does not apply twice.
+    const recovered = await gateway.executeAssignment(
+      makeSignedAssignment(clock, {
+        taskType: "APPLY",
+        proposalId: pid,
+        targetSetDigest: preview.target_set_digest,
+        previewDigest: preview.preview_digest,
+        approvalArtifact: artifact,
+      })
+    );
+    expect(recovered.outcome).toBe("APPLIED");
+    expect(recovered.receipt?.proposalId).toBe(pid);
+    const afterRetry = targetDb!.prepare("SELECT support_tier FROM customers WHERE customer_id = ?").get("cus_101") as {
+      support_tier: string;
+    };
+    expect(afterRetry.support_tier).toBe("priority");
+  });
+
 });
