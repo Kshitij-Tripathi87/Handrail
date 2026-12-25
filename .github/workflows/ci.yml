@@ -180,6 +180,7 @@ jobs:
     env:
       HANDRAIL_TEST_ENGINES: mysql
       MYSQL_TARGET_URL: mysql://handrail_test:handrail_test_only@127.0.0.1:3306/handrail_target_test
+      MYSQL_CA_CERT_PATH: ${{ runner.temp }}/mysql-ca.pem
     steps:
       - name: Checkout exact SHA-256 source commit
         shell: bash
@@ -205,6 +206,15 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Pin TLS CA from the ephemeral MySQL 8.4 service
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$MYSQL_SERVICE_ID"
+          docker cp "$MYSQL_SERVICE_ID:/var/lib/mysql/ca.pem" "$MYSQL_CA_CERT_PATH"
+          chmod 600 "$MYSQL_CA_CERT_PATH"
+          openssl x509 -in "$MYSQL_CA_CERT_PATH" -noout -subject
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
       - run: pnpm --filter @handrail/tests test:adapter
