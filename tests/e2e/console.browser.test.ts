@@ -201,8 +201,8 @@ describe("real Chromium shadow observer console", () => {
 
       browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-      page.on("pageerror", (err) => browserErrors.push(err.message));
-      await page.route(`${issuer}/authorize**`, async (route) => {
+      page.on("pageerror", (err: Error) => browserErrors.push(err.message));
+      await page.route(`${issuer}/authorize**`, async (route: { request(): { url(): string }; fulfill(options: { status: number; contentType: string; body: string }): Promise<void> }) => {
         const authUrl = new URL(route.request().url());
         expect(authUrl.searchParams.get("response_type")).toBe("code");
         expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
