@@ -19,6 +19,7 @@ services:
     volumes:
       - cp_postgres_data:/var/lib/postgresql/data
       - ../../db/migrations/002_handbook_v1_schema.sql:/docker-entrypoint-initdb.d/002_handbook_v1_schema.sql:ro
+      - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/003_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
       interval: 10s
