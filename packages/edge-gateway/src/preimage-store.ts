@@ -60,11 +60,61 @@ export class EdgeLocalStore {
         nonce TEXT PRIMARY KEY,
         expires_at TEXT NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS edge_bundle_watermark (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        bundle_version INTEGER NOT NULL,
+        bundle_digest TEXT NOT NULL
+      ) STRICT;
     `);
   }
 
   close(): void {
     this.db.close();
+  }
+
+  acceptBundleWatermark(bundleVersion: number, bundleDigest: string): void {
+    if (!Number.isSafeInteger(bundleVersion) || bundleVersion < 1 || !bundleDigest) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid signed bundle watermark");
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db
+        .prepare("SELECT bundle_version, bundle_digest FROM edge_bundle_watermark WHERE singleton = 1")
+        .get() as { bundle_version: number; bundle_digest: string } | undefined;
+
+      if (current && bundleVersion < Number(current.bundle_version)) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Refusing signed policy bundle rollback");
+      }
+      if (current && bundleVersion === Number(current.bundle_version) && bundleDigest !== current.bundle_digest) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Conflicting signed policy bundle at an already accepted version");
+      }
+      if (!current) {
+        this.db
+          .prepare("INSERT INTO edge_bundle_watermark (singleton, bundle_version, bundle_digest) VALUES (1, ?, ?)")
+          .run(bundleVersion, bundleDigest);
+      } else if (bundleVersion > Number(current.bundle_version)) {
+        this.db
+          .prepare("UPDATE edge_bundle_watermark SET bundle_version = ?, bundle_digest = ? WHERE singleton = 1")
+          .run(bundleVersion, bundleDigest);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure; preserve the original error.
+      }
+      throw err;
+    }
+  }
+
+  getBundleWatermark(): { bundleVersion: number; bundleDigest: string } | null {
+    const row = this.db
+      .prepare("SELECT bundle_version, bundle_digest FROM edge_bundle_watermark WHERE singleton = 1")
+      .get() as { bundle_version: number; bundle_digest: string } | undefined;
+    return row ? { bundleVersion: Number(row.bundle_version), bundleDigest: row.bundle_digest } : null;
   }
 
   consumeNonce(nonce: string, expiresAtIso: string, nowIso: string): boolean {
