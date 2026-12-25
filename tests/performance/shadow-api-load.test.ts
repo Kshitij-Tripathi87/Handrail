@@ -1,3 +1,6 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { cpus, totalmem } from "node:os";
 import { describe, expect, it } from "vitest";
 import { createFullPilotHarness } from "../support/integration-harness.js";
 
@@ -89,9 +92,14 @@ describe("shadow API throughput qualification", () => {
           runtime: process.version,
           platform: process.platform,
           arch: process.arch,
+          cpu_count: cpus().length,
+          memory_bytes: totalmem(),
         },
         sample_failures: failures.slice(0, 10),
       };
+      const evidenceDir = resolve(import.meta.dirname, "../../test-results");
+      mkdirSync(evidenceDir, { recursive: true });
+      writeFileSync(resolve(evidenceDir, "shadow-api-load.json"), JSON.stringify(report, null, 2));
       process.stdout.write(`HANDRAIL_LOAD_REPORT=${JSON.stringify(report)}\n`);
       expect(accepted, JSON.stringify(report)).toBe(requestCount);
       expect(failures, JSON.stringify(report)).toHaveLength(0);
