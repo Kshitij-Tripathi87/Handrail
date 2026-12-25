@@ -1,19 +1,9 @@
-# Local configuration and secrets
+node_modules/
+dist/
+*.log
 .env
 .env.*
-!.env.example
-handrail.yaml
-config.local.yaml
-secrets/
-*.pem
-*.key
-
-# Local dependencies and generated files
-.venv/
-venv/
-node_modules/
-__pycache__/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-*.py[cod]
+.DS_Store
+coverage/
+generated_docs/
+*.tsbuildinfo

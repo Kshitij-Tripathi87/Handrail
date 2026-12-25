@@ -1,0 +1,27 @@
+flowchart TD
+    subgraph Outside[Customer agent environment]
+      A[Customer agent or app]
+    end
+    subgraph Control[Customer-hosted Handrail]
+      B[API and identity]
+      C[Policy evaluator and proposal service]
+      D[(State DB and outbox)]
+      E[Execution worker]
+      F[Verification and reconciliation]
+      G[Evidence and export]
+    end
+    subgraph Target[Protected application]
+      H[Scoped target operation]
+      I[(Business state and operation ledger)]
+    end
+    J[Human web console] --> B
+    A -->|Scoped SDK or REST| B
+    B --> C
+    C --> D
+    D -->|Claim READY work| E
+    E --> H
+    H --> I
+    E --> F
+    F -->|Readback| I
+    F --> D
+    D --> G

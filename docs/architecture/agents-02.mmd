@@ -1,0 +1,20 @@
+sequenceDiagram
+    participant A as Customer agent
+    participant P as API and policy
+    participant H as Human reviewer
+    participant W as Worker
+    participant T as Target operation
+    A->>P: Typed proposal and idempotency key
+    P->>T: Scoped preview read
+    T-->>P: Observed state and version
+    P-->>A: Awaiting approval and action ID
+    H->>P: Authenticated decision for exact proposal
+    P->>P: Atomic approval and READY event
+    W->>P: Claim; revalidate policy, authority, stop
+    W->>T: Reviewed function, action ID, version
+    T-->>W: Target ledger result
+    W->>T: Independent readback
+    T-->>W: Observed postcondition and version
+    W->>P: Persist evidence and outcome
+    A->>P: Get action status
+    P-->>A: Verified or explicit other outcome

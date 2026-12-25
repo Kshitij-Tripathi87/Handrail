@@ -1,0 +1,17 @@
+flowchart TD
+    A[Agent or application] -->|Typed proposal and identity| B[API and validation]
+    B --> C[Action store and event log]
+    B --> D[Policy decision]
+    D -->|Deny| C
+    D -->|Approval required| E[Human approval console]
+    E --> C
+    D -->|Allowed| F[Durable worker]
+    E -->|Approved| F
+    F --> G[PostgreSQL adapter]
+    G --> H[Reviewed target operation]
+    H --> I[Target state and operation ledger]
+    I -->|Readback| G
+    G --> C
+    C --> J[Receipt and evidence export]
+    K[Admin and kill switch] --> B
+    K --> F

@@ -1,0 +1,13 @@
+flowchart TD
+    subgraph Client[Customer environment]
+      A[Agent workload] --> B[Handrail API and console]
+      B --> C[Handrail state PostgreSQL]
+      B --> D[Worker]
+      D --> E[Reviewed target function]
+      E --> F[Customer application database]
+      D --> C
+      C --> G[Encrypted backups]
+      B --> H[Customer metrics and logs]
+    end
+    I[Operator browser] -->|TLS| B
+    J[Security admin] -->|Scoped secrets and access| D

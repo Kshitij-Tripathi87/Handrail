@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #111827;
+  background-color: #f8f9fa;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+/* Status colors must always be paired with textual labels */
+.status-verified { color: #16a34a; }
+.status-failed { color: #dc2626; }
+.status-shadow { color: #7c3aed; }
+.status-pending { color: #d97706; }
+.status-unknown { color: #6b7280; }
+
+/* Focus rings for keyboard navigation */
+:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+/* Monospace for IDs, versions, code */
+.mono {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.875em;
+}

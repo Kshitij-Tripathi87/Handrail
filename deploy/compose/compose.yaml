@@ -1,0 +1,77 @@
+# Disposable Day 3 shadow-only stack. Do not use on customer data.
+services:
+  state-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: handrail
+      POSTGRES_PASSWORD: handrail
+      POSTGRES_DB: handrail
+    networks: [state-net]
+    volumes:
+      - state-db-data:/var/lib/postgresql/data
+      - ../../db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U handrail -d handrail && psql -U handrail -d handrail -tAc 'SELECT count(*) FROM handrail.human_sessions'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  target-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: handrail_target
+      POSTGRES_PASSWORD: target
+      POSTGRES_DB: handrail_target
+    networks: [target-net]
+    volumes:
+      - target-db-data:/var/lib/postgresql/data
+      - ../../db/target:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U handrail_target -d handrail_target && psql -U handrail_target -d handrail_target -tAc \"SELECT 1 FROM pg_roles WHERE rolname='handrail_target_worker'\" | grep -qx 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  api:
+    networks: [state-net, target-net, ingress-net]
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.api
+    depends_on:
+      state-db: {condition: service_healthy}
+      target-db: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgres://handrail_api:local_demo_state_api@state-db:5432/handrail
+      TARGET_DATABASE_URL: postgres://handrail_reader:local_demo_target_reader@target-db:5432/handrail_target
+      PORT: 3000
+      NODE_ENV: development
+      HANDRAIL_CONSOLE_ORIGIN: http://127.0.0.1:5173
+    ports: ["127.0.0.1:3000:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  worker:
+    networks: [state-net, target-net]
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.worker
+    depends_on:
+      state-db: {condition: service_healthy}
+      target-db: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgres://handrail_worker:local_demo_state_worker@state-db:5432/handrail
+      TARGET_DATABASE_URL: postgres://handrail_target_worker:local_demo_target_worker@target-db:5432/handrail_target
+      NODE_ENV: development
+    healthcheck:
+      test: ["CMD", "node", "-e", "const t=Number(require('fs').readFileSync('/tmp/handrail-worker-ready','utf8')); process.exit(Date.now()-t<20000?0:1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+volumes:
+  state-db-data:
+  target-db-data:
+
+networks:
+  state-net: {internal: true}
+  target-net: {internal: true}
+  ingress-net: {}
