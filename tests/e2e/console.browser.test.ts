@@ -218,7 +218,14 @@ describe("real Chromium shadow observer console", () => {
         });
       });
 
+      const authConfigResponse = page.waitForResponse(
+        (response) => response.url().endsWith("/auth/config") && response.request().method() === "GET"
+      );
       await page.goto(`${baseUrl}/settings`);
+      const authConfig = await authConfigResponse;
+      expect(authConfig.status()).toBe(200);
+      expect((await authConfig.json()).oidc_enabled).toBe(true);
+      await page.getByRole("heading", { name: "Operator Settings" }).waitFor({ state: "visible" });
       const oidcLink = page.getByRole("link", { name: /Sign In with OIDC/i });
       await oidcLink.waitFor({ state: "visible" });
       await oidcLink.focus();
