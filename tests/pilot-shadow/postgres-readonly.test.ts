@@ -96,6 +96,7 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
         await adminPool.query(`REVOKE ALL ON TABLE public.customers FROM ${roleName}`).catch(() => {});
         await adminPool.query(`REVOKE ALL ON SCHEMA public FROM ${roleName}`).catch(() => {});
         await adminPool.query(`REVOKE ALL ON DATABASE "${dbName}" FROM ${roleName}`).catch(() => {});
+        await adminPool.query(`DROP ROLE IF EXISTS handrail_ro_priv_parent_ci`).catch(() => {});
         await adminPool.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});
         await adminPool.end();
       }
