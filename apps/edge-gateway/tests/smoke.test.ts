@@ -68,7 +68,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
     expect(() =>
       validateEdgeRuntimeConfig({
         ...baseProdEnv,
-        HANDRAIL_EDGE_SHADOW_ONLY: "false",
+        HANDRAIL_EDGE_SHADOW_ONLY: "true",
         HANDRAIL_PREIMAGE_KEY_HEX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       })
     ).toThrow(/demo default key/i);
