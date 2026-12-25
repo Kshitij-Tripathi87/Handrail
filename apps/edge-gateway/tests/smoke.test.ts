@@ -63,7 +63,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
     // Non-shadow edge requires preimage key and rejects demo key
     expect(() =>
       validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_SHADOW_ONLY: "false" })
-    ).toThrow(/shadow-only/);
+    ).toThrow(/HANDRAIL_EDGE_SHADOW_ONLY/);
 
     expect(() =>
       validateEdgeRuntimeConfig({
