@@ -28,6 +28,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       HANDRAIL_ENVIRONMENT_NAME: "pilot-shadow",
       HANDRAIL_DB_ENGINE: "postgres",
       HANDRAIL_DB_URL: "postgresql://handrail_shadow_reader:secret@pg.internal:5432/crm",
+      HANDRAIL_DB_CA_FILE: "/run/secrets/partner_pg_ca.pem",
     };
 
     const valid = validateEdgeRuntimeConfig(baseProdEnv);
@@ -44,6 +45,16 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_DEPLOYMENT_MODE: "local-dev" })
     ).toThrow(/local-dev/);
 
+    // A missing target CA must fail before a production connection is attempted.
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_DB_CA_FILE: undefined })
+    ).toThrow(/HANDRAIL_DB_CA_FILE/);
+
+    // Production pilot Edge cannot switch to a different target engine.
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_DB_ENGINE: "mysql" })
+    ).toThrow(/PostgreSQL only/);
+
     // Placeholder edge token forbidden in production
     expect(() =>
       validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_TOKEN: "edge-local-dev-token" })
@@ -52,7 +63,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
     // Non-shadow edge requires preimage key and rejects demo key
     expect(() =>
       validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_SHADOW_ONLY: "false" })
-    ).toThrow(/HANDRAIL_PREIMAGE_KEY_HEX/);
+    ).toThrow(/shadow-only/);
 
     expect(() =>
       validateEdgeRuntimeConfig({
