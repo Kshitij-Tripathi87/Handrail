@@ -41,6 +41,26 @@ try {
  await check("different request conflicts",async()=>assert.equal((await request("valid",{...proposal,reason:"changed"})).status,409));
  await check("concurrent duplicate keys create one action",async()=>{const r=await Promise.all(Array.from({length:5},()=>request("concurrent")));assert.ok(r.every(x=>x.status===202&&x.body.actionId===r[0].body.actionId));});
  await check("agent can get durable action and event",async()=>{const r=await fetch(base+"/v1/actions/"+action,{headers:{authorization:"Bearer "+token}});assert.equal(r.status,200);const b=await r.json();assert.equal(b.state,"SHADOW_RECORDED");assert.equal(b.events.length,1);});
+ // PR #5: preserve the retired predicate-membership regression's safety intent.
+ // V2 binds a single named resource; this is shadow scope isolation, not live execution.
+ await check("new same-tier row cannot expand a recorded named action",async()=>{
+  const extraId="acct_phantom_pr5";
+  await target.query("INSERT INTO handrail.account(account_id,account_name,support_tier,version) VALUES ($1,$2,'standard',1)",[extraId,"Synthetic phantom account"]);
+  try{
+   const afterInsertion=await snapshot();
+   const replay=await request("valid");
+   assert.equal(replay.status,202);assert.equal(replay.body.actionId,action);
+   assert.equal((await request("valid",{...proposal,resourceId:extraId})).status,409);
+   const unlisted=await request("phantom-unlisted",{...proposal,resourceId:extraId});
+   assert.equal(unlisted.status,422);assert.equal(unlisted.body.state,"DENIED");
+   const bound=await state.query("SELECT resource_id,request_body FROM handrail.actions WHERE id=$1",[action]);
+   assert.equal(bound.rows.length,1);
+   assert.equal(bound.rows[0].resource_id,proposal.resourceId);
+   assert.equal(bound.rows[0].request_body.resourceId,proposal.resourceId);
+   assert.deepEqual(await snapshot(),afterInsertion);
+   assert.equal((await state.query("SELECT count(*)::int AS n FROM handrail.outbox")).rows[0].n,0);
+  }finally{await target.query("DELETE FROM handrail.account WHERE account_id=$1",[extraId]);}
+ });
  await check("scripted SDK demo against actual API",async()=>{
   const demo=spawn("pnpm",["--filter","@handrail/demo-agent","start"],{env:{...env,HANDRAIL_BASE_URL:base,HANDRAIL_TOKEN:token},stdio:"inherit"});
   await new Promise((resolve,reject)=>{demo.once("error",reject);demo.once("exit",code=>code===0?resolve():reject(new Error("SDK demo exited "+code)));});
