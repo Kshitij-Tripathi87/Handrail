@@ -390,4 +390,19 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     expect(revokedResult.error_code).toBe("FORBIDDEN");
   });
 
+  it("persists a monotonic policy bundle watermark and rejects rollback or same-version substitution", () => {
+    const store = new EdgeLocalStore(":memory:");
+    try {
+      store.acceptBundleWatermark(4, "digest-v4");
+      expect(store.getBundleWatermark()).toEqual({ bundleVersion: 4, bundleDigest: "digest-v4" });
+      expect(() => store.acceptBundleWatermark(3, "digest-v3")).toThrow(/rollback/i);
+      expect(() => store.acceptBundleWatermark(4, "different-digest")).toThrow(/conflicting/i);
+      expect(store.getBundleWatermark()).toEqual({ bundleVersion: 4, bundleDigest: "digest-v4" });
+      store.acceptBundleWatermark(5, "digest-v5");
+      expect(store.getBundleWatermark()).toEqual({ bundleVersion: 5, bundleDigest: "digest-v5" });
+    } finally {
+      store.close();
+    }
+  });
+
 });
