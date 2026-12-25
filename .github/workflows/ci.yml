@@ -118,7 +118,7 @@ jobs:
     needs: static
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: handrail_test
           POSTGRES_PASSWORD: handrail_test_only
@@ -168,7 +168,7 @@ jobs:
     needs: static
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
         env:
           MYSQL_USER: handrail_test
           MYSQL_PASSWORD: handrail_test_only
@@ -356,7 +356,7 @@ jobs:
     needs: static
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: handrail_cp
           POSTGRES_PASSWORD: handrail_cp_ci_only
@@ -431,7 +431,7 @@ jobs:
             -e PGPASSWORD=handrail_cp_ci_only \
             -e SOURCE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_source" \
             -e RESTORE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_restore" \
-            postgres:16-alpine sh -eu -c '
+            postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 sh -eu -c '
               psql "$SOURCE_DB_URL" -f /work/db/migrations/002_handbook_v1_schema.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
