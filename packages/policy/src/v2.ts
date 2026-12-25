@@ -182,10 +182,7 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
   }
 
   // ADR-006: production writes always require authenticated human approval during pilot.
-  if (
-    rule.decision === "require_approval" ||
-    (input.environment === "production" && input.actionDef.limits.production_requires_human_approval)
-  ) {
+  if (input.environment === "production" || rule.decision === "require_approval") {
     return {
       decision: "REQUIRE_APPROVAL",
       reason: `Human reviewer approval required (role: ${rule.approver_role})`,
