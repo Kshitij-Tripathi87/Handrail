@@ -407,11 +407,8 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
   }
 
   const forbiddenMutations: Array<[string, string]> = [
-    [
-      "deny_insert",
-      `INSERT INTO public.customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
-       VALUES ('cus_probe_ro', 'Probe', 'standard', 'p@probe.test', '0', 'pm_0', 1, NOW())`,
-    ],
+    ["deny_insert", `INSERT INTO public.customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
+       VALUES ('cus_probe_ro', 'Probe', 'standard', 'p@probe.test', '0', 'pm_0', 1, NOW())`],
     ["deny_update", `UPDATE public.customers SET support_tier = 'priority' WHERE customer_id = '__nonexistent__'`],
     ["deny_delete", `DELETE FROM public.customers WHERE customer_id = '__nonexistent__'`],
     ["deny_truncate", `TRUNCATE TABLE public.customers`],
@@ -432,6 +429,67 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
       });
     }
   }
+
+  const roleRes = await pool.query<{
+    rolsuper: boolean; rolinherit: boolean; rolcreaterole: boolean;
+    rolcreatedb: boolean; rolreplication: boolean; rolbypassrls: boolean;
+  }>(
+    `SELECT rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls
+       FROM pg_roles WHERE rolname = current_user`
+  );
+  const role = roleRes.rows[0];
+  const roleSafe = Boolean(role) &&
+    !role.rolsuper && !role.rolinherit && !role.rolcreaterole &&
+    !role.rolcreatedb && !role.rolreplication && !role.rolbypassrls;
+  probes.push({
+    name: "restricted_login_role_attributes",
+    passed: roleSafe,
+    detail: roleSafe ? "Login role has no superuser, create, replication, bypass-RLS or inherit attributes" : "Role missing or has unsafe attributes",
+  });
+
+  const memberships = await pool.query<{ parent_role: string; inherit_option: boolean; set_option: boolean }>(
+    `SELECT parent.rolname AS parent_role, m.inherit_option, m.set_option
+       FROM pg_auth_members m
+       JOIN pg_roles member_role ON member_role.oid = m.member
+       JOIN pg_roles parent ON parent.oid = m.roleid
+      WHERE member_role.rolname = current_user`
+  );
+  probes.push({
+    name: "zero_role_memberships",
+    passed: memberships.rows.length === 0,
+    detail: memberships.rows.length === 0 ? "No parent-role memberships or SET ROLE paths" : `Unexpected memberships: ${JSON.stringify(memberships.rows)}`,
+  });
+
+  const ownership = await pool.query<{
+    owns_database: boolean; owned_schemas: string[]; owned_relations: string[];
+  }>(
+    `SELECT
+       EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                WHERE d.datname = current_database() AND r.rolname = current_user) AS owns_database,
+       ARRAY(SELECT n.nspname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+              WHERE r.rolname = current_user) AS owned_schemas,
+       ARRAY(SELECT c.relname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+              WHERE r.rolname = current_user) AS owned_relations`
+  );
+  const owned = ownership.rows[0];
+  const ownsNothing = Boolean(owned) && !owned.owns_database && owned.owned_schemas.length === 0 && owned.owned_relations.length === 0;
+  probes.push({
+    name: "zero_database_schema_object_ownership",
+    passed: ownsNothing,
+    detail: ownsNothing ? "Role owns no database, schema or relation" : `Unexpected ownership: ${JSON.stringify(owned)}`,
+  });
+
+  const createPrivileges = await pool.query<{ database_create: boolean; public_schema_create: boolean }>(
+    `SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS database_create,
+            has_schema_privilege(current_user, 'public', 'CREATE') AS public_schema_create`
+  );
+  const canCreate = createPrivileges.rows[0];
+  const noCreate = Boolean(canCreate) && !canCreate.database_create && !canCreate.public_schema_create;
+  probes.push({
+    name: "no_database_or_public_schema_create",
+    passed: noCreate,
+    detail: noCreate ? "No database/schema CREATE privilege" : `Unexpected CREATE privileges: ${JSON.stringify(canCreate)}`,
+  });
 
   const roSetting = await pool.query<{ default_transaction_read_only?: string }>(
     `SHOW default_transaction_read_only`
