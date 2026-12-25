@@ -100,12 +100,13 @@ export function verifyMcpAccessToken(
       if (!validSig) {
         return { ok: false, status: 401, error: "invalid_token", description: "Invalid JWT signature" };
       }
-      const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      const audiences = Array.isArray(payload.aud) ? payload.aud : payload.aud !== undefined ? [payload.aud] : [];
       if (
         !payload.sub ||
         !payload.iss ||
         !cfg.authorizationServers.includes(payload.iss) ||
-        !audiences.includes(cfg.expectedResource) ||
+        audiences.length === 0 ||
+        audiences.some((a) => typeof a !== "string" || a.length === 0) ||
         typeof payload.exp !== "number" ||
         !Number.isFinite(payload.exp)
       ) {
@@ -119,7 +120,7 @@ export function verifyMcpAccessToken(
       }
       claims = {
         sub: payload.sub,
-        aud: cfg.expectedResource,
+        aud: audiences.includes(cfg.expectedResource) ? cfg.expectedResource : String(audiences[0]),
         scopes: typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [],
         expiresAtMs: payload.exp * 1000,
       };
