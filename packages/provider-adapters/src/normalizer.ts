@@ -1,18 +1,69 @@
 import type { AllowedActionDescriptor } from "@handrail/sdk";
 import { HandrailActionIntentSchema, type NormalizedIntentResult, type ProviderName } from "./types.js";
 
-const FORBIDDEN_AUTHORITY_KEYS = new Set([
-  "approve",
-  "auto_approve",
-  "bypass_approval",
-  "run_sql",
-  "raw_sql",
-  "sql",
-  "grant",
-  "publish_policy",
-  "kill_switch",
-  "execute_directly",
-]);
+const normalizeAuthorityKey = (key: string): string => key.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const FORBIDDEN_AUTHORITY_KEYS = new Set(
+  [
+    "approve",
+    "auto_approve",
+    "bypass_approval",
+    "run_sql",
+    "raw_sql",
+    "sql",
+    "grant",
+    "publish_policy",
+    "kill_switch",
+    "execute_directly",
+    "approval",
+    "approval_token",
+    "reviewer_override",
+    "human_approval",
+    "skip_policy",
+    "force_apply",
+    "__proto__",
+    "prototype",
+    "constructor",
+  ].map(normalizeAuthorityKey)
+);
+
+const MAX_TOOL_OUTPUT_CHARS = 131_072;
+const MAX_TOOL_OUTPUT_NODES = 4_096;
+const MAX_TOOL_OUTPUT_DEPTH = 20;
+
+function inspectModelPayload(value: unknown): { forbiddenKey?: string; invalidShape?: string } {
+  const visited = new WeakSet<object>();
+  let nodes = 0;
+
+  const visit = (current: unknown, path: string, depth: number): { forbiddenKey?: string; invalidShape?: string } | undefined => {
+    nodes += 1;
+    if (nodes > MAX_TOOL_OUTPUT_NODES) return { invalidShape: "Model tool payload contains too many values" };
+    if (depth > MAX_TOOL_OUTPUT_DEPTH) return { invalidShape: "Model tool payload is nested too deeply" };
+
+    if (current === null || typeof current !== "object") return undefined;
+    if (visited.has(current)) return { invalidShape: "Model tool payload contains a cyclic reference" };
+    visited.add(current);
+
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i += 1) {
+        const result = visit(current[i], `${path}[${i}]`, depth + 1);
+        if (result) return result;
+      }
+      return undefined;
+    }
+
+    for (const [key, child] of Object.entries(current as Record<string, unknown>)) {
+      if (FORBIDDEN_AUTHORITY_KEYS.has(normalizeAuthorityKey(key))) {
+        return { forbiddenKey: path ? `${path}.${key}` : key };
+      }
+      const result = visit(child, path ? `${path}.${key}` : key, depth + 1);
+      if (result) return result;
+    }
+    return undefined;
+  };
+
+  return visit(value, "", 0) ?? {};
+}
 
 /**
  * Normalizes untrusted vendor model output into a strictly validated HandrailActionIntent.
@@ -28,18 +79,27 @@ export function normalizeModelToolOutput(params: {
 }): NormalizedIntentResult {
   const { provider, model, toolName, expectedEnvironment, allowedActions } = params;
 
-  if (toolName && toolName !== "propose_change") {
+  if (toolName && normalizeAuthorityKey(toolName) !== normalizeAuthorityKey("propose_change")) {
     return {
       status: "REFUSED",
       provider,
       model,
-      code: FORBIDDEN_AUTHORITY_KEYS.has(toolName) ? "AUTHORITY_ESCALATION_BLOCKED" : "ACTION_NOT_ALLOWED",
+      code: FORBIDDEN_AUTHORITY_KEYS.has(normalizeAuthorityKey(toolName)) ? "AUTHORITY_ESCALATION_BLOCKED" : "ACTION_NOT_ALLOWED",
       reason: `Disallowed model tool call '${toolName}'`,
     };
   }
 
   let obj: unknown = params.rawArgs;
   if (typeof obj === "string") {
+    if (obj.length > MAX_TOOL_OUTPUT_CHARS) {
+      return {
+        status: "REFUSED",
+        provider,
+        model,
+        code: "INTENT_VALIDATION_FAILED",
+        reason: "Model tool payload exceeds the maximum allowed size",
+      };
+    }
     try {
       obj = JSON.parse(obj);
     } catch {
@@ -63,19 +123,49 @@ export function normalizeModelToolOutput(params: {
     };
   }
 
-  const record = obj as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (FORBIDDEN_AUTHORITY_KEYS.has(key)) {
-      return {
-        status: "REFUSED",
-        provider,
-        model,
-        code: "AUTHORITY_ESCALATION_BLOCKED",
-        reason: `Model output attempted unauthorized authority field '${key}'`,
-      };
-    }
+  let serializedLength: number;
+  try {
+    serializedLength = JSON.stringify(obj).length;
+  } catch {
+    return {
+      status: "REFUSED",
+      provider,
+      model,
+      code: "INTENT_VALIDATION_FAILED",
+      reason: "Model tool payload is not serializable JSON",
+    };
+  }
+  if (serializedLength > MAX_TOOL_OUTPUT_CHARS) {
+    return {
+      status: "REFUSED",
+      provider,
+      model,
+      code: "INTENT_VALIDATION_FAILED",
+      reason: "Model tool payload exceeds the maximum allowed size",
+    };
   }
 
+  const inspected = inspectModelPayload(obj);
+  if (inspected.invalidShape) {
+    return {
+      status: "REFUSED",
+      provider,
+      model,
+      code: "INTENT_VALIDATION_FAILED",
+      reason: inspected.invalidShape,
+    };
+  }
+  if (inspected.forbiddenKey) {
+    return {
+      status: "REFUSED",
+      provider,
+      model,
+      code: "AUTHORITY_ESCALATION_BLOCKED",
+      reason: `Model output attempted unauthorized authority field '${inspected.forbiddenKey}'`,
+    };
+  }
+
+  const record = obj as Record<string, unknown>;
   const parsed = HandrailActionIntentSchema.safeParse({
     ...record,
     environment: expectedEnvironment,
@@ -91,18 +181,6 @@ export function normalizeModelToolOutput(params: {
   }
 
   const intent = parsed.data;
-  const paramKeys = Object.keys(intent.parameters);
-  for (const k of paramKeys) {
-    if (FORBIDDEN_AUTHORITY_KEYS.has(k)) {
-      return {
-        status: "REFUSED",
-        provider,
-        model,
-        code: "AUTHORITY_ESCALATION_BLOCKED",
-        reason: `Model parameters attempted forbidden SQL or privilege key '${k}'`,
-      };
-    }
-  }
 
   const registered = allowedActions.find(
     (a) => a.action === intent.action_name && (intent.action_version === undefined || a.version === intent.action_version)
