@@ -462,4 +462,25 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     expect(row.email).toBe("changed@acme.test");
   });
 
+  it("persists agent revocation across Edge Gateway restart", async () => {
+    const clock = new MutableTestClock();
+    const storePath = `:memory:`;
+    const store = new EdgeLocalStore(storePath);
+    try {
+      store.persistAgentRevocation(agentId, clock.nowIso());
+      expect(store.listRevokedAgentIds()).toEqual([agentId]);
+    } finally {
+      store.close();
+    }
+
+    const reopened = new EdgeLocalStore(storePath);
+    try {
+      // A reopened local store has the same revocation decision; a later bundle
+      // omitting the agent must not silently restore its execution authority.
+      expect(reopened.listRevokedAgentIds()).toEqual([agentId]);
+    } finally {
+      reopened.close();
+    }
+  });
+
 });
