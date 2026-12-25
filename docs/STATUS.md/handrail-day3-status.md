@@ -52,3 +52,6 @@ audit, live approval/dispatch/reconciliation remain later qualification items.
 ## Next gate
 Day 4: canonical request and stable idempotency under retries/concurrency;
 Day 5: scoped snapshot/diff and shadow; no live enable.
+
+## CI bootstrap correction
+First remote run 51778653234 started PostgreSQL service containers, then failed in actions/checkout@v4 with an unresolved 64-character commit ref. The branch-specific workflow now initializes a SHA-256 repository, fetches the exact branch ref and independently compares FETCH_HEAD to GITHUB_SHA before checkout. It also uses explicit PostgreSQL healthcheck users and skips Compose teardown when checkout did not complete. Remote qualification of the corrected run remains pending.
