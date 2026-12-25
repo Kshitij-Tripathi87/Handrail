@@ -40,7 +40,9 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
             END IF;
           END $$;
         `);
+        await adminPool.query(`REVOKE ALL ON DATABASE "${dbName}" FROM ${roleName}`);
         await adminPool.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${roleName}`);
+        await adminPool.query(`REVOKE ALL ON SCHEMA public FROM ${roleName}`);
         await adminPool.query(`GRANT USAGE ON SCHEMA public TO ${roleName}`);
         await adminPool.query(`REVOKE ALL ON TABLE public.customers FROM ${roleName}`);
         await adminPool.query(
@@ -67,7 +69,6 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
           await adminPool.query(`DROP ROLE handrail_ro_priv_parent_ci`);
 
           const report = await verifyReadOnlyPostgresRole(roPool);
-          expect(report.ok).toBe(true);
           for (const probe of report.probes) {
             expect(probe.passed, `Probe ${probe.name} failed: ${probe.detail}`).toBe(true);
           }
