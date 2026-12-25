@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Pool } from "mysql2/promise";
-import { ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML } from "@handrail/action-contracts";
+import { ActionDefinitionSchema, ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML } from "@handrail/action-contracts";
 import {
   assertSafeIdentifier,
   compileActionPlan,
@@ -14,14 +14,25 @@ describe("@handrail/db-adapters core unit checks", () => {
     expect(() => assertSafeIdentifier("1bad")).toThrowError(/Unsafe SQL identifier/);
   });
 
-  it("compiles minimal read columns strictly from registry definitions", () => {
+  it("compiles an exact read set from selector, display, redacted, and writable columns", () => {
     const registry = new ActionRegistry();
     const def = registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
     const plan = compileActionPlan(def, { customer_id: "cus_101", support_tier: "priority" }, registry);
 
     expect(plan.table).toBe("customers");
-    expect(plan.readColumns).toEqual(["customer_id", "support_tier"]);
-    expect(plan.readColumns).not.toContain("payment_reference");
+    expect(plan.readColumns).toEqual(["customer_id", "email", "payment_reference", "phone", "support_tier"]);
+    expect(plan.readColumns).toContain("customer_id");
+    expect(plan.readColumns).toContain("email");
+  });
+
+  it("rejects an action definition that disables production human approval", () => {
+    const registry = new ActionRegistry();
+    const def = registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
+    const unsafe = {
+      ...def,
+      limits: { ...def.limits, production_requires_human_approval: false },
+    };
+    expect(ActionDefinitionSchema.safeParse(unsafe).success).toBe(false);
   });
 
   it("MySQL adapter fails closed with SELECTOR_NOT_LOCKS_SAFE when selector lacks an index prefix", async () => {
