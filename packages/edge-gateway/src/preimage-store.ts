@@ -149,6 +149,12 @@ export class EdgeLocalStore {
     return JSON.parse(decrypted) as DecryptedPreimage;
   }
 
+  deletePreimage(tenantId: string, proposalId: string): void {
+    this.db
+      .prepare("DELETE FROM edge_preimages WHERE proposal_id = ? AND tenant_id = ?")
+      .run(proposalId, tenantId);
+  }
+
   purgeExpiredPreimages(nowIso: string): number {
     const res = this.db.prepare("DELETE FROM edge_preimages WHERE expires_at <= ?").run(nowIso);
     return Number(res.changes);
