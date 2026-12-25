@@ -17,7 +17,6 @@ import {
   type DatabaseAdapter,
   type FaultInjector,
   type LeaseContext,
-  type PreimageRow,
   type ReceiptRecord,
 } from "@handrail/db-adapters";
 import {
@@ -231,7 +230,6 @@ export class EdgeGateway {
     const now = this.now();
     let completion: EdgeWorkCompletionPayload;
     let applyDispatched = false;
-    let pendingPreimageRows: PreimageRow[] | null = null;
 
     try {
       const bundle = await this.verifyAssignment(assignment);
@@ -406,7 +404,7 @@ export class EdgeGateway {
               message: "Target set or row values changed since approved preview (T12)",
             };
           } else {
-            pendingPreimageRows = currentPreview.snapshot.rows.map((r) => {
+            const pendingPreimageRows = currentPreview.snapshot.rows.map((r) => {
               const beforeValues: Record<string, unknown> = {};
               const appliedValues: Record<string, unknown> = {};
               for (const col of plan.updateColumns) {
@@ -454,7 +452,6 @@ export class EdgeGateway {
             } else {
               // A definite non-commit outcome does not need an undo preimage.
               this.localStore.deletePreimage(this.config.tenantId, lease.proposalId);
-              pendingPreimageRows = null;
               if (applyRes.status === "STALE") {
                 completion = {
                   lease_id: assignment.lease_id,
