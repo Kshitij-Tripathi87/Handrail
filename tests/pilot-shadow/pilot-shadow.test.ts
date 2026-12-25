@@ -165,6 +165,34 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     expect(await shadowEdge.pollOnce()).toBe(true);
     await cpShadowApp.close();
 
+    // Atomic outbox regression: an earlier forbidden APPLY row must not be leased
+    // ahead of an allowed PREVIEW row in a shadow-only environment.
+    const applyOutboxId = randomUUID();
+    const previewOutboxId = randomUUID();
+    const baseQueueTime = h.clock.nowDate().toISOString();
+    const laterQueueTime = new Date(h.clock.nowMs() + 1_000).toISOString();
+    for (const task of [
+      { id: applyOutboxId, task: "APPLY", created: baseQueueTime },
+      { id: previewOutboxId, task: "PREVIEW", created: laterQueueTime },
+    ]) {
+      h.cpDb.prepare(
+        `INSERT INTO outbox_events
+          (id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch,
+           lease_expires_at, attempts, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', NULL, 0, NULL, 0, ?, ?)`
+      ).run(task.id, h.tenantAId, shadowEnvId, proposal_id, task.task, baseQueueTime, task.created);
+    }
+
+    const allowedAssignment = await h.service.edgeClaimWork(h.tenantAId, shadowEnvId, shadowEdgeId);
+    expect(allowedAssignment?.task_type).toBe("PREVIEW");
+    const secondClaim = await h.service.edgeClaimWork(h.tenantAId, shadowEnvId, shadowEdgeId);
+    expect(secondClaim).toBeNull();
+
+    const forbiddenRow = h.cpDb.prepare(
+      `SELECT delivery_state, lease_id FROM outbox_events WHERE id = ?`
+    ).get(applyOutboxId) as { delivery_state: string; lease_id: string | null };
+    expect(forbiddenRow).toEqual({ delivery_state: "pending", lease_id: null });
+
     // 4. Verify proposal stayed PROPOSED, ZERO APPLY tasks exist, target row unchanged, and zero PII read
     const detail = (
       await h.app.inject({
