@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { EdgeTaskAssignment, SignedApprovalArtifact } from "@handrail/contracts";
 import {
   ActionRegistry,
@@ -460,6 +461,30 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     };
     expect(row.support_tier).toBe("standard");
     expect(row.email).toBe("changed@acme.test");
+  });
+
+  it("persists agent revocation across Edge Gateway restart", () => {
+    const clock = new MutableTestClock();
+    const dir = mkdtempSync(join(tmpdir(), "handrail-edge-revocation-"));
+    const storePath = join(dir, "edge.sqlite");
+    let store: EdgeLocalStore | null = null;
+    let reopened: EdgeLocalStore | null = null;
+    try {
+      store = new EdgeLocalStore(storePath);
+      store.persistAgentRevocation(agentId, clock.nowIso());
+      expect(store.listRevokedAgentIds()).toEqual([agentId]);
+      store.close();
+      store = null;
+
+      reopened = new EdgeLocalStore(storePath);
+      // A restarted edge retains revocation even if a later heartbeat or bundle
+      // no longer lists the old principal.
+      expect(reopened.listRevokedAgentIds()).toEqual([agentId]);
+    } finally {
+      store?.close();
+      reopened?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
 });

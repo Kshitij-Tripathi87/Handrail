@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS customers (
   payment_reference VARCHAR(255) NOT NULL,
   version BIGINT NOT NULL,
   updated_at DATETIME(6) NOT NULL,
-  PRIMARY KEY (customer_id)
+  PRIMARY KEY (customer_id),
+  INDEX idx_customers_support_tier (support_tier)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS handrail_execution_receipt (

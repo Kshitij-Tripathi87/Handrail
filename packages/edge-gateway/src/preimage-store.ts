@@ -66,6 +66,11 @@ export class EdgeLocalStore {
         bundle_version INTEGER NOT NULL,
         bundle_digest TEXT NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS edge_revoked_agents (
+        agent_id TEXT PRIMARY KEY,
+        revoked_at TEXT NOT NULL
+      ) STRICT;
     `);
   }
 
@@ -115,6 +120,20 @@ export class EdgeLocalStore {
       .prepare("SELECT bundle_version, bundle_digest FROM edge_bundle_watermark WHERE singleton = 1")
       .get() as { bundle_version: number; bundle_digest: string } | undefined;
     return row ? { bundleVersion: Number(row.bundle_version), bundleDigest: row.bundle_digest } : null;
+  }
+
+  persistAgentRevocation(agentId: string, revokedAtIso: string): void {
+    if (!agentId) throw new HandrailError("INVALID_REQUEST", "Revoked agent id is required");
+    this.db
+      .prepare("INSERT INTO edge_revoked_agents (agent_id, revoked_at) VALUES (?, ?) ON CONFLICT(agent_id) DO NOTHING")
+      .run(agentId, revokedAtIso);
+  }
+
+  listRevokedAgentIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT agent_id FROM edge_revoked_agents ORDER BY agent_id ASC")
+      .all() as Array<{ agent_id: string }>;
+    return rows.map((row) => String(row.agent_id));
   }
 
   consumeNonce(nonce: string, expiresAtIso: string, nowIso: string): boolean {

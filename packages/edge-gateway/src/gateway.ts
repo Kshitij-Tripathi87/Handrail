@@ -113,6 +113,9 @@ export class EdgeGateway {
     this.client = params.client;
     this.adapters = params.adapters;
     this.localStore = params.localStore;
+    for (const agentId of this.localStore.listRevokedAgentIds()) {
+      this.revokedAgentIds.add(agentId);
+    }
     this.now = params.now ?? (() => new Date());
     this.faultInjector = params.faultInjector;
   }
@@ -145,7 +148,10 @@ export class EdgeGateway {
     // but still-validly-signed bundle replayed by a stale or compromised control-plane path.
     this.localStore.acceptBundleWatermark(parsed.bundle_version, sha256Canonical(parsed));
 
-    for (const agentId of parsed.revoked_agent_ids) this.revokedAgentIds.add(agentId);
+    for (const agentId of parsed.revoked_agent_ids) {
+      this.localStore.persistAgentRevocation(agentId, this.now().toISOString());
+      this.revokedAgentIds.add(agentId);
+    }
     this.cachedBundle = parsed;
     this.bundleFetchedAt = this.now();
     this.localRegistry = reg;
@@ -232,7 +238,10 @@ export class EdgeGateway {
     }
     // Revocation is monotonic at the edge: a revoked principal stays blocked for
     // this edge identity. Re-enable by provisioning a new agent identity.
-    for (const agentId of hb.revoked_agent_ids) this.revokedAgentIds.add(agentId);
+    for (const agentId of hb.revoked_agent_ids) {
+      this.localStore.persistAgentRevocation(agentId, this.now().toISOString());
+      this.revokedAgentIds.add(agentId);
+    }
 
     const assignment = await this.client.claimWork({ edge_id: this.config.edgeId, lease_ttl_ms: 30_000 });
     if (!assignment) return false;

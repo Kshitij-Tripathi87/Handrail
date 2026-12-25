@@ -435,6 +435,7 @@ export const TARGET_FIXTURE_TABLES: TableSpec[] = [
       { name: "updated_at", type: "timestamp_utc" },
     ],
     primaryKey: ["customer_id"],
+    indexes: [{ name: "idx_customers_support_tier", columns: ["support_tier"] }],
   },
   {
     name: "handrail_execution_receipt",
@@ -536,17 +537,21 @@ export function generateDdl(tables: TableSpec[], engine: DbEngine, banner: strin
         `  FOREIGN KEY (${fk.columns.join(", ")}) REFERENCES ${fk.refTable} (${fk.refColumns.join(", ")})`
       );
     }
+    if (engine === "mysql") {
+      for (const idx of t.indexes ?? []) {
+        const uniqueKw = idx.unique ? "UNIQUE " : "";
+        colLines.push(`  ${uniqueKw}INDEX ${idx.name} (${idx.columns.join(", ")})`);
+      }
+    }
 
     const suffix = engine === "sqlite" ? " STRICT" : engine === "mysql" ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" : "";
     lines.push(`CREATE TABLE IF NOT EXISTS ${t.name} (`);
     lines.push(colLines.join(",\n"));
     lines.push(`)${suffix};`);
 
-    for (const idx of t.indexes ?? []) {
-      const uniqueKw = idx.unique ? "UNIQUE " : "";
-      if (engine === "mysql") {
-        lines.push(`CREATE ${uniqueKw}INDEX ${idx.name} ON ${t.name} (${idx.columns.join(", ")});`);
-      } else {
+    if (engine !== "mysql") {
+      for (const idx of t.indexes ?? []) {
+        const uniqueKw = idx.unique ? "UNIQUE " : "";
         lines.push(`CREATE ${uniqueKw}INDEX IF NOT EXISTS ${idx.name} ON ${t.name} (${idx.columns.join(", ")});`);
       }
     }

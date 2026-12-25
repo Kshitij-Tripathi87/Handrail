@@ -114,7 +114,7 @@ describe("@handrail/mcp-server", () => {
     expect(unauth.status).toBe(401);
     expect(unauth.headers.get("www-authenticate")).toContain("resource_metadata=");
 
-    // Wrong audience JWT -> 403
+    // Wrong audience JWT is rejected as an authentication failure (401)
     const expSec = Math.floor(fixedNow.getTime() / 1000) + 600;
     const wrongAudJwt = makeEdDsaJwt(
       { sub: "agent-1", iss: "https://auth.handrail.test", aud: "https://other.resource", scope: "handrail:read handrail:propose", exp: expSec },
@@ -126,7 +126,7 @@ describe("@handrail/mcp-server", () => {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${wrongAudJwt}` },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
-    expect(wrongAud.status).toBe(403);
+    expect(wrongAud.status).toBe(401);
 
     const wrongIssuerJwt = makeEdDsaJwt(
       { sub: "agent-1", iss: "https://evil.handrail.test", aud: resourceUrl, scope: "handrail:read handrail:propose", exp: expSec },

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS customers (
   updated_at timestamptz NOT NULL,
   PRIMARY KEY (customer_id)
 );
+CREATE INDEX IF NOT EXISTS idx_customers_support_tier ON customers (support_tier);
 
 CREATE TABLE IF NOT EXISTS handrail_execution_receipt (
   receipt_id uuid NOT NULL,
