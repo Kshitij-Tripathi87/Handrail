@@ -72,7 +72,25 @@ export async function createTargetHarness(engine: Engine, suiteName: string): Pr
 
   const mysql = await import("mysql2/promise");
   const url = process.env.MYSQL_TARGET_URL ?? "mysql://handrail_test:handrail_test_only@127.0.0.1:3306/handrail_target_test";
-  const pool = mysql.createPool({ uri: url, waitForConnections: true, multipleStatements: true });
+  const caPath = process.env.MYSQL_CA_CERT_PATH;
+  const ssl = caPath
+    ? {
+        ca: readFileSync(caPath),
+        rejectUnauthorized: true,
+        // The ephemeral MySQL 8.4 service generates this server identity.
+        // Its CA is copied from that exact service container and explicitly pinned.
+        checkServerIdentity: (_host: string, cert: { subject?: { CN?: string } }) =>
+          cert.subject?.CN === "MySQL_Server_8.4_Auto_Generated_Server_Certificate"
+            ? undefined
+            : new Error("Unexpected MySQL service certificate identity"),
+      }
+    : undefined;
+  const pool = mysql.createPool({
+    uri: url,
+    waitForConnections: true,
+    multipleStatements: true,
+    ...(ssl ? { ssl } : {}),
+  });
   const ddl = readFileSync(resolve(root, "db/target/002_customers_mysql.sql"), "utf8");
   await pool.query(ddl);
   await pool.query("TRUNCATE TABLE handrail_execution_receipt; TRUNCATE TABLE customers;");
