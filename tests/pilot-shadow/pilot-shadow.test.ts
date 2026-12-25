@@ -371,6 +371,15 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       });
       expect(badAud.statusCode).toBe(401);
 
+      // An extra untrusted audience is rejected even when azp points at this client.
+      tokenOverrides = { aud: [clientId, "untrusted-client"], azp: clientId };
+      const extraAud = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(extraAud.statusCode).toBe(401);
+
       // Negative test: wrong nonce fails with 401
       tokenOverrides = { nonce: "wrong-nonce" };
       const badNonce = await prodApp.inject({
