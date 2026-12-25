@@ -1,15 +1,15 @@
--- Handrail state DB migration — extended from starter/001_init.sql
--- DESIGN AND IMPLEMENTATION OF P0 STATE SCHEMA
--- This migration creates the FULL state schema for the pilot,
--- adding the tables the starter omitted:
---   - principal_roles (role bindings)
---   - user_credentials (local human accounts)
---   - environment_status (stop/kill switch, mode)
---   - agent_tokens (scoped bearer tokens)
---   - operation_ledger (on state DB for reconciliation reference)
---
--- Tenant scoping enforced via organization_id FKs.
--- Row-level security / isolation NOT yet implemented (documented limitation).
+# Handrail state DB migration — extended from starter/001_init.sql
+# DESIGN AND IMPLEMENTATION OF P0 STATE SCHEMA
+# This migration creates the FULL state schema for the pilot,
+# adding the tables the starter omitted:
+#   - principal_roles (role bindings)
+#   - user_credentials (local human accounts)
+#   - environment_status (stop/kill switch, mode)
+#   - agent_tokens (scoped bearer tokens)
+#   - operation_ledger (on state DB for reconciliation reference)
+#
+# Tenant scoping enforced via organization_id FKs.
+# Row-level security / isolation NOT yet implemented (documented limitation).
 
 BEGIN;
 

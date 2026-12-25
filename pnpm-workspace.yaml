@@ -1,7 +1,9 @@
 packages:
   - apps/*
   - packages/*
-  - adapters/*
   - examples/*
+  - tests
 allowBuilds:
   esbuild: false
+overrides:
+  fastify: "^5.2.0"

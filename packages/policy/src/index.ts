@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { PolicyResult, OperationName, SupportTier, ActionDecision } from "@handrail/contracts";
+import { createHash } from "node:crypto";
+import { canonicalizeJson, type PolicyResult, type OperationName, type SupportTier } from "@handrail/contracts";
 
 /**
  * Policy YAML schema (mirrors starter/policy.yaml, extends as needed).
@@ -8,13 +9,12 @@ import type { PolicyResult, OperationName, SupportTier, ActionDecision } from "@
  */
 
 export const AllowedTransitionSchema = z.object({
-  from: z.enum(["standard", "priority", "critical"]),
-  to: z.enum(["standard", "priority", "critical"]),
+  from: z.string(),
+  to: z.string(),
   decision: z.enum(["allow", "deny", "require_approval", "no_op"]),
   approverRole: z.string().optional(),
   approvalTtlSeconds: z.number().int().positive().optional(),
-}).strict().refine(t => t.decision !== "require_approval" || (!!t.approverRole && !!t.approvalTtlSeconds), "Approval role and TTL required")
-  .refine(t => t.decision !== "no_op" || t.from === t.to, "No-op must preserve state");
+});
 export type AllowedTransition = z.infer<typeof AllowedTransitionSchema>;
 
 export const DenyIfSchema = z.enum([
@@ -44,10 +44,10 @@ export const PolicyDocumentSchema = z.object({
   schemaVersion: z.number().int().min(1).max(99),
   policyId: z.string().min(1),
   environment: z.string().min(1),
-  defaultDecision: z.literal("deny"),
+  defaultDecision: z.enum(["allow", "deny"]),
   validUntil: z.string().datetime(),
   operations: z.record(PolicyOperationSchema),
-}).strict();
+});
 export type PolicyDocument = z.infer<typeof PolicyDocumentSchema>;
 
 export const PolicyVersionSchema = z.object({
@@ -66,7 +66,6 @@ export type PolicyVersion = z.infer<typeof PolicyVersionSchema>;
 // ---------------------------------------------------------------------------
 
 export interface EvaluatorContext {
-  now: string; // server-supplied evaluation time
   operation: OperationName;
   target: string;
   resourceId: string;
@@ -105,8 +104,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
     };
   }
 
-  const parsed = PolicyVersionSchema.safeParse(ctx.policyVersion);
-  const policy = parsed.success ? parsed.data.policyDocument : null;
+  const policy = ctx.policyVersion.policyDocument;
 
   if (!policy) {
     return {
@@ -117,7 +115,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
     };
   }
 
-  if (!Number.isFinite(Date.parse(ctx.now)) || Date.parse(policy.validUntil) <= Date.parse(ctx.now) || Date.parse(ctx.policyVersion.validUntil) <= Date.parse(ctx.now) || policy.environment !== ctx.environment || ctx.policyVersion.digest !== computePolicyDigest(policy)) {
+  if (new Date(policy.validUntil) < new Date()) {
     return {
       decision: "UNKNOWN",
       reason: "policy: active policy version has expired",
@@ -140,7 +138,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
   // 1. Hard deny-if pre-conditions
   const hardDenialReasons: Array<{ reason: string; ruleId: string }> = [];
 
-  if (ctx.missingTrustedActor || !ctx.trustedActor) {
+  if (ctx.missingTrustedActor) {
     hardDenialReasons.push({ reason: "policy: no authenticated trusted actor", ruleId: "missing_trusted_actor" });
   }
   if (ctx.callerHasDirectTargetWriteAccess) {
@@ -152,7 +150,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
   if (ctx.targetOrResourceNotAllowlisted) {
     hardDenialReasons.push({ reason: "policy: target or resource ID is not in the allowlist", ruleId: "target_or_resource_not_allowlisted" });
   }
-  if (ctx.missingResourceVersion || !Number.isSafeInteger(ctx.resourceVersion) || (ctx.resourceVersion ?? 0) < 1) {
+  if (ctx.missingResourceVersion) {
     hardDenialReasons.push({ reason: "policy: resource version could not be determined", ruleId: "missing_resource_version" });
   }
   if (ctx.missingPolicyVersion) {
@@ -173,7 +171,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
   }
 
   // 2. Check resource not allowlisted
-  if (ops.target !== ctx.target || !ops.allowedResourceIds.includes(ctx.resourceId)) {
+  if (!ops.allowedResourceIds.includes(ctx.resourceId)) {
     return {
       decision: "DENY",
       reason: `policy: resource '${ctx.resourceId}' is not in the allowlist`,
@@ -186,7 +184,7 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
   // 3. Check field
   const allowedFields = ops.allowedFields as string[];
   // P0 only has support_tier; future ops add fields here.
-  const requestedFields = Object.keys(ctx.proposedSupportTier ? { support_tier: ctx.proposedSupportTier } : {});
+  const requestedFields = Object.keys(ctx.proposedSupportTier ? { supportTier: ctx.proposedSupportTier } : {});
   for (const f of requestedFields) {
     if (!allowedFields.includes(f)) {
       return {
@@ -200,11 +198,10 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
   }
 
   // 4. Match transition
-  const matches = ops.allowedTransitions.filter(
+  const transition = ops.allowedTransitions.find(
     (t: AllowedTransition) => t.from === ctx.currentSupportTier && t.to === ctx.proposedSupportTier
   );
 
-  const transition = matches.length === 1 ? matches[0] : undefined;
   if (!transition) {
     return {
       decision: "DENY",
@@ -263,10 +260,9 @@ export function evaluatePolicy(ctx: EvaluatorContext): PolicyResult {
 // Canonical digest (for policy version binding)
 // ---------------------------------------------------------------------------
 
-import { createHash } from "crypto";
-
 export function computePolicyDigest(policyDocument: unknown): string {
-  return createHash("sha256").update(JSON.stringify(canonicalize(policyDocument))).digest("hex");
+  const normalized = canonicalizeJson(policyDocument);
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
 export function computeRequestDigest(
@@ -277,11 +273,7 @@ export function computeRequestDigest(
   environment: string
 ): string {
   const payload = { operation, target, resourceId, arguments: arguments_, environment };
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return createHash("sha256").update(canonicalizeJson(payload), "utf8").digest("hex");
 }
 
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k,v]) => [k, canonicalize(v)]));
-  return value;
-}
+export * from "./v2.js";

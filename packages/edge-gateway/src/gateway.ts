@@ -1,0 +1,651 @@
+import { randomUUID } from "node:crypto";
+import {
+  HandrailError,
+  type CanonicalErrorCode,
+  type EdgeTaskAssignment,
+  type EdgeTaskType,
+} from "@handrail/contracts";
+import {
+  ActionRegistry,
+  SignedPolicyBundleSchema,
+  verifyEnvelope,
+  type SignedPolicyBundle,
+} from "@handrail/action-contracts";
+import {
+  compileActionPlan,
+  sha256Canonical,
+  type DatabaseAdapter,
+  type FaultInjector,
+  type LeaseContext,
+  type ReceiptRecord,
+} from "@handrail/db-adapters";
+import {
+  evaluateProposalPolicy,
+  PolicyRuleSetV2Schema,
+  redactDiffRows,
+  type PolicyRuleSetV2,
+} from "@handrail/policy";
+import { EdgeLocalStore } from "./preimage-store.js";
+
+export interface EdgeWorkCompletionPayload {
+  lease_id: string;
+  epoch: number;
+  proposal_id: string;
+  task_type: EdgeTaskType;
+  outcome:
+    | "PREVIEW_OK"
+    | "PREVIEW_DENIED"
+    | "APPLIED"
+    | "STALE"
+    | "UNDONE"
+    | "UNDO_BLOCKED"
+    | "RECONCILIATION_REQUIRED"
+    | "FAILED";
+  row_count?: number;
+  target_set_digest?: string;
+  preview_digest?: string;
+  redacted_diff?: Array<{
+    before: Record<string, unknown>;
+    after: Record<string, unknown>;
+    redacted_columns: string[];
+  }>;
+  receipt?: ReceiptRecord;
+  error_code?: CanonicalErrorCode;
+  message?: string;
+}
+
+export interface EdgeControlPlaneClient {
+  getKeys(): Promise<Record<string, string>>;
+  fetchCurrentBundle(): Promise<SignedPolicyBundle>;
+  heartbeat(payload: {
+    edge_id: string;
+    tenant_id: string;
+    environment_id: string;
+    bundle_version: number;
+    local_kill_switch: boolean;
+    pending_outbox_count: number;
+    sent_at: string;
+  }): Promise<{
+    kill_switch_active: boolean;
+    latest_bundle_version: number;
+    revoked_agent_ids: string[];
+    server_time: string;
+  }>;
+  claimWork(req: { edge_id: string; lease_ttl_ms: number }): Promise<EdgeTaskAssignment | null>;
+  completeWork(payload: EdgeWorkCompletionPayload): Promise<void>;
+}
+
+export interface EdgeGatewayConfig {
+  edgeId: string;
+  tenantId: string;
+  environmentId: string;
+  environmentName: string;
+  policyBundleMaxAgeSeconds?: number;
+  undoWindowSeconds?: number;
+  preimageKeyId: string;
+  preimageKeysById: Record<string, Buffer>;
+}
+
+export class EdgeGateway {
+  private readonly config: EdgeGatewayConfig;
+  private readonly client: EdgeControlPlaneClient;
+  private readonly adapters: Record<string, DatabaseAdapter>;
+  private readonly localStore: EdgeLocalStore;
+  private readonly now: () => Date;
+  private readonly faultInjector?: FaultInjector;
+
+  private publicKeysByKid: Record<string, string> = {};
+  private cachedBundle: SignedPolicyBundle | null = null;
+  private bundleFetchedAt: Date | null = null;
+  private localRegistry = new ActionRegistry();
+  private localKillSwitch = false;
+  private readonly revokedAgentIds = new Set<string>();
+
+  constructor(params: {
+    config: EdgeGatewayConfig;
+    client: EdgeControlPlaneClient;
+    adapters: Record<string, DatabaseAdapter>;
+    localStore: EdgeLocalStore;
+    now?: () => Date;
+    faultInjector?: FaultInjector;
+  }) {
+    this.config = params.config;
+    this.client = params.client;
+    this.adapters = params.adapters;
+    this.localStore = params.localStore;
+    this.now = params.now ?? (() => new Date());
+    this.faultInjector = params.faultInjector;
+  }
+
+  setLocalKillSwitch(active: boolean): void {
+    this.localKillSwitch = active;
+  }
+
+  async refreshBundle(): Promise<SignedPolicyBundle> {
+    this.publicKeysByKid = await this.client.getKeys();
+    const rawBundle = await this.client.fetchCurrentBundle();
+    const parsed = SignedPolicyBundleSchema.parse(rawBundle);
+
+    if (!verifyEnvelope(parsed, this.publicKeysByKid)) {
+      throw new HandrailError("UNAUTHENTICATED", "Signed policy bundle failed Ed25519 signature verification");
+    }
+    if (parsed.tenant_id !== this.config.tenantId || parsed.environment_id !== this.config.environmentId) {
+      throw new HandrailError("FORBIDDEN", "Policy bundle tenant/environment mismatch");
+    }
+    if (this.now() >= new Date(parsed.expires_at)) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Fetched policy bundle is already expired");
+    }
+
+    const reg = new ActionRegistry();
+    for (const def of parsed.action_definitions) {
+      reg.register(def);
+    }
+
+    // Persist the highest accepted signed policy version so a restart cannot accept an older
+    // but still-validly-signed bundle replayed by a stale or compromised control-plane path.
+    this.localStore.acceptBundleWatermark(parsed.bundle_version, sha256Canonical(parsed));
+
+    for (const agentId of parsed.revoked_agent_ids) this.revokedAgentIds.add(agentId);
+    this.cachedBundle = parsed;
+    this.bundleFetchedAt = this.now();
+    this.localRegistry = reg;
+    return parsed;
+  }
+
+  private async ensureFreshBundle(): Promise<SignedPolicyBundle> {
+    await this.faultInjector?.check("bundle_stale");
+    if (!this.cachedBundle || !this.bundleFetchedAt) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "No verified policy bundle cached on edge");
+    }
+    const maxAgeMs = (this.config.policyBundleMaxAgeSeconds ?? 300) * 1000;
+    const ageMs = this.now().getTime() - this.bundleFetchedAt.getTime();
+    if (ageMs > maxAgeMs || this.now() >= new Date(this.cachedBundle.expires_at)) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Cached policy bundle exceeded max age or expired (fail closed)");
+    }
+    return this.cachedBundle;
+  }
+
+  async verifyAssignment(assignment: EdgeTaskAssignment): Promise<SignedPolicyBundle> {
+    const bundle = await this.ensureFreshBundle();
+
+    if (this.localKillSwitch || bundle.kill_switch_active) {
+      throw new HandrailError("KILL_SWITCH_ACTIVE", "Kill switch is active on edge or policy bundle");
+    }
+    if (!verifyEnvelope(assignment, this.publicKeysByKid)) {
+      throw new HandrailError("UNAUTHENTICATED", "Task assignment failed Ed25519 verification");
+    }
+    if (assignment.edge_id !== this.config.edgeId) {
+      throw new HandrailError("FORBIDDEN", "Assignment is bound to a different Edge Gateway");
+    }
+    if (
+      assignment.proposal.tenant_id !== this.config.tenantId ||
+      assignment.proposal.environment_id !== this.config.environmentId
+    ) {
+      throw new HandrailError("FORBIDDEN", "Assignment tenant/environment mismatch");
+    }
+    if (bundle.revoked_agent_ids.includes(assignment.proposal.agent_id) || this.revokedAgentIds.has(assignment.proposal.agent_id)) {
+      throw new HandrailError("FORBIDDEN", "Assignment requester agent has been revoked");
+    }
+    const now = this.now();
+    if (now >= new Date(assignment.expires_at)) {
+      throw new HandrailError("PROPOSAL_EXPIRED", "Assignment lease expired before execution");
+    }
+    const acceptedNonce = this.localStore.consumeNonce(assignment.nonce, assignment.expires_at, now.toISOString());
+    if (!acceptedNonce) {
+      throw new HandrailError("STATE_CONFLICT", "Duplicate assignment nonce detected (replay blocked)");
+    }
+    return bundle;
+  }
+
+  async flushOutbox(): Promise<number> {
+    let flushed = 0;
+    for (const item of this.localStore.listOutbox()) {
+      try {
+        await this.faultInjector?.check("control_plane_unreachable");
+        const payload = JSON.parse(item.payload_json) as EdgeWorkCompletionPayload;
+        await this.client.completeWork(payload);
+        this.localStore.removeOutbox(item.id);
+        flushed += 1;
+      } catch {
+        this.localStore.bumpOutboxAttempt(item.id);
+      }
+    }
+    return flushed;
+  }
+
+  async pollOnce(): Promise<boolean> {
+    await this.flushOutbox();
+    await this.faultInjector?.check("control_plane_unreachable");
+
+    const bundle = await this.ensureFreshBundle();
+    const hb = await this.client.heartbeat({
+      edge_id: this.config.edgeId,
+      tenant_id: this.config.tenantId,
+      environment_id: this.config.environmentId,
+      bundle_version: bundle.bundle_version,
+      local_kill_switch: this.localKillSwitch,
+      pending_outbox_count: this.localStore.listOutbox().length,
+      sent_at: this.now().toISOString(),
+    });
+    if (hb.kill_switch_active) {
+      this.localKillSwitch = true;
+    }
+    // Revocation is monotonic at the edge: a revoked principal stays blocked for
+    // this edge identity. Re-enable by provisioning a new agent identity.
+    for (const agentId of hb.revoked_agent_ids) this.revokedAgentIds.add(agentId);
+
+    const assignment = await this.client.claimWork({ edge_id: this.config.edgeId, lease_ttl_ms: 30_000 });
+    if (!assignment) return false;
+
+    await this.executeAssignment(assignment);
+    return true;
+  }
+
+  async executeAssignment(assignment: EdgeTaskAssignment): Promise<EdgeWorkCompletionPayload> {
+    const now = this.now();
+    let completion: EdgeWorkCompletionPayload;
+    let applyDispatched = false;
+
+    try {
+      const bundle = await this.verifyAssignment(assignment);
+      // Edge ALWAYS compiles SQL locally from its verified ActionRegistry (never trusts CP SQL)
+      const actionDef = this.localRegistry.get(assignment.proposal.action, assignment.proposal.action_version);
+      const plan = compileActionPlan(actionDef, assignment.proposal.parameters, this.localRegistry);
+      const adapter = this.adapters[actionDef.connection];
+      if (!adapter) {
+        throw new HandrailError("EDGE_UNAVAILABLE", `No database adapter configured for '${actionDef.connection}'`);
+      }
+
+      const lease: LeaseContext = {
+        proposalId: assignment.proposal.proposal_id,
+        requestDigest: assignment.proposal.request_digest,
+        actionVersion: assignment.proposal.action_version,
+        policyVersion: assignment.proposal.policy_version,
+        leaseId: assignment.lease_id,
+        epoch: assignment.epoch,
+        executedAtIso: now.toISOString(),
+      };
+
+      if (assignment.task_type === "PREVIEW") {
+        const preview = await adapter.preview(plan);
+        if (preview.status === "ZERO_MATCH") {
+          completion = {
+            lease_id: assignment.lease_id,
+            epoch: assignment.epoch,
+            proposal_id: lease.proposalId,
+            task_type: "PREVIEW",
+            outcome: "PREVIEW_DENIED",
+            row_count: 0,
+            error_code: "ZERO_MATCH",
+            message: "Target selector matched zero rows",
+          };
+        } else if (preview.status === "ROW_LIMIT_EXCEEDED") {
+          completion = {
+            lease_id: assignment.lease_id,
+            epoch: assignment.epoch,
+            proposal_id: lease.proposalId,
+            task_type: "PREVIEW",
+            outcome: "PREVIEW_DENIED",
+            row_count: preview.observedCount,
+            error_code: "ROW_LIMIT_EXCEEDED",
+            message: `Matched row count (${preview.observedCount}) exceeds max_rows (${plan.maxRows})`,
+          };
+        } else {
+          const policyRuleDoc = (bundle.policy_versions[0] ?? null) as PolicyRuleSetV2 | null;
+          const parsedPolicy = policyRuleDoc ? PolicyRuleSetV2Schema.parse(policyRuleDoc) : null;
+          const policyEval = evaluateProposalPolicy({
+            actionDef,
+            policy: parsedPolicy,
+            policyDigest: assignment.proposal.policy_digest,
+            environment: this.config.environmentName,
+            trustedActor: { id: assignment.proposal.agent_id, role: "agent", active: true },
+            killSwitchActive: this.localKillSwitch || bundle.kill_switch_active,
+            rowCount: preview.snapshot.rowCount,
+            beforeRows: preview.snapshot.rows.map((r) => r.values),
+            proposedUpdates: plan.updateValues,
+            now,
+          });
+
+          const { redactedDiff, previewDigest } = computePreviewEnvelope(
+            plan,
+            preview.snapshot,
+            actionDef.sensitivity,
+            assignment.proposal.policy_version,
+            assignment.proposal.policy_digest
+          );
+
+          if (policyEval.decision === "DENY") {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "PREVIEW",
+              outcome: "PREVIEW_DENIED",
+              row_count: preview.snapshot.rowCount,
+              target_set_digest: preview.snapshot.targetSetDigest,
+              preview_digest: previewDigest,
+              redacted_diff: redactedDiff,
+              error_code: policyEval.errorCode ?? "POLICY_DENY",
+              message: policyEval.reason,
+            };
+          } else {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "PREVIEW",
+              outcome: "PREVIEW_OK",
+              row_count: preview.snapshot.rowCount,
+              target_set_digest: preview.snapshot.targetSetDigest,
+              preview_digest: previewDigest,
+              redacted_diff: redactedDiff,
+            };
+          }
+        }
+      } else if (assignment.task_type === "APPLY") {
+        await this.faultInjector?.check("kill_switch_mid_flight");
+        if (this.localKillSwitch) {
+          throw new HandrailError("KILL_SWITCH_ACTIVE", "Kill switch activated mid-flight before DB write");
+        }
+
+        const artifact = assignment.proposal.approval_artifact;
+        if (!artifact || !verifyEnvelope(artifact, this.publicKeysByKid)) {
+          throw new HandrailError("FORBIDDEN", "Missing or invalid SignedApprovalArtifact");
+        }
+        if (now >= new Date(artifact.expires_at)) {
+          throw new HandrailError("PROPOSAL_EXPIRED", "Approval artifact has expired");
+        }
+        if (
+          artifact.proposal_id !== lease.proposalId ||
+          artifact.tenant_id !== this.config.tenantId ||
+          artifact.environment_id !== this.config.environmentId ||
+          artifact.action_name !== assignment.proposal.action ||
+          artifact.action_version !== lease.actionVersion ||
+          artifact.proposal_digest !== lease.requestDigest ||
+          artifact.policy_version !== lease.policyVersion ||
+          artifact.target_set_digest !== assignment.proposal.target_set_digest
+        ) {
+          throw new HandrailError("DIGEST_MISMATCH", "Approval artifact binding mismatch");
+        }
+
+        // Check durable target receipt FIRST to prevent duplicate apply on crash/retry (T19)
+        const existingReceipt = await adapter.readReceipt(
+          lease.proposalId,
+          "apply",
+          lease.requestDigest,
+          this.faultInjector
+        );
+        if (existingReceipt) {
+          completion = {
+            lease_id: assignment.lease_id,
+            epoch: assignment.epoch,
+            proposal_id: lease.proposalId,
+            task_type: "APPLY",
+            outcome: "APPLIED",
+            receipt: existingReceipt,
+          };
+        } else {
+          const currentPreview = await adapter.preview(plan);
+          if (currentPreview.status === "ZERO_MATCH") {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "APPLY",
+              outcome: "STALE",
+              message: "Matched rows disappeared before apply",
+            };
+          } else if (currentPreview.status === "ROW_LIMIT_EXCEEDED") {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "APPLY",
+              outcome: "STALE",
+              message: "Target set expanded past max_rows before apply",
+            };
+          } else if (
+            currentPreview.snapshot.targetSetDigest !== assignment.proposal.target_set_digest ||
+            computePreviewEnvelope(
+              plan,
+              currentPreview.snapshot,
+              actionDef.sensitivity,
+              assignment.proposal.policy_version,
+              assignment.proposal.policy_digest
+            ).previewDigest !== artifact.preview_digest
+          ) {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "APPLY",
+              outcome: "STALE",
+              message: "Target set or row values changed since approved preview (T12)",
+            };
+          } else {
+            const pendingPreimageRows = currentPreview.snapshot.rows.map((r) => {
+              const beforeValues: Record<string, unknown> = {};
+              const appliedValues: Record<string, unknown> = {};
+              for (const col of plan.updateColumns) {
+                beforeValues[col] = r.values[col];
+                appliedValues[col] = plan.updateValues[col];
+              }
+              return {
+                pkKey: r.pkKey,
+                pkValues: r.pkValues,
+                beforeValues,
+                appliedValues,
+              };
+            });
+
+            // Persist the encrypted undo preimage BEFORE the target transaction commits.
+            // If the process dies after COMMIT but before receiving the adapter response,
+            // the target receipt can be reconciled and the preimage is still available.
+            const undoExpiresAt = new Date(
+              now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
+            ).toISOString();
+            this.localStore.saveEncryptedPreimage(
+              this.config.tenantId,
+              {
+                proposalId: lease.proposalId,
+                actionVersion: lease.actionVersion,
+                rows: pendingPreimageRows,
+              },
+              this.config.preimageKeyId,
+              this.config.preimageKeysById[this.config.preimageKeyId],
+              undoExpiresAt,
+              now.toISOString()
+            );
+
+            applyDispatched = true;
+            const applyRes = await adapter.apply(plan, currentPreview.snapshot, lease, this.faultInjector);
+            if (applyRes.status === "APPLIED") {
+              completion = {
+                lease_id: assignment.lease_id,
+                epoch: assignment.epoch,
+                proposal_id: lease.proposalId,
+                task_type: "APPLY",
+                outcome: "APPLIED",
+                receipt: applyRes.receipt,
+              };
+            } else {
+              // A definite non-commit outcome does not need an undo preimage.
+              this.localStore.deletePreimage(this.config.tenantId, lease.proposalId);
+              if (applyRes.status === "STALE") {
+                completion = {
+                  lease_id: assignment.lease_id,
+                  epoch: assignment.epoch,
+                  proposal_id: lease.proposalId,
+                  task_type: "APPLY",
+                  outcome: "STALE",
+                  message: applyRes.reason,
+                };
+              } else {
+                completion = {
+                  lease_id: assignment.lease_id,
+                  epoch: assignment.epoch,
+                  proposal_id: lease.proposalId,
+                  task_type: "APPLY",
+                  outcome: "FAILED",
+                  error_code: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "ROW_LIMIT_EXCEEDED" : applyRes.errorCode,
+                  message: applyRes.status === "ROW_LIMIT_EXCEEDED" ? "Row limit exceeded" : applyRes.message,
+                };
+              }
+            }
+          }
+        }
+      } else if (assignment.task_type === "UNDO") {
+        const existingUndo = await adapter.readReceipt(
+          lease.proposalId,
+          "undo",
+          lease.requestDigest,
+          this.faultInjector
+        );
+        if (existingUndo) {
+          completion = {
+            lease_id: assignment.lease_id,
+            epoch: assignment.epoch,
+            proposal_id: lease.proposalId,
+            task_type: "UNDO",
+            outcome: "UNDONE",
+            receipt: existingUndo,
+          };
+        } else {
+          const preimage = this.localStore.loadDecryptedPreimage(
+            this.config.tenantId,
+            lease.proposalId,
+            this.config.preimageKeysById,
+            now
+          );
+          const undoRes = await adapter.undo(plan, preimage, lease, this.faultInjector);
+          if (undoRes.status === "UNDONE") {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "UNDO",
+              outcome: "UNDONE",
+              receipt: undoRes.receipt,
+            };
+          } else if (undoRes.status === "UNDO_BLOCKED") {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "UNDO",
+              outcome: "UNDO_BLOCKED",
+              message: undoRes.reason,
+            };
+          } else {
+            completion = {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "UNDO",
+              outcome: "FAILED",
+              error_code: undoRes.errorCode,
+              message: undoRes.message,
+            };
+          }
+        }
+      } else {
+        // RECONCILE
+        const receipt = await adapter.readReceipt(
+          lease.proposalId,
+          "apply",
+          lease.requestDigest,
+          this.faultInjector
+        );
+        completion = receipt
+          ? {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "RECONCILE",
+              outcome: "APPLIED",
+              receipt,
+            }
+          : {
+              lease_id: assignment.lease_id,
+              epoch: assignment.epoch,
+              proposal_id: lease.proposalId,
+              task_type: "RECONCILE",
+              outcome: "FAILED",
+              error_code: "INTERNAL_ERROR",
+              message: "Reconciliation confirmed no target execution receipt exists",
+            };
+      }
+    } catch (err) {
+      const code = err instanceof HandrailError ? err.code : "INTERNAL_ERROR";
+      if (applyDispatched) {
+        // The encrypted preimage was durably stored before APPLY was dispatched.
+        completion = {
+          lease_id: assignment.lease_id,
+          epoch: assignment.epoch,
+          proposal_id: assignment.proposal.proposal_id,
+          task_type: assignment.task_type,
+          outcome: "RECONCILIATION_REQUIRED",
+          error_code: code,
+          message: (err as Error).message,
+        };
+      } else {
+        completion = {
+          lease_id: assignment.lease_id,
+          epoch: assignment.epoch,
+          proposal_id: assignment.proposal.proposal_id,
+          task_type: assignment.task_type,
+          outcome: "FAILED",
+          error_code: code,
+          message: (err as Error).message,
+        };
+      }
+    }
+
+    this.localStore.enqueueOutbox({
+      id: randomUUID(),
+      proposal_id: completion.proposal_id,
+      lease_id: completion.lease_id,
+      epoch: completion.epoch,
+      payload_json: JSON.stringify(completion),
+      created_at: now.toISOString(),
+    });
+    await this.flushOutbox();
+    return completion;
+  }
+}
+
+function computePreviewEnvelope(
+  plan: ReturnType<typeof compileActionPlan>,
+  snapshot: {
+    rowCount: number;
+    targetSetDigest: string;
+    rows: Array<{ pkKey: string; pkValues: Record<string, unknown>; values: Record<string, unknown> }>;
+  },
+  sensitivity: { display_columns: string[]; redact_columns: string[] },
+  policyVersion: number,
+  policyDigest: string
+) {
+  const redactedDiff = redactDiffRows(
+    snapshot.rows.map((r) => r.values),
+    plan.updateValues,
+    sensitivity
+  );
+  // Bind approval to the complete unredacted source snapshot and proposed values.
+  // Only the hash is sent to the Control Plane; sensitive values remain local to the edge.
+  const sourceSnapshotDigest = sha256Canonical(
+    snapshot.rows.map((row) => ({ pkKey: row.pkKey, pkValues: row.pkValues, values: row.values }))
+  );
+  const proposedValuesDigest = sha256Canonical(plan.updateValues);
+  const previewDigest = sha256Canonical({
+    action: plan.action,
+    actionVersion: plan.actionVersion,
+    targetSetDigest: snapshot.targetSetDigest,
+    rowCount: snapshot.rowCount,
+    sourceSnapshotDigest,
+    proposedValuesDigest,
+    redactedDiff,
+    policyVersion,
+    policyDigest,
+  });
+  return { redactedDiff, previewDigest };
+}

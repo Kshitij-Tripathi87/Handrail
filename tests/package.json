@@ -1,0 +1,40 @@
+{
+  "name": "@handrail/tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:schema": "vitest run schema-parity",
+    "test:adapter": "vitest run adapter-contract",
+    "test:integration": "vitest run integration",
+    "test:security": "vitest run security",
+    "test:evals": "vitest run agent-evals"
+  },
+  "dependencies": {
+    "@handrail/action-contracts": "workspace:*",
+    "@handrail/contracts": "workspace:*",
+    "@handrail/control-plane-api": "workspace:*",
+    "@handrail/db-adapters": "workspace:*",
+    "@handrail/edge-gateway-core": "workspace:*",
+    "@handrail/evidence": "workspace:*",
+    "@handrail/mcp-server": "workspace:*",
+    "@handrail/policy": "workspace:*",
+    "@handrail/proposal-domain": "workspace:*",
+    "@handrail/provider-adapters": "workspace:*",
+    "@handrail/reference-agent": "workspace:*",
+    "@handrail/sdk": "workspace:*",
+    "bcryptjs": "^2.4.3",
+    "mysql2": "^3.11.5",
+    "pg": "^8.12.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/node": "^20.14.0",
+    "@types/pg": "^8.11.6",
+    "typescript": "^5.6.0",
+    "vitest": "^1.6.0"
+  }
+}

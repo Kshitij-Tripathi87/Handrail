@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import App from "./App";
+
+describe("@handrail/web Review Console", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders the top bar, all 9 navigation routes, and honest unauthenticated overview", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/health") {
+        return new Response(JSON.stringify({ status: "ok", plane: "control-plane" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "No session" } }), {
+        status: 401,
+      });
+    });
+
+    render(<App initialEntries={["/"]} />);
+    expect(screen.getByText("Handrail")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+    for (const nav of [
+      "Overview",
+      "Approvals",
+      "Actions",
+      "Policies",
+      "Systems",
+      "Agents",
+      "Evaluations",
+      "Evidence",
+      "Settings",
+    ]) {
+      expect(screen.getByRole("link", { name: nav })).toBeTruthy();
+    }
+    await waitFor(() => {
+      expect(screen.getByText(/Sign in required:/i)).toBeTruthy();
+    });
+  });
+
+  it("loads live PENDING_REVIEW proposal diff and completes CSRF-protected human approval modal", async () => {
+    let approved = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: "u1",
+            tenant_id: "t1",
+            role: "reviewer",
+            mfa_verified: true,
+            subject: "reviewer",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "csrf-tok-1" }), { status: 200 });
+      }
+      if (url.startsWith("/v1/change-proposals?status=PENDING_REVIEW")) {
+        return new Response(
+          JSON.stringify({
+            proposals: approved
+              ? []
+              : [
+                  {
+                    id: "p-101",
+                    tenant_id: "t1",
+                    environment_id: "e1",
+                    agent_id: "a1",
+                    action_name: "customer.set_support_tier",
+                    action_version: 1,
+                    policy_version: 1,
+                    mode: "live",
+                    status: "PENDING_REVIEW",
+                    terminal_reason: null,
+                    decision_source: null,
+                    reconciliation_required: false,
+                    parameters: { customer_id: "cus_101", support_tier: "priority" },
+                    request_digest: "rd1",
+                    preview_digest: "pd1",
+                    target_set_digest: "tsd1",
+                    reason: "VIP ticket",
+                    revision: 1,
+                    expires_at: "2026-12-26T10:00:00Z",
+                    undo_expires_at: null,
+                    created_at: "2026-12-25T10:00:00Z",
+                    updated_at: "2026-12-25T10:00:00Z",
+                  },
+                ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/change-proposals/p-101") {
+        return new Response(
+          JSON.stringify({
+            proposal: {
+              id: "p-101",
+              action_name: "customer.set_support_tier",
+              action_version: 1,
+              policy_version: 1,
+              status: "PENDING_REVIEW",
+              preview_digest: "pd1",
+            },
+            snapshot: {
+              row_count: 1,
+              pk_set_digest: "tsd1",
+              redacted_diff: [
+                {
+                  before: { customer_id: "cus_101", support_tier: "standard" },
+                  after: { customer_id: "cus_101", support_tier: "priority" },
+                  redacted_columns: ["email", "phone", "payment_reference"],
+                },
+              ],
+            },
+            approval: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/change-proposals/p-101/approve" && init?.method === "POST") {
+        approved = true;
+        return new Response(JSON.stringify({ proposal_id: "p-101", status: "APPROVED" }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/approvals"]} />);
+    await waitFor(() => {
+      expect(screen.getByText(/email, phone, payment_reference/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve Proposal" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toBeTruthy();
+
+    const reasonInput = screen.getByLabelText(/Audit Reason/i);
+    fireEvent.change(reasonInput, { target: { value: "Verified SLA approval" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign & Approve" }));
+
+    await waitFor(() => {
+      expect(approved).toBe(true);
+    });
+  });
+});

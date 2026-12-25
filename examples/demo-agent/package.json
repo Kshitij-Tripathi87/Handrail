@@ -4,9 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node dist/demo-agent.js",
-    "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.json"
+    "start": "tsx src/demo-agent.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@handrail/contracts": "workspace:*",
@@ -14,8 +13,8 @@
     "undici": "^6.11.1"
   },
   "devDependencies": {
-    "@types/node": "^20.14.0",
-    "typescript": "^5.6.0",
-    "tsx": "^4.16.0"
+    "@types/node": "^20.19.43",
+    "tsx": "^4.16.0",
+    "typescript": "^5.6.0"
   }
 }

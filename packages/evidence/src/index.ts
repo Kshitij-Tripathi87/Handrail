@@ -7,16 +7,16 @@
  * required for meaningful tamper detection.
  */
 
-import { createHash, createHmac, timingSafeEqual } from "crypto";
-import type { ActionEvent, ActionReadback } from "@handrail/contracts";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { canonicalizeJson, type ActionEvent, type ActionReadback } from "@handrail/contracts";
 
 // ---------------------------------------------------------------------------
 // Digest computation
 // ---------------------------------------------------------------------------
 
-/** SHA-256 of a JSON-serializable value. Stable order. */
+/** SHA-256 of a JSON-serializable value. Deterministic recursive key order. */
 export function computeDigest(value: unknown): string {
-  const normalized = JSON.stringify(canonical(value));
+  const normalized = canonicalizeJson(value);
   return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
@@ -67,11 +67,11 @@ export function buildEventChain(events: ActionEvent[]): ChainLink[] {
 
 /** Verify chain integrity by re-hashing events in order. */
 export function verifyEventChain(events: ActionEvent[]): { valid: boolean; brokenAt?: number } {
-  if (events.length === 0) return {valid:false};
   let prevDigest: string | null = null;
-  let nextSeq = 1;
   for (const event of events) {
-    if (event.seq !== nextSeq++ || (event.prevDigest ?? null) !== prevDigest || !event.eventDigest) return {valid:false,brokenAt:event.seq};
+    if (event.prevDigest !== undefined && event.prevDigest !== prevDigest) {
+      return { valid: false, brokenAt: event.seq };
+    }
     const eventContent = {
       seq: event.seq,
       eventType: event.eventType,
@@ -80,8 +80,7 @@ export function verifyEventChain(events: ActionEvent[]): { valid: boolean; broke
       createdAt: event.createdAt,
     };
     const computedDigest = computeDigest(eventContent);
-    // Accept if stored digest matches OR if this is the first event (no prev)
-    if (event.eventDigest !== computedDigest) {
+    if (!event.eventDigest || event.eventDigest !== computedDigest) {
       return { valid: false, brokenAt: event.seq };
     }
     prevDigest = computedDigest;
@@ -134,14 +133,18 @@ export function verifyCheckpoint(
   chain: ChainLink[],
   checkpoint: CheckpointAnchor,
   secret: string
-): { status: "verified" | "modified" | "missing_anchor" | "unverified_tail"; note?: string } {
+): { status: "verified" | "modified" | "invalid_signature" | "missing_anchor" | "unverified_tail"; note?: string } {
+  const expectedHmacInput = `${checkpoint.lastSeq}:${checkpoint.lastEventDigest}`;
+  const expectedHmac = computeHmac(expectedHmacInput, secret);
+  const actualBuf = Buffer.from(checkpoint.hmac, "hex");
+  const expectedBuf = Buffer.from(expectedHmac, "hex");
+  if (actualBuf.length === 0 || actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+    return { status: "invalid_signature", note: "Checkpoint HMAC signature failed verification" };
+  }
   const anchor = chain.find((l) => l.seq === checkpoint.lastSeq);
   if (!anchor) {
     return { status: "missing_anchor", note: `Event seq ${checkpoint.lastSeq} not found in chain` };
   }
-  const expectedHmacInput = `${checkpoint.lastSeq}:${checkpoint.lastEventDigest}`;
-  const expectedHmac = computeHmac(expectedHmacInput, secret);
-  if (!secret || !/^[0-9a-f]{64}$/.test(checkpoint.hmac) || !timingSafeEqual(Buffer.from(expectedHmac,"hex"),Buffer.from(checkpoint.hmac,"hex"))) return {status:"modified",note:"Checkpoint signature invalid"};
   if (anchor.eventDigest !== checkpoint.lastEventDigest) {
     return { status: "modified", note: "Digest mismatch — chain has been altered after checkpoint" };
   }
@@ -217,10 +220,4 @@ export function buildReceipt(params: {
     limitations,
     verifiedAt: new Date().toISOString(),
   };
-}
-
-function canonical(value:unknown):unknown {
- if(Array.isArray(value))return value.map(canonical);
- if(value!==null&&typeof value==="object")return Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>[k,canonical(v)]));
- return value;
 }

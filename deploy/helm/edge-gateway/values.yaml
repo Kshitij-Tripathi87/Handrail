@@ -1,0 +1,24 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/handrail/edge-gateway
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+controlPlane:
+  url: "https://control.handrail.example.com"
+  environmentName: "production"
+  pollIntervalMs: 1000
+  policyBundleMaxAgeSeconds: 300
+
+targetDatabase:
+  engine: "postgres"
+  connectionName: "crm_primary"
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"
+  limits:
+    cpu: "500m"
+    memory: "512Mi"
