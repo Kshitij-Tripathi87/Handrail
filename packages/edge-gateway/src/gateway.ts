@@ -614,7 +614,7 @@ function computePreviewEnvelope(
   snapshot: {
     rowCount: number;
     targetSetDigest: string;
-    rows: Array<{ pkKey: string; pkValues: unknown[]; values: Record<string, unknown> }>;
+    rows: Array<{ pkKey: string; pkValues: Record<string, unknown>; values: Record<string, unknown> }>;
   },
   sensitivity: { display_columns: string[]; redact_columns: string[] },
   policyVersion: number,
