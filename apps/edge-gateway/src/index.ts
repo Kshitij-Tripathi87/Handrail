@@ -25,6 +25,16 @@ async function main() {
   }
 
   const controlPlaneUrl = (process.env.HANDRAIL_CONTROL_PLANE_URL ?? "http://localhost:3000").replace(/\/$/, "");
+  const controlPlaneEndpoint = new URL(controlPlaneUrl);
+  if (!["http:", "https:"].includes(controlPlaneEndpoint.protocol)) {
+    throw new Error("HANDRAIL_CONTROL_PLANE_URL must use HTTP or HTTPS");
+  }
+  if (controlPlaneEndpoint.username || controlPlaneEndpoint.password || controlPlaneEndpoint.hash) {
+    throw new Error("HANDRAIL_CONTROL_PLANE_URL must not contain userinfo or a fragment");
+  }
+  if (process.env.NODE_ENV === "production" && controlPlaneEndpoint.protocol !== "https:") {
+    throw new Error("Production Edge Gateway requires HTTPS to the Control Plane");
+  }
   const edgeToken = requireEnv("HANDRAIL_EDGE_TOKEN");
   const edgeId = requireEnv("HANDRAIL_EDGE_ID");
   const tenantId = requireEnv("HANDRAIL_TENANT_ID");
