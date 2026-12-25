@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
@@ -38,7 +38,7 @@ COPY apps/control-plane-api ./apps/control-plane-api
 
 RUN pnpm --filter @handrail/control-plane-api... build
 
-FROM node:24-alpine AS runtime
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 
 WORKDIR /app
 ENV NODE_ENV=production
