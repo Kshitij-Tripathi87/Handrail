@@ -405,4 +405,61 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     }
   });
 
+  it("marks a proposal STALE when a redacted source field changes after review", async () => {
+    const clock = new MutableTestClock();
+    const { gateway } = setupGateway(clock);
+    await gateway.refreshBundle();
+
+    const pid = randomUUID();
+    const preview = await gateway.executeAssignment(
+      makeSignedAssignment(clock, { taskType: "PREVIEW", proposalId: pid })
+    );
+    expect(preview.outcome).toBe("PREVIEW_OK");
+
+    const unsignedArtifact = {
+      schema_version: 1 as const,
+      artifact_id: randomUUID(),
+      proposal_id: pid,
+      tenant_id: tenantId,
+      environment_id: envId,
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      policy_version: 1,
+      proposal_digest: "req-1",
+      preview_digest: preview.preview_digest!,
+      target_set_digest: preview.target_set_digest!,
+      reviewer_subject_id: "rev-1",
+      approved_at: clock.nowIso(),
+      expires_at: new Date(clock.nowMs() + 300_000).toISOString(),
+      nonce: randomUUID(),
+      kid: "k1",
+    };
+    const artifact: SignedApprovalArtifact = {
+      ...unsignedArtifact,
+      signature: signEnvelope<SignedApprovalArtifact>(unsignedArtifact, keys.privateKey),
+    };
+
+    // Email is deliberately redacted from the reviewer diff. It must still be part
+    // of the opaque snapshot digest so post-review changes invalidate approval.
+    targetDb!.prepare("UPDATE customers SET email = ? WHERE customer_id = ?").run("changed@acme.test", "cus_101");
+
+    const apply = await gateway.executeAssignment(
+      makeSignedAssignment(clock, {
+        taskType: "APPLY",
+        proposalId: pid,
+        targetSetDigest: preview.target_set_digest,
+        previewDigest: preview.preview_digest,
+        approvalArtifact: artifact,
+      })
+    );
+    expect(apply.outcome).toBe("STALE");
+
+    const row = targetDb!.prepare("SELECT support_tier, email FROM customers WHERE customer_id = ?").get("cus_101") as {
+      support_tier: string;
+      email: string;
+    };
+    expect(row.support_tier).toBe("standard");
+    expect(row.email).toBe("changed@acme.test");
+  });
+
 });
