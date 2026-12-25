@@ -167,9 +167,9 @@ CREATE TABLE IF NOT EXISTS change_proposals (
   FOREIGN KEY (tenant_id) REFERENCES tenants (id),
   FOREIGN KEY (environment_id) REFERENCES environments (id),
   FOREIGN KEY (agent_id) REFERENCES agent_clients (id),
-  FOREIGN KEY (policy_version_id) REFERENCES policy_versions (id)
+  FOREIGN KEY (policy_version_id) REFERENCES policy_versions (id),
+  INDEX idx_proposals_tenant_status (tenant_id, status, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_proposals_tenant_status ON change_proposals (tenant_id, status, created_at);
 
 CREATE TABLE IF NOT EXISTS proposal_row_snapshots (
   id CHAR(36) NOT NULL,
@@ -299,9 +299,9 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   created_at DATETIME(6) NOT NULL,
   PRIMARY KEY (id),
   FOREIGN KEY (tenant_id) REFERENCES tenants (id),
-  FOREIGN KEY (proposal_id) REFERENCES change_proposals (id)
+  FOREIGN KEY (proposal_id) REFERENCES change_proposals (id),
+  INDEX idx_outbox_claim (environment_id, delivery_state, next_attempt_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-CREATE INDEX idx_outbox_claim ON outbox_events (environment_id, delivery_state, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS webhook_subscriptions (
   id CHAR(36) NOT NULL,

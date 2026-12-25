@@ -59,6 +59,10 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     return engine === "postgres" ? `$${idx}` : "?";
   }
 
+  function formatTs(iso: string): string {
+    return engine === "mysql" ? iso.replace("T", " ").replace("Z", "").slice(0, 26) : iso;
+  }
+
   async function seedCustomers(h: EngineHarness) {
     const sql = `INSERT INTO customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
       VALUES (${placeholder(1)}, ${placeholder(2)}, ${placeholder(3)}, ${placeholder(4)}, ${placeholder(5)}, ${placeholder(6)}, ${placeholder(7)}, ${placeholder(8)})`;
@@ -70,7 +74,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       "+1-555-0101",
       "pm_secret_101",
       1,
-      "2026-12-25T09:00:00.000Z",
+      formatTs("2026-12-25T09:00:00.000Z"),
     ]);
     await h.execTargetSql(sql, [
       "cus_102",
@@ -80,7 +84,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       "+1-555-0102",
       "pm_secret_102",
       3,
-      "2026-12-25T09:00:00.000Z",
+      formatTs("2026-12-25T09:00:00.000Z"),
     ]);
   }
 
@@ -158,7 +162,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     await harness.execTargetSql(
       `INSERT INTO customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
        VALUES (${placeholder(1)}, ${placeholder(2)}, ${placeholder(3)}, ${placeholder(4)}, ${placeholder(5)}, ${placeholder(6)}, ${placeholder(7)}, ${placeholder(8)})`,
-      ["cus_phantom", "Phantom", "priority", "p@p.test", "555", "pm_p", 1, "2026-12-25T09:30:00Z"]
+      ["cus_phantom", "Phantom", "priority", "p@p.test", "555", "pm_p", 1, formatTs("2026-12-25T09:30:00.000Z")]
     );
 
     const applyRes = await harness.adapter.apply(plan, preview.snapshot, makeLease(randomUUID()));
@@ -263,4 +267,38 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     expect(recoveredReceipt?.proposalId).toBe(p2);
     expect(recoveredReceipt?.affectedCount).toBe(1);
   });
+
+  if (engine === "mysql") {
+    it("MySQL fail-closed guard: rejects unindexed selectors with SELECTOR_NOT_LOCKS_SAFE", async () => {
+      harness = await createTargetHarness(engine, "adapter-mysql-unindexed");
+      await seedCustomers(harness);
+
+      const unindexedDef = registry.register({
+        action: "customer.unindexed_selector_test",
+        version: 1,
+        connection: "crm_primary",
+        enabled: true,
+        target: { table: "customers", primary_key: ["customer_id"] },
+        selectors: [{ name: "account_name", type: "string", required: true, unique: false }],
+        writable_columns: { support_tier: { type: "enum", values: ["standard", "priority"] } },
+        limits: {
+          max_rows: 1,
+          allowed_environments: ["staging"],
+          production_requires_human_approval: true,
+        },
+        sensitivity: {
+          display_columns: ["customer_id", "support_tier"],
+          redact_columns: ["email", "phone", "payment_reference"],
+        },
+        undo: {
+          mode: "conditional_restore_changed_columns",
+          require_current_value_equals_applied_value: true,
+          default_atomicity: "all_or_nothing",
+        },
+      });
+
+      const plan = compileActionPlan(unindexedDef, { account_name: "Acme Corp", support_tier: "priority" }, registry);
+      await expect(harness.adapter.preview(plan)).rejects.toMatchObject({ code: "SELECTOR_NOT_LOCKS_SAFE" });
+    });
+  }
 });
