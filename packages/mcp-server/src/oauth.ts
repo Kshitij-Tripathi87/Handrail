@@ -25,6 +25,7 @@ export interface OAuthVerifierConfig {
   publicKeysByKid?: Record<string, string>;
   staticTokens?: Record<string, VerifiedMcpToken>;
   now?: () => Date;
+  maxRequestBytes?: number;
 }
 
 export function buildProtectedResourceMetadata(cfg: OAuthVerifierConfig): ProtectedResourceMetadata {
@@ -77,9 +78,12 @@ export function verifyMcpAccessToken(
       };
       const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
         sub?: string;
+        iss?: string;
         aud?: string | string[];
         scope?: string;
         exp?: number;
+        nbf?: number;
+        iat?: number;
       };
       const key = header.kid ? cfg.publicKeysByKid?.[header.kid] : undefined;
       if (!key) {
@@ -96,13 +100,26 @@ export function verifyMcpAccessToken(
       if (!validSig) {
         return { ok: false, status: 401, error: "invalid_token", description: "Invalid JWT signature" };
       }
-      const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
-      if (!payload.sub || !aud || typeof payload.exp !== "number") {
-        return { ok: false, status: 401, error: "invalid_token", description: "Missing required JWT claims" };
+      const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      if (
+        !payload.sub ||
+        !payload.iss ||
+        !cfg.authorizationServers.includes(payload.iss) ||
+        !audiences.includes(cfg.expectedResource) ||
+        typeof payload.exp !== "number" ||
+        !Number.isFinite(payload.exp)
+      ) {
+        return { ok: false, status: 401, error: "invalid_token", description: "Missing or invalid issuer, audience, subject, or expiry claim" };
+      }
+      if (
+        (payload.nbf !== undefined && (!Number.isFinite(payload.nbf) || nowMs < payload.nbf * 1000)) ||
+        (payload.iat !== undefined && (!Number.isFinite(payload.iat) || payload.iat * 1000 > nowMs + 60_000))
+      ) {
+        return { ok: false, status: 401, error: "invalid_token", description: "Token is not yet valid or has an invalid issued-at time" };
       }
       claims = {
         sub: payload.sub,
-        aud,
+        aud: cfg.expectedResource,
         scopes: typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [],
         expiresAtMs: payload.exp * 1000,
       };
