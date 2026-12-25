@@ -56,7 +56,13 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
   });
 
   function placeholder(idx: number): string {
-    return engine === "postgres" ? `$${idx}` : "?";
+    return engine === "postgres" ? `${idx}` : "?";
+  }
+
+  function targetTimestamp(iso: string): string {
+    // MySQL DATETIME does not accept the ISO 'T' / 'Z' suffix that SQLite and
+    // PostgreSQL fixtures accept. Keep the same UTC wall-clock value.
+    return engine === "mysql" ? iso.replace("T", " ").replace(/(?:\.\d+)?Z$/, "") : iso;
   }
 
   async function seedCustomers(h: EngineHarness) {
@@ -70,7 +76,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       "+1-555-0101",
       "pm_secret_101",
       1,
-      "2026-12-25T09:00:00.000Z",
+      targetTimestamp("2026-12-25T09:00:00.000Z"),
     ]);
     await h.execTargetSql(sql, [
       "cus_102",
@@ -80,7 +86,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       "+1-555-0102",
       "pm_secret_102",
       3,
-      "2026-12-25T09:00:00.000Z",
+      targetTimestamp("2026-12-25T09:00:00.000Z"),
     ]);
   }
 
@@ -111,12 +117,12 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     // Add second standard customer so selector support_tier='standard' matches 2 rows (> max_rows: 1)
     const sql = `INSERT INTO customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
       VALUES (${placeholder(1)}, ${placeholder(2)}, ${placeholder(3)}, ${placeholder(4)}, ${placeholder(5)}, ${placeholder(6)}, ${placeholder(7)}, ${placeholder(8)})`;
-    await harness.execTargetSql(sql, ["cus_103", "Gamma Inc", "standard", "c@g.test", "555", "pm_103", 1, "2026-12-25T09:00:00Z"]);
+    await harness.execTargetSql(sql, ["cus_103", "Gamma Inc", "standard", "c@g.test", "555", "pm_103", 1, targetTimestamp("2026-12-25T09:00:00Z")]);
 
     const plan = compileActionPlan(broadTierDef, { support_tier: "priority" }, registry);
     // Wait: selector uses support_tier='priority' vs 'standard'; let's select priority where only 1 exists vs update!
     // Actually broadTierDef selects support_tier: 'priority', so let's seed a 2nd priority row:
-    await harness.execTargetSql(sql, ["cus_104", "Delta Inc", "priority", "d@d.test", "555", "pm_104", 1, "2026-12-25T09:00:00Z"]);
+    await harness.execTargetSql(sql, ["cus_104", "Delta Inc", "priority", "d@d.test", "555", "pm_104", 1, targetTimestamp("2026-12-25T09:00:00Z")]);
 
     const preview = await harness.adapter.preview(plan);
     expect(preview.status).toBe("ROW_LIMIT_EXCEEDED");
@@ -158,7 +164,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     await harness.execTargetSql(
       `INSERT INTO customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
        VALUES (${placeholder(1)}, ${placeholder(2)}, ${placeholder(3)}, ${placeholder(4)}, ${placeholder(5)}, ${placeholder(6)}, ${placeholder(7)}, ${placeholder(8)})`,
-      ["cus_phantom", "Phantom", "priority", "p@p.test", "555", "pm_p", 1, "2026-12-25T09:30:00Z"]
+      ["cus_phantom", "Phantom", "priority", "p@p.test", "555", "pm_p", 1, targetTimestamp("2026-12-25T09:30:00Z")]
     );
 
     const applyRes = await harness.adapter.apply(plan, preview.snapshot, makeLease(randomUUID()));
