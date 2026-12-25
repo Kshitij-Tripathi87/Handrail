@@ -20,7 +20,7 @@ describe("shadow API throughput qualification", () => {
     const failures: Array<{ status: number; body: string }> = [];
     let accepted = 0;
     let nextIndex = 0;
-    const startedAt = Date.now();
+    const startedAt = performance.now();
 
     try {
       apiUrl = await harness.app.listen({ host: "127.0.0.1", port: 0 });
