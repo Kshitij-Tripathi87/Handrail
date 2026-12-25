@@ -41,12 +41,21 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
       HANDRAIL_OIDC_ISSUER: "https://idp.partner.example",
       HANDRAIL_OIDC_CLIENT_ID: "handrail-pilot",
       HANDRAIL_OIDC_REDIRECT_URI: "https://handrail.partner.example/auth/oidc/callback",
+      HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: "handrail-pilot-observers",
     };
 
     const cfg = validateControlPlaneStartupConfig(validProdEnv);
     expect(cfg.isProd).toBe(true);
     expect(cfg.oidc?.issuer).toBe("https://idp.partner.example");
     expect(cfg.oidc?.allowProductionApprovals).toBe(false);
+
+    // Production observer access must never be available without an explicit IdP group allowlist
+    expect(() =>
+      validateControlPlaneStartupConfig({
+        ...validProdEnv,
+        HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: " , ",
+      })
+    ).toThrow(/ALLOWED_AUDITOR_GROUPS/);
 
     // Missing DATABASE_URL must abort
     expect(() =>
