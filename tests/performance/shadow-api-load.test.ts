@@ -65,6 +65,8 @@ describe("shadow API throughput qualification", () => {
       };
 
       await Promise.all(Array.from({ length: 10 }, () => worker()));
+      const remainingWindow = startedAt + durationMs - Date.now();
+      if (remainingWindow > 0) await sleep(remainingWindow);
       const finishedAt = Date.now();
       const sorted = [...latencies].sort((a, b) => a - b);
       const percentile = (p: number) => sorted[Math.min(sorted.length - 1, Math.ceil(p * sorted.length) - 1)] ?? 0;
