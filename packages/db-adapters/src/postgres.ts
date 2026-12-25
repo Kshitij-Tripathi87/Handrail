@@ -347,3 +347,116 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
     },
   };
 }
+
+export interface ReadOnlyRoleProbe {
+  name: string;
+  passed: boolean;
+  code?: string;
+  detail: string;
+}
+
+/**
+ * PILOT-SHADOW-002: Database-enforced read-only boundary verifier for partner
+ * PostgreSQL shadow roles. Proves column-scoped SELECT works and all PII reads
+ * plus INSERT/UPDATE/DELETE/TRUNCATE/DDL are denied by PostgreSQL.
+ */
+export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
+  ok: boolean;
+  probes: ReadOnlyRoleProbe[];
+}> {
+  const probes: ReadOnlyRoleProbe[] = [];
+
+  try {
+    const res = await pool.query(
+      `SELECT customer_id, support_tier, version, updated_at FROM public.customers LIMIT 1`
+    );
+    probes.push({
+      name: "approved_snapshot_select",
+      passed: true,
+      detail: `SELECT succeeded (${res.rowCount ?? 0} row(s) sampled)`,
+    });
+  } catch (err) {
+    const pgErr = err as { code?: string; message?: string };
+    probes.push({
+      name: "approved_snapshot_select",
+      passed: false,
+      code: pgErr.code,
+      detail: pgErr.message ?? "SELECT failed",
+    });
+  }
+
+  const forbiddenSelects: Array<[string, string]> = [
+    ["deny_pii_email_select", `SELECT email FROM public.customers LIMIT 1`],
+    ["deny_pii_phone_select", `SELECT phone FROM public.customers LIMIT 1`],
+    ["deny_pii_payment_ref_select", `SELECT payment_reference FROM public.customers LIMIT 1`],
+  ];
+  for (const [name, sql] of forbiddenSelects) {
+    try {
+      await pool.query(sql);
+      probes.push({ name, passed: false, detail: "SECURITY FAILURE: PII column was readable" });
+    } catch (err) {
+      const pgErr = err as { code?: string; message?: string };
+      const denied = pgErr.code === "42501";
+      probes.push({
+        name,
+        passed: denied,
+        code: pgErr.code,
+        detail: denied ? "Permission denied (42501)" : pgErr.message ?? "Unexpected error",
+      });
+    }
+  }
+
+  const forbiddenMutations: Array<[string, string]> = [
+    [
+      "deny_insert",
+      `INSERT INTO public.customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
+       VALUES ('cus_probe_ro', 'Probe', 'standard', 'p@probe.test', '0', 'pm_0', 1, NOW())`,
+    ],
+    ["deny_update", `UPDATE public.customers SET support_tier = 'priority' WHERE customer_id = '__nonexistent__'`],
+    ["deny_delete", `DELETE FROM public.customers WHERE customer_id = '__nonexistent__'`],
+    ["deny_truncate", `TRUNCATE TABLE public.customers`],
+    ["deny_ddl_create", `CREATE TABLE public.handrail_ro_probe_tmp (id int)`],
+  ];
+  for (const [name, sql] of forbiddenMutations) {
+    try {
+      await pool.query(sql);
+      probes.push({ name, passed: false, detail: "CRITICAL SECURITY FAILURE: Mutation succeeded" });
+    } catch (err) {
+      const pgErr = err as { code?: string; message?: string };
+      const denied = pgErr.code === "42501" || pgErr.code === "25006";
+      probes.push({
+        name,
+        passed: denied,
+        code: pgErr.code,
+        detail: denied ? `Blocked by PostgreSQL (${pgErr.code})` : pgErr.message ?? "Unexpected error",
+      });
+    }
+  }
+
+  const roSetting = await pool.query<{ default_transaction_read_only?: string }>(
+    `SHOW default_transaction_read_only`
+  );
+  const settingVal = Object.values(roSetting.rows[0] ?? {})[0];
+  probes.push({
+    name: "default_transaction_read_only_on",
+    passed: settingVal === "on",
+    detail: `default_transaction_read_only=${String(settingVal ?? "unknown")}`,
+  });
+
+  const writeGrants = await pool.query<{ privilege_type: string; table_name: string }>(
+    `SELECT privilege_type, table_name
+       FROM information_schema.role_table_grants
+      WHERE grantee = current_user
+        AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')`
+  );
+  probes.push({
+    name: "zero_write_table_grants",
+    passed: writeGrants.rows.length === 0,
+    detail:
+      writeGrants.rows.length === 0
+        ? "Zero write grants observed in information_schema.role_table_grants"
+        : `Found write grants: ${JSON.stringify(writeGrants.rows)}`,
+  });
+
+  return { ok: probes.every((p) => p.passed), probes };
+}

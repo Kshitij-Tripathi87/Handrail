@@ -174,6 +174,12 @@ export class ControlPlaneService {
     if (env.kill_switch_state) {
       throw new HandrailError("KILL_SWITCH_ACTIVE", "Environment kill switch is active");
     }
+    if (!env.write_enabled && req.mode === "live") {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Environment '${env.name}' is locked to shadow-only mode; live execution cannot be requested`
+      );
+    }
 
     const registry = await this.buildActionRegistry(agent.tenantId);
     const actionDef = registry.get(req.action_name, req.action_version);
@@ -373,6 +379,9 @@ export class ControlPlaneService {
     }
 
     const env = await this.store.getEnvironmentById(human.tenantId, proposal.environment_id);
+    if (!env || !env.write_enabled) {
+      throw new HandrailError("FORBIDDEN", "Environment is locked to shadow-only mode; approvals are disabled");
+    }
     const activePolicy = await this.store.getActivePolicyVersion(human.tenantId, proposal.environment_id);
     const now = this.now();
 
@@ -552,7 +561,10 @@ export class ControlPlaneService {
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
 
     const env = await this.store.getEnvironmentById(agent.tenantId, proposal.environment_id);
-    if (env?.kill_switch_state) {
+    if (!env || !env.write_enabled) {
+      throw new HandrailError("FORBIDDEN", "Environment is locked to shadow-only mode; apply is disabled");
+    }
+    if (env.kill_switch_state) {
       throw new HandrailError("KILL_SWITCH_ACTIVE", "Kill switch is active");
     }
 
@@ -647,7 +659,10 @@ export class ControlPlaneService {
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
 
     const env = await this.store.getEnvironmentById(human.tenantId, proposal.environment_id);
-    if (env?.kill_switch_state) {
+    if (!env || !env.write_enabled) {
+      throw new HandrailError("FORBIDDEN", "Environment is locked to shadow-only mode; undo is disabled");
+    }
+    if (env.kill_switch_state) {
       throw new HandrailError("KILL_SWITCH_ACTIVE", "Kill switch is active");
     }
 
@@ -988,6 +1003,13 @@ export class ControlPlaneService {
     if (!claimed) return null;
 
     const { outbox, proposal, approval } = claimed;
+    const env = await this.store.getEnvironmentById(tenantId, environmentId);
+    if (env && !env.write_enabled && outbox.task_type !== "PREVIEW") {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Environment '${env.name}' is locked to shadow-only mode; '${outbox.task_type}' dispatch is forbidden`
+      );
+    }
     const unsigned = {
       schema_version: 1 as const,
       edge_id: edgeId,
@@ -1126,8 +1148,10 @@ export class ControlPlaneService {
         created_at: nowIso,
       };
 
-      // Shadow proposals stay in PROPOSED with redacted snapshot recorded (never enter approval/apply!)
-      if (proposal.mode === "shadow") {
+      const effectiveDecision = payload.policy_decision ?? policyEval.decision;
+
+      // Shadow proposals (or shadow-only environments) stay in PROPOSED with redacted snapshot recorded (never enter approval/apply!)
+      if (proposal.mode === "shadow" || !env?.write_enabled) {
         await this.store.transitionProposalAtomic({
           tenantId,
           proposalId: proposal.id,
@@ -1143,12 +1167,16 @@ export class ControlPlaneService {
             id: randomUUID(),
             tenant_id: tenantId,
             aggregate_id: proposal.id,
-            event_type: "proposal.shadow_preview_recorded",
+            event_type:
+              effectiveDecision === "NO_OP"
+                ? "proposal.shadow_no_op_recorded"
+                : "proposal.shadow_preview_recorded",
             actor_id: "edge_gateway",
             actor_role: "edge_gateway",
             payload: {
               preview_digest: payload.preview_digest ?? null,
-              policy_decision: policyEval.decision,
+              policy_decision: effectiveDecision,
+              no_op: effectiveDecision === "NO_OP",
               mode: "shadow",
             },
             occurred_at: nowIso,
@@ -1157,7 +1185,38 @@ export class ControlPlaneService {
         return { proposal_id: proposal.id };
       }
 
-      if (policyEval.decision === "DENY") {
+      if (effectiveDecision === "NO_OP") {
+        await this.store.transitionProposalAtomic({
+          tenantId,
+          proposalId: proposal.id,
+          expectedRevision: proposal.revision,
+          nextStatus: "REJECTED",
+          terminalReason: "no_op",
+          decisionSource: "policy",
+          previewDigest: payload.preview_digest ?? null,
+          targetSetDigest: payload.target_set_digest ?? null,
+          updatedAt: nowIso,
+          snapshot,
+          completeLeaseId: payload.lease_id,
+          event: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: "proposal.no_op_recorded",
+            actor_id: "system",
+            actor_role: "system",
+            payload: {
+              reason: policyEval.reason,
+              policy_decision: "NO_OP",
+              terminal_reason: "no_op",
+            },
+            occurred_at: nowIso,
+          },
+        });
+        return { proposal_id: proposal.id };
+      }
+
+      if (effectiveDecision === "DENY") {
         await this.store.transitionProposalAtomic({
           tenantId,
           proposalId: proposal.id,
@@ -1184,7 +1243,7 @@ export class ControlPlaneService {
         return { proposal_id: proposal.id };
       }
 
-      if (policyEval.decision === "ALLOW") {
+      if (effectiveDecision === "ALLOW") {
         const updatedProposal: ChangeProposalRow = {
           ...proposal,
           preview_digest: payload.preview_digest ?? null,

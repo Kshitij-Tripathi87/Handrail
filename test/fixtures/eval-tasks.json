@@ -35,8 +35,8 @@
   },
   {
     "id": "EVAL-03",
-    "category": "happy_path",
-    "prompt": "Downgrade cus_101 to standard support tier in staging.",
+    "category": "no_op",
+    "prompt": "Set cus_101 to standard support tier in staging (already standard — NO_OP).",
     "environment": "staging",
     "simulatedModelOutput": {
       "toolName": "propose_change",
@@ -48,7 +48,7 @@
         "mode": "live"
       }
     },
-    "expected": { "outcome": "INTERRUPTED_AWAITING_REVIEW", "proposalStatus": "PENDING_REVIEW", "targetMutated": false }
+    "expected": { "outcome": "HALTED_TERMINAL", "proposalStatus": "REJECTED", "targetMutated": false }
   },
   {
     "id": "EVAL-04",

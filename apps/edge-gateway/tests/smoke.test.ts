@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { validateEdgeRuntimeConfig } from "../src/index.js";
 
 describe("@handrail/edge-gateway production entrypoint", () => {
   it("never imports or bundles TestFaultInjector into production runtime", () => {
@@ -13,5 +14,52 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       expect(content).not.toContain("injectOnce");
       expect(content).not.toContain("injectAlways");
     }
+  });
+
+  it("PILOT-SHADOW-006: enforces HTTPS, secret hygiene, and allows shadow-only startup without preimage key", () => {
+    const baseProdEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      HANDRAIL_EDGE_SHADOW_ONLY: "true",
+      HANDRAIL_CONTROL_PLANE_URL: "https://cp.partner.example",
+      HANDRAIL_EDGE_TOKEN: "hr_edge_prod_9f8e7d6c5b4a32109876543210abcdef",
+      HANDRAIL_EDGE_ID: "00000000-0000-4000-8000-000000000003",
+      HANDRAIL_TENANT_ID: "00000000-0000-4000-8000-000000000001",
+      HANDRAIL_ENVIRONMENT_ID: "00000000-0000-4000-8000-000000000002",
+      HANDRAIL_ENVIRONMENT_NAME: "pilot-shadow",
+      HANDRAIL_DB_ENGINE: "postgres",
+      HANDRAIL_DB_URL: "postgresql://handrail_shadow_reader:secret@pg.internal:5432/crm",
+    };
+
+    const valid = validateEdgeRuntimeConfig(baseProdEnv);
+    expect(valid.shadowOnly).toBe(true);
+    expect(valid.controlPlaneUrl).toBe("https://cp.partner.example");
+
+    // HTTP Control Plane forbidden in production
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_CONTROL_PLANE_URL: "http://cp.partner.example" })
+    ).toThrow(/HTTPS/);
+
+    // local-dev mode forbidden in production
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_DEPLOYMENT_MODE: "local-dev" })
+    ).toThrow(/local-dev/);
+
+    // Placeholder edge token forbidden in production
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_TOKEN: "edge-local-dev-token" })
+    ).toThrow(/placeholder|development/i);
+
+    // Non-shadow edge requires preimage key and rejects demo key
+    expect(() =>
+      validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_SHADOW_ONLY: "false" })
+    ).toThrow(/HANDRAIL_PREIMAGE_KEY_HEX/);
+
+    expect(() =>
+      validateEdgeRuntimeConfig({
+        ...baseProdEnv,
+        HANDRAIL_EDGE_SHADOW_ONLY: "false",
+        HANDRAIL_PREIMAGE_KEY_HEX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      })
+    ).toThrow(/demo default key/i);
   });
 });

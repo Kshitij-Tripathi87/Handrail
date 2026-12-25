@@ -73,6 +73,7 @@ export const ActionDefinitionSchema = z
       .object({
         table: SafeIdentifierSchema,
         primary_key: z.array(SafeIdentifierSchema).min(1),
+        concurrency_columns: z.array(SafeIdentifierSchema).optional(),
       })
       .strict(),
     selectors: z.array(SelectorDefinitionSchema).min(1),
@@ -317,6 +318,10 @@ export function verifyEnvelope<T extends { kid: string; signature: string }>(
   } catch {
     return false;
   }
+}
+
+export function parseYamlDocument(yamlText: string): unknown {
+  return parseYaml(yamlText);
 }
 
 export * from "./defaults.js";
