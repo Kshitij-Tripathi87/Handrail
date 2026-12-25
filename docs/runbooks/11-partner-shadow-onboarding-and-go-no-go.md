@@ -47,7 +47,7 @@ Deploy Control Plane and Edge Gateway as two independent stacks — never use `c
    docker compose --env-file .env.pilot-cp -f deploy/compose/compose.pilot-control-plane.yaml config --quiet
    docker compose --env-file .env.pilot-cp -f deploy/compose/compose.pilot-control-plane.yaml up -d cp-postgres
    ```
-   The initial PostgreSQL volume applies the schema migration and [002_handrail_cp_runtime.sql](../../deploy/pilot/sql/002_handrail_cp_runtime.sql), creating a non-superuser `handrail_cp_runtime` account with row CRUD but no role/database/schema creation privileges. Set its password interactively with `psql` (`\\password handrail_cp_runtime`) and write a DSN using that role into the protected file referenced by `DATABASE_URL_HOST_PATH`. The API must never use `CP_POSTGRES_SUPERUSER`. For existing volumes, execute the role SQL manually as the database owner before proceeding.
+   The initial PostgreSQL volume applies the schema migration and [002_handrail_cp_runtime.sql](../../deploy/pilot/sql/002_handrail_cp_runtime.sql), creating a non-superuser `handrail_cp_runtime` account with row CRUD but no role/database/schema creation privileges. Set its password interactively with `psql` (`\password handrail_cp_runtime`) and write a DSN using that role into the protected file referenced by `DATABASE_URL_HOST_PATH`. The API must never use `CP_POSTGRES_SUPERUSER`. For existing volumes, execute the role SQL manually as the database owner before proceeding.
 5. Start the application services:
    ```bash
    docker compose --env-file .env.pilot-cp -f deploy/compose/compose.pilot-control-plane.yaml up --build -d
