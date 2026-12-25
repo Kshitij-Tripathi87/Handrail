@@ -158,7 +158,9 @@ export function compileActionPlan(
 
   const colSet = new Set<string>([
     ...def.target.primary_key,
+    ...selectorColumns,
     ...def.sensitivity.display_columns,
+    ...def.sensitivity.redact_columns,
     ...updateColumns,
   ]);
 
