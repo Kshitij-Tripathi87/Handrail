@@ -1,51 +1,50 @@
-# Handrail — engineering handoff v1.0
+# Handrail — Controlled Execution Layer for AI Agents
 
-**The controlled execution layer for AI agents.**
+**Status:** Implemented monorepo (18 pnpm workspaces, Node 24, pnpm 11.24.0) targeting a **single-tenant, 30-day shadow-only PostgreSQL 16 partner pilot** (`zero customer-target mutations`) plus an isolated **7-minute synthetic live demonstration**.
 
-This package consolidates the founder's product and technical decisions, the agent architecture, persistent coding brief, design fixtures, and the original planning documents into a single repository-ready folder. It contains specifications and starter artifacts, not a working application. Do not deploy the SQL or policy to production as-is.
+> **Operating Boundary:** Handrail separates **30-day partner shadow observation** (database-enforced `SELECT`-only PostgreSQL role, server-locked `SHADOW` mode, OIDC read-only `auditor` console) from the **7-minute synthetic demo** (disposable local fixtures in `compose.local-demo.yaml`). Production live customer writes require a separate signed launch gate (`Gate G7`), IdP-verified MFA step-up, separation of duties, and a customer-reviewed write operation/function.
 
-## Start development
+## Quick Verification (Local)
 
-1. Extract the entire `Handrail/` folder. Open it as the coding workspace (or copy these files into the actual Handrail repository after inspecting existing files; do not overwrite existing work blindly).
-2. Read root `AGENTS.md` and `CONTEXT.md`. Read the three current Markdown specifications in `docs/` completely. Use Markdown for engineering context and Word/PDF for human review.
-3. Inspect repository state and the available runtime. Establish the HR-01–HR-42 traceability matrix, freeze the typed action/state contract, record the threat model, and begin Day 1 of the 21-day development plan. Check the known contract discrepancies in CONTEXT.md before implementing any live execution.
-4. Use `starter/policy.yaml` and `starter/001_init.sql` as reviewed design inputs. They are intentionally incomplete and must be adapted and tested. Place implemented, reviewed migrations and policy code inside the actual project structure; do not treat these fixtures as production controls.
-5. Work through the plan with reproducible, actual test evidence. Report any missing infrastructure or unrun tests. Default to shadow/disabled until controls are proven; the 30-day customer pilot is shadow-only, and a customer live phase needs separate authorization.
-
-## Coding agent kickoff prompt
-
-> You are the senior product builder, architect and engineer for Handrail. Read AGENTS.md and CONTEXT.md, then the PRD, technology stack and application design in docs/. Treat them as the governing project baseline. Inspect the repository and current environment, map implementation gaps to the HR requirements and acceptance criteria, resolve the documented contract discrepancies, and begin Day 1 of the 21-day implementation plan. Build the smallest real vertical slice with the specified authority boundaries. Continue autonomously within authorized development scope, verify actual behavior, record evidence and update persistent status. Do not fabricate capabilities, test results, repository state, customer permissions or deployments.
-
-## Contents and reading order
-
-| Path | Purpose |
-| --- | --- |
-| `AGENTS.md` | Agent/worker architecture, runtime tools and communication, engineering agent rules |
-| `CONTEXT.md` | Persistent mission, scope, stack, decisions, development process and release gates |
-| `docs/Handrail_PRD.md` | Current requirements and acceptance catalogue; contains revised pilot/demo decisions |
-| `docs/Handrail_Technology_Stack.md` | Technical stack, module allocation, verification and deployment |
-| `docs/Handrail_Application_Design.md` | Web and planned desktop product experience |
-| `docs/handrail_master_plan.md` | Original consolidated plan, including commercial hypotheses; earlier baseline |
-| `docs/word/` | Four previously delivered DOCX documents |
-| `docs/pdf/` | Three existing rendered PDF review copies (PRD, stack and application design) |
-| `docs/architecture/` | Graphviz diagram sources, rendered PNGs and standalone Mermaid diagrams extracted from the Markdown |
-| `starter/` | Original starter policy, state DB migration and fixture notes |
-| `tools/build_handrail_docx.py` | Rebuild Word documents from Markdown and Graphviz diagrams |
-| `MANIFEST.sha256` | SHA-256 checksums of packaged files, excluding the manifest itself |
-
-**Precedence:** founder-approved decisions and the revised PRD supersede the earlier master plan where they conflict. The seven-minute demo is real synthetic execution in a disposable target, not live customer execution. The 30-day partner pilot is shadow-only. The proposed desktop client, additional connectors and model-assisted analysis are later scope. Pricing and commercial metrics are hypotheses.
-
-## Document rebuild (optional)
-
-The supplied review documents are ready to open. To regenerate, install Python 3.10+ with `python-docx` and `Pillow`, and install Graphviz (`dot` on your PATH). From the extracted folder run:
-
-```sh
-python -m pip install python-docx Pillow
-python tools/build_handrail_docx.py
+```bash
+corepack enable
+corepack prepare pnpm@11.24.0 --activate
+pnpm install --frozen-lockfile
+pnpm -r build
+pnpm -r typecheck
+pnpm -r lint
+pnpm -r test
 ```
 
-The adapted builder writes four new DOCX files and three PNG diagrams to `generated_docs/`, leaving the reference copies unchanged. It is a documentation tool, not Handrail's application build. Standalone `.mmd` files preserve the Mermaid source; use a compatible Mermaid renderer if desired. Rebuild pagination can differ by installed fonts and viewer.
+## Architecture & Repository Map
 
-## Integrity
+| Path | Responsibility |
+| --- | --- |
+| `apps/control-plane-api/` | Fastify Control Plane REST API (`/v1/change-proposals`, `/edge/v1/*`, `/auth/oidc/*`), zero target DB access (`INV-3`), strict production startup (`INV-5`) |
+| `apps/edge-gateway/` | Outbound-only customer Edge Gateway runtime (`HANDRAIL_EDGE_SHADOW_ONLY=true` for partner pilots) |
+| `apps/web/` | React 18 / Vite 5 operator console (9 routes, `SHADOW-ONLY OBSERVER` mode, OIDC sign-in, accessible confirmation dialogs) |
+| `apps/reference-agent/` | Deterministic checkpointed workflow runner (`SQLite` checkpointer, stable idempotency across restart) |
+| `packages/contracts/` | Canonical 12-state proposal lifecycle (`PROPOSED..UNDO_BLOCKED`), strict Zod schemas, `canonicalizeJson`, guarded transition table |
+| `packages/action-contracts/` | YAML/JSON Action Registry v1 (`customer.set_support_tier@1`, explicit `concurrency_columns`), Ed25519 envelope signing |
+| `packages/policy/` | Pure deterministic policy evaluator (`ALLOW`, `REQUIRE_APPROVAL`, `DENY`, `NO_OP`) and field redaction |
+| `packages/db-adapters/` | Parameterized SQLite, PostgreSQL 16, and MySQL 8.4 adapters (`compileActionPlan` excludes unrelated PII, `verifyReadOnlyPostgresRole`) |
+| `packages/edge-gateway/` | Edge assignment verifier, policy bundle watermark, AES-256-GCM encrypted preimage store, local outbox, persisted revocations |
+| `packages/proposal-domain/` | Proposal service, atomic SQLite/PostgreSQL stores, shadow-only environment enforcement, `hr_ag_*` scoped tokens |
+| `packages/mcp-server/` | 5-tool MCP server (stdio + HTTP OAuth 2.1 RFC 8707 principal binding) |
+| `packages/provider-adapters/` | Untrusted model output normalizers for OpenAI, Anthropic, Gemini, Ollama, and vLLM |
+| `packages/sdk/` | TypeScript SDK (`proposeChange`, `getChangeStatus`, `applyChange`, `requestUndo`, `listAllowedActions`, `exportAudit`) |
+| `packages/evidence/`, `packages/observability/` | Hash-chained audit receipts, HMAC checkpoints, 12 core Prometheus metrics |
+| `deploy/compose/` | Node 24 multi-stage non-root Dockerfiles and split Compose manifests (`compose.local-demo.yaml`, `compose.pilot-control-plane.yaml`, `compose.pilot-edge.yaml`) |
+| `deploy/pilot/sql/` | DBA-reviewed PostgreSQL least-privilege read-only role template (`001_handrail_shadow_reader.sql`) |
+| `scripts/pilot/` | Read-only PostgreSQL grant verifier (`verify-readonly-grants.mjs`) and Control Plane backup/restore rehearsal (`backup-restore-rehearsal.sh`) |
+| `tests/` | Schema parity, multi-engine adapter contracts (`T04/05/12/13/17/18/19`), integration (`T01–T21`), security (`T07–T09/T22`), 22 offline agent evals, and `PILOT-SHADOW-001`–`009` |
 
-From inside this folder on platforms with `sha256sum`, run `sha256sum -c MANIFEST.sha256` before making changes. The manifest is an integrity inventory for the handoff, not a digital signature or production evidence mechanism. It will naturally become stale as you implement the product.
+## Key Documentation
+
+- [Pilot Implementation Blueprint](docs/PILOT_IMPLEMENTATION_PLAN.md) — 7-day execution specification, `G0`–`G7` release gates, and 30-day partner scorecard
+- [Current Status](docs/STATUS.md/README.md) — verified build/CI evidence and honest limits register
+- [Requirements Traceability](docs/requirements-traceability.md) — `HR-01`–`HR-42`, `T01`–`T22`, `PILOT-SHADOW-001`–`009`, and `ADR-001`–`ADR-008`
+- [OpenAPI 3.1 Contract](docs/openapi/control-plane.v1.yaml) — `/v1/change-proposals`, OIDC auth, and `/edge/v1/*` endpoints
+- [ADR-008](docs/adr/ADR-008.md) — Shadow-only lock, `customer.set_support_tier@1`, `NO_OP` disposition, and PII minimization
+- [Runbooks 01–11](docs/runbooks/11-partner-shadow-onboarding-and-go-no-go.md) — operations, OIDC, read-only DB grant verification, backup/restore, and Go/No-Go
+- [Governance Contract (`AGENTS.md`)](AGENTS.md) & [Project Context (`CONTEXT.md`)](CONTEXT.md)

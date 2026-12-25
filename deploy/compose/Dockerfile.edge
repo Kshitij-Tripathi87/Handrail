@@ -1,20 +1,71 @@
-FROM node:22-alpine
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine AS builder
 
 WORKDIR /app
-RUN corepack enable
+RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
 
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/control-plane-api/package.json ./apps/control-plane-api/
 COPY apps/edge-gateway/package.json ./apps/edge-gateway/
-COPY packages/contracts/package.json ./packages/contracts/
+COPY apps/reference-agent/package.json ./apps/reference-agent/
+COPY apps/web/package.json ./apps/web/
+COPY examples/demo-agent/package.json ./examples/demo-agent/
 COPY packages/action-contracts/package.json ./packages/action-contracts/
-COPY packages/policy/package.json ./packages/policy/
+COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/db-adapters/package.json ./packages/db-adapters/
 COPY packages/edge-gateway/package.json ./packages/edge-gateway/
+COPY packages/evidence/package.json ./packages/evidence/
+COPY packages/mcp-server/package.json ./packages/mcp-server/
+COPY packages/observability/package.json ./packages/observability/
+COPY packages/policy/package.json ./packages/policy/
+COPY packages/proposal-domain/package.json ./packages/proposal-domain/
+COPY packages/provider-adapters/package.json ./packages/provider-adapters/
+COPY packages/sdk/package.json ./packages/sdk/
+COPY tests/package.json ./tests/
 
-RUN pnpm install --frozen-lockfile=false
+RUN pnpm install --frozen-lockfile
 
-COPY . .
+COPY tsconfig.base.json ./
+COPY packages/contracts ./packages/contracts
+COPY packages/action-contracts ./packages/action-contracts
+COPY packages/policy ./packages/policy
+COPY packages/db-adapters ./packages/db-adapters
+COPY packages/edge-gateway ./packages/edge-gateway
+COPY apps/edge-gateway ./apps/edge-gateway
 
 RUN pnpm --filter @handrail/edge-gateway... build
+
+FROM node:24-alpine AS runtime
+
+WORKDIR /app
+ENV NODE_ENV=production
+RUN mkdir -p /var/lib/handrail-edge && chown node:node /var/lib/handrail-edge
+
+COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages/contracts/package.json ./packages/contracts/
+COPY --from=builder --chown=node:node /app/packages/contracts/dist ./packages/contracts/dist
+COPY --from=builder --chown=node:node /app/packages/contracts/node_modules ./packages/contracts/node_modules
+COPY --from=builder --chown=node:node /app/packages/action-contracts/package.json ./packages/action-contracts/
+COPY --from=builder --chown=node:node /app/packages/action-contracts/dist ./packages/action-contracts/dist
+COPY --from=builder --chown=node:node /app/packages/action-contracts/node_modules ./packages/action-contracts/node_modules
+COPY --from=builder --chown=node:node /app/packages/policy/package.json ./packages/policy/
+COPY --from=builder --chown=node:node /app/packages/policy/dist ./packages/policy/dist
+COPY --from=builder --chown=node:node /app/packages/policy/node_modules ./packages/policy/node_modules
+COPY --from=builder --chown=node:node /app/packages/db-adapters/package.json ./packages/db-adapters/
+COPY --from=builder --chown=node:node /app/packages/db-adapters/dist ./packages/db-adapters/dist
+COPY --from=builder --chown=node:node /app/packages/db-adapters/node_modules ./packages/db-adapters/node_modules
+COPY --from=builder --chown=node:node /app/packages/edge-gateway/package.json ./packages/edge-gateway/
+COPY --from=builder --chown=node:node /app/packages/edge-gateway/dist ./packages/edge-gateway/dist
+COPY --from=builder --chown=node:node /app/packages/edge-gateway/node_modules ./packages/edge-gateway/node_modules
+COPY --from=builder --chown=node:node /app/apps/edge-gateway/package.json ./apps/edge-gateway/
+COPY --from=builder --chown=node:node /app/apps/edge-gateway/dist ./apps/edge-gateway/dist
+COPY --from=builder --chown=node:node /app/apps/edge-gateway/node_modules ./apps/edge-gateway/node_modules
+
+USER node
+
+# Outbound-only gateway: zero EXPOSE ports. Health verifies local state file accessibility.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "const fs = require('node:fs'); const p = process.env.HANDRAIL_EDGE_LOCAL_DB || '/var/lib/handrail-edge/edge-local.sqlite'; process.exit(fs.existsSync(p) ? 0 : 1)"
 
 CMD ["node", "apps/edge-gateway/dist/index.js"]

@@ -4,6 +4,7 @@ dist/
 .env
 .env.*
 !.env.test.example
+!.env.*.example
 .DS_Store
 .tmp/
 *.sqlite
