@@ -513,6 +513,35 @@ jobs:
           docker build -f deploy/compose/Dockerfile.control-plane -t handrail/control-plane-api:ci .
           docker build -f deploy/compose/Dockerfile.web -t handrail/control-plane-web:ci .
           docker build -f deploy/compose/Dockerfile.edge -t handrail/edge-gateway:ci .
+      - name: Rehearse local synthetic Compose runtime (Control Plane, web and targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose/compose.local-demo.yaml up -d --build
+          cleanup() {
+            docker compose -f deploy/compose/compose.local-demo.yaml down --volumes --remove-orphans
+          }
+          trap cleanup EXIT
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/health >/dev/null \
+              && curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          curl --fail --silent http://127.0.0.1:3000/health | grep -q '"status":"ok"'
+          curl --fail --silent http://127.0.0.1:8080/health | grep -q '"status":"ok"'
+          curl --fail --silent http://127.0.0.1:8080/ | grep -qi '<html'
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T cp-postgres \
+            pg_isready -U handrail_cp -d handrail_control_plane
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T target-postgres \
+            pg_isready -U handrail_target -d crm_target
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T target-postgres \
+            psql -U handrail_target -d crm_target -c \
+            "SELECT customer_id, support_tier, version, updated_at FROM public.customers LIMIT 1"
       - name: Install pinned Trivy and Syft with release checksum verification
         shell: bash
         run: |
