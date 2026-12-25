@@ -66,6 +66,9 @@ function parseOidcConfig(env: NodeJS.ProcessEnv): OidcConfig | undefined {
     ?.split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  if (env.NODE_ENV === "production" && (!allowedGroups || allowedGroups.length === 0)) {
+    throw new Error("HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS must contain at least one approved observer group in production");
+  }
   return {
     issuer,
     clientId,
@@ -99,6 +102,10 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
   if (isProd && edgeToken && /dev|local|example|placeholder|changeme/i.test(edgeToken)) {
     throw new Error("Production HANDRAIL_EDGE_TOKEN must not use a development/placeholder secret");
   }
+  const oidc = parseOidcConfig(env);
+  if (isProd && !oidc) {
+    throw new Error("HANDRAIL_OIDC_ISSUER, client ID, redirect URI and observer group allowlist are required in production");
+  }
   const edgeTokensByToken =
     edgeToken && env.HANDRAIL_TENANT_ID && env.HANDRAIL_ENVIRONMENT_ID
       ? {
@@ -122,7 +129,7 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
     signingPublicKey: publicKey,
     expectedAudience: env.HANDRAIL_TOKEN_AUDIENCE,
     edgeTokensByToken,
-    oidc: parseOidcConfig(env),
+    oidc,
   };
 }
 
