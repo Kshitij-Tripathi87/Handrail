@@ -8,7 +8,7 @@ import { buildControlPlaneApp, type OidcConfig } from "@handrail/control-plane-a
 import { createFullPilotHarness } from "../support/integration-harness.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const WEB_DIST = resolve(ROOT, "../apps/web/dist");
+const WEB_DIST = resolve(ROOT, "apps/web/dist");
 
 function signIdToken(
   header: Record<string, unknown>,
@@ -209,10 +209,11 @@ describe("real Chromium shadow observer console", () => {
         const redirect = new URL(authUrl.searchParams.get("redirect_uri") ?? "");
         redirect.searchParams.set("code", "browser-e2e-code");
         redirect.searchParams.set("state", authUrl.searchParams.get("state") ?? "");
+        const redirectHref = redirect.toString().replaceAll("&", "&amp;").replaceAll('"', "&quot;");
         await route.fulfill({
           status: 200,
           contentType: "text/html",
-          body: `<!doctype html><html><body><main><h1>Partner identity provider test</h1><button id="continue" onclick="location.href=${JSON.stringify(redirect.toString())}">Continue sign in</button></main></body></html>`,
+          body: `<!doctype html><html><body><main><h1>Partner identity provider test</h1><a id="continue" href="${redirectHref}">Continue sign in</a></main></body></html>`,
         });
       });
 
@@ -221,8 +222,8 @@ describe("real Chromium shadow observer console", () => {
       await oidcLink.waitFor({ state: "visible" });
       await oidcLink.focus();
       await page.keyboard.press("Enter");
-      await page.getByRole("button", { name: "Continue sign in" }).waitFor({ state: "visible" });
-      await page.getByRole("button", { name: "Continue sign in" }).focus();
+      await page.getByRole("link", { name: "Continue sign in" }).waitFor({ state: "visible" });
+      await page.getByRole("link", { name: "Continue sign in" }).focus();
       await page.keyboard.press("Enter");
 
       await page.getByText(/SHADOW-ONLY OBSERVER/i).waitFor({ state: "visible", timeout: 15_000 });
@@ -238,8 +239,8 @@ describe("real Chromium shadow observer console", () => {
       expect(horizontalOverflow).toBeLessThanOrEqual(1);
       expect(browserErrors).toEqual([]);
     } finally {
-      await browser?.close().catch(() => undefined);
-      await api?.close().catch(() => undefined);
+      if (browser) await browser.close().catch(() => undefined);
+      if (api) await api.close().catch(() => undefined);
       await new Promise<void>((resolveClose) => proxy.close(() => resolveClose()));
       await harness.cleanup();
       process.env.NODE_ENV = previousNodeEnv;
