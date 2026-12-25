@@ -1,11 +1,12 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 # =============================================================================
 # Handrail Control Plane PostgreSQL Backup & Restore Rehearsal (PILOT-SHADOW-008)
 # =============================================================================
 # Measures actual restore duration against a disposable database without
-# touching customer target data.
+# touching customer target data. POSIX sh compatible so it runs cleanly inside
+# postgres:16-alpine (exact PG 16 pg_dump/pg_restore version match) or bash.
 # =============================================================================
-set -euo pipefail
+set -eu
 
 SOURCE_DB_URL="${SOURCE_DB_URL:?Set SOURCE_DB_URL to source Control Plane PostgreSQL DSN}"
 RESTORE_DB_URL="${RESTORE_DB_URL:?Set RESTORE_DB_URL to empty disposable PostgreSQL DSN}"

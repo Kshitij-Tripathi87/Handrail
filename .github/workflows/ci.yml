@@ -424,10 +424,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
-          export PGPASSWORD=handrail_cp_ci_only
-          psql -h 127.0.0.1 -U handrail_cp -d handrail_cp_source -f db/migrations/002_handbook_v1_schema.sql >/dev/null
-          psql -h 127.0.0.1 -U handrail_cp -d handrail_cp_source -c "CREATE DATABASE handrail_cp_restore;"
-          SOURCE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_source" \
-          RESTORE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_restore" \
-            bash scripts/pilot/backup-restore-rehearsal.sh
+          docker run --rm --network host -v "$PWD:/work:ro" \
+            -e PGPASSWORD=handrail_cp_ci_only \
+            -e SOURCE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_source" \
+            -e RESTORE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_restore" \
+            postgres:16-alpine sh -eu -c '
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/002_handbook_v1_schema.sql >/dev/null
+              psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
+              sh /work/scripts/pilot/backup-restore-rehearsal.sh
+            '
