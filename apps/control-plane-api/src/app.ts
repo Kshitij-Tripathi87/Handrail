@@ -470,7 +470,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   app.post("/edge/v1/work/claim", async (req, reply) => {
     const edge = await requireEdge(req);
     const body = (req.body ?? {}) as { lease_ttl_ms?: number };
-    const assignment = await opts.service.edgeClaimWork(edge.tenantId, edge.environmentId, body.lease_ttl_ms);
+    const assignment = await opts.service.edgeClaimWork(edge.tenantId, edge.environmentId, edge.edgeId, body.lease_ttl_ms);
     if (!assignment) return reply.code(204).send();
     return assignment;
   });
