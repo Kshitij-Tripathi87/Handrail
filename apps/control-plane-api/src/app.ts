@@ -24,6 +24,8 @@ interface HumanSession {
   role?: RbacRole;
   mfaVerified?: boolean;
   subject?: string;
+  issuedAtMs?: number;
+  expiresAtMs?: number;
 }
 
 declare module "fastify" {
@@ -121,6 +123,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!sess?.userId || !sess.tenantId) {
       throw new HandrailError("UNAUTHENTICATED", "No authenticated human session");
     }
+    if (
+      !Number.isSafeInteger(sess.issuedAtMs) ||
+      !Number.isSafeInteger(sess.expiresAtMs) ||
+      Date.now() >= (sess.expiresAtMs ?? 0) ||
+      (sess.issuedAtMs ?? Number.MAX_SAFE_INTEGER) > Date.now() + 60_000
+    ) {
+      throw new HandrailError("UNAUTHENTICATED", "Human session is expired or invalid");
+    }
     const user = await opts.store.getUserById(sess.tenantId, sess.userId);
     if (!user || user.status !== "active") {
       throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
@@ -194,18 +204,23 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
     }
 
+    const issuedAtMs = Date.now();
     const sessionPayload: HumanSession = {
       userId: user.id,
       tenantId: user.tenant_id,
       role: user.role as RbacRole,
       mfaVerified: user.mfa_verified,
       subject: user.external_subject,
+      issuedAtMs,
+      expiresAtMs: issuedAtMs + 30 * 60 * 1000,
     };
     reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), {
       path: "/",
       httpOnly: true,
       signed: true,
-      sameSite: "lax",
+      sameSite: "strict",
+      maxAge: 30 * 60,
+      secure: process.env.HANDRAIL_COOKIE_SECURE === "true",
     });
     return {
       id: user.id,
