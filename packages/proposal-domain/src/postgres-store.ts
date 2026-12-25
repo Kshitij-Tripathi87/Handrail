@@ -758,10 +758,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         `UPDATE outbox_events
          SET delivery_state = 'leased', lease_id = $1, epoch = epoch + 1, lease_expires_at = $2, attempts = attempts + 1
          WHERE id = (
-           SELECT id FROM outbox_events
-           WHERE tenant_id = $3 AND environment_id = $4 AND delivery_state = 'pending' AND next_attempt_at <= $5
-           ORDER BY created_at ASC LIMIT 1
-           FOR UPDATE SKIP LOCKED
+           SELECT o.id FROM outbox_events o
+           JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
+           WHERE o.tenant_id = $3 AND o.environment_id = $4 AND o.delivery_state = 'pending' AND o.next_attempt_at <= $5
+             AND (e.write_enabled = TRUE OR o.task_type = 'PREVIEW')
+           ORDER BY o.created_at ASC LIMIT 1
+           FOR UPDATE OF o SKIP LOCKED
          )
          RETURNING *`,
         [params.leaseId, params.leaseExpiresAtIso, params.tenantId, params.environmentId, params.nowIso]
