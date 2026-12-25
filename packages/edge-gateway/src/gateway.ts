@@ -168,11 +168,17 @@ export class EdgeGateway {
     if (!verifyEnvelope(assignment, this.publicKeysByKid)) {
       throw new HandrailError("UNAUTHENTICATED", "Task assignment failed Ed25519 verification");
     }
+    if (assignment.edge_id !== this.config.edgeId) {
+      throw new HandrailError("FORBIDDEN", "Assignment is bound to a different Edge Gateway");
+    }
     if (
       assignment.proposal.tenant_id !== this.config.tenantId ||
       assignment.proposal.environment_id !== this.config.environmentId
     ) {
       throw new HandrailError("FORBIDDEN", "Assignment tenant/environment mismatch");
+    }
+    if (bundle.revoked_agent_ids.includes(assignment.proposal.agent_id)) {
+      throw new HandrailError("FORBIDDEN", "Assignment requester agent has been revoked");
     }
     const now = this.now();
     if (now >= new Date(assignment.expires_at)) {
@@ -283,7 +289,7 @@ export class EdgeGateway {
             policy: parsedPolicy,
             policyDigest: assignment.proposal.policy_digest,
             environment: this.config.environmentName,
-            trustedActor: { id: "edge-verified", role: "agent", active: true },
+            trustedActor: { id: assignment.proposal.agent_id, role: "agent", active: true },
             killSwitchActive: this.localKillSwitch || bundle.kill_switch_active,
             rowCount: preview.snapshot.rowCount,
             beforeRows: preview.snapshot.rows.map((r) => r.values),
@@ -342,6 +348,10 @@ export class EdgeGateway {
         }
         if (
           artifact.proposal_id !== lease.proposalId ||
+          artifact.tenant_id !== this.config.tenantId ||
+          artifact.environment_id !== this.config.environmentId ||
+          artifact.action_name !== assignment.proposal.action ||
+          artifact.action_version !== lease.actionVersion ||
           artifact.proposal_digest !== lease.requestDigest ||
           artifact.policy_version !== lease.policyVersion ||
           artifact.target_set_digest !== assignment.proposal.target_set_digest
