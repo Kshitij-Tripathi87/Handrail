@@ -18,7 +18,7 @@ function signIdToken(
   const encodedHeader = Buffer.from(JSON.stringify(header), "utf8").toString("base64url");
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const signingInput = Buffer.from(`${encodedHeader}.${encodedPayload}`, "utf8");
-  const signature = cryptoSign("RSA-SHA256", signingInput, privateKey);
+  const signature = cryptoSign("sha256", signingInput, privateKey);
   return `${encodedHeader}.${encodedPayload}.${signature.toString("base64url")}`;
 }
 
