@@ -80,7 +80,7 @@ export function assertProductionSecretsSafe(env: NodeJS.ProcessEnv): void {
   const required = ["COOKIE_SECRET", "CSRF_SECRET", "HANDRAIL_SIGNING_PRIVATE_KEY", "HANDRAIL_SIGNING_PUBLIC_KEY"];
   for (const key of required) {
     const val = resolveSecretValue(env, key);
-    if (!val || val.length < 16 || INSECURE_DEFAULTS.has(val) || /do-not-use-in-prod/i.test(val)) {
+    if (!val || val.length < 32 || INSECURE_DEFAULTS.has(val) || /do-not-use-in-prod/i.test(val)) {
       throw new Error(`Startup aborted (INV-5): insecure or missing ${key} in NODE_ENV=production`);
     }
   }
