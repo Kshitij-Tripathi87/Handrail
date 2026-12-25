@@ -991,8 +991,13 @@ export class ControlPlaneService {
 
   async edgeClaimWork(tenantId: string, environmentId: string, edgeId: string, leaseTtlMs = 30_000): Promise<EdgeTaskAssignment | null> {
     if (!edgeId) throw new HandrailError("INVALID_REQUEST", "Edge identity is required to claim work");
+    const env = await this.store.getEnvironmentById(tenantId, environmentId);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Edge environment does not exist");
+    }
     const now = this.now();
     const leaseId = randomUUID();
+    // Store adapters atomically exclude non-PREVIEW tasks while write_enabled=false.
     const claimed = await this.store.claimOutboxWork({
       tenantId,
       environmentId,
@@ -1003,8 +1008,7 @@ export class ControlPlaneService {
     if (!claimed) return null;
 
     const { outbox, proposal, approval } = claimed;
-    const env = await this.store.getEnvironmentById(tenantId, environmentId);
-    if (env && !env.write_enabled && outbox.task_type !== "PREVIEW") {
+    if (!env.write_enabled && outbox.task_type !== "PREVIEW") {
       throw new HandrailError(
         "FORBIDDEN",
         `Environment '${env.name}' is locked to shadow-only mode; '${outbox.task_type}' dispatch is forbidden`
