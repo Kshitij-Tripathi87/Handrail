@@ -59,7 +59,7 @@ describe("real Chromium shadow observer console", () => {
     let apiPort = 0;
     let authNonce = "";
     let authChallenge = "";
-    let browserErrors: string[] = [];
+    const browserErrors: string[] = [];
     const proxy = createServer((req: IncomingMessage, res: ServerResponse) => {
       const path = req.url ?? "/";
       if (path.startsWith("/auth/") || path.startsWith("/v1/") || path.startsWith("/edge/") || path === "/health") {
@@ -135,7 +135,7 @@ describe("real Chromium shadow observer console", () => {
               headers: { "content-type": "application/json" },
             });
           }
-          const now = Math.floor(Date.now() / 1000);
+          const now = Math.floor(harness.clock.nowMs() / 1000);
           const idToken = signIdToken(
             { alg: "RS256", typ: "JWT", kid: keyId },
             {
@@ -169,6 +169,7 @@ describe("real Chromium shadow observer console", () => {
         allowProductionApprovals: false,
         allowHttpIssuer: true,
         fetchFn: mockFetch,
+        now: () => harness.clock.nowMs(),
       };
 
       api = await buildControlPlaneApp({
