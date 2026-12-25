@@ -1,6 +1,6 @@
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -238,6 +238,9 @@ describe("real Chromium shadow observer console", () => {
       );
       expect(horizontalOverflow).toBeLessThanOrEqual(1);
       expect(browserErrors).toEqual([]);
+      const evidenceDir = join(ROOT, "test-results");
+      mkdirSync(evidenceDir, { recursive: true });
+      await page.screenshot({ path: join(evidenceDir, "observer-console.png"), fullPage: true });
     } finally {
       if (browser) await browser.close().catch(() => undefined);
       if (api) await api.close().catch(() => undefined);
