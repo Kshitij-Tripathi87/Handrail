@@ -485,18 +485,19 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
   });
 
   const ownership = await pool.query<{
-    owns_database: boolean; owned_schemas: string[]; owned_relations: string[];
+    owns_database: boolean; owned_schema_count: number; owned_relation_count: number;
   }>(
     `SELECT
        EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
                 WHERE d.datname = current_database() AND r.rolname = current_user) AS owns_database,
-       ARRAY(SELECT n.nspname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
-              WHERE r.rolname = current_user) AS owned_schemas,
-       ARRAY(SELECT c.relname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
-              WHERE r.rolname = current_user) AS owned_relations`
+       (SELECT count(*)::int FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+         WHERE r.rolname = current_user) AS owned_schema_count,
+       (SELECT count(*)::int FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+         WHERE r.rolname = current_user) AS owned_relation_count`
   );
   const owned = ownership.rows[0];
-  const ownsNothing = Boolean(owned) && !owned.owns_database && owned.owned_schemas.length === 0 && owned.owned_relations.length === 0;
+  const ownsNothing = Boolean(owned) && !owned.owns_database &&
+    Number(owned.owned_schema_count) === 0 && Number(owned.owned_relation_count) === 0;
   probes.push({
     name: "zero_database_schema_object_ownership",
     passed: ownsNothing,
