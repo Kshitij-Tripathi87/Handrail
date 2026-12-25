@@ -79,6 +79,20 @@ export interface HandrailMcpOptions {
   undoClient?: HandrailClient;
 }
 
+export interface McpExecutionContext {
+  /** Must be resolved from the verified OAuth subject to a principal-scoped Handrail credential. */
+  client: HandrailClient;
+  /** Optional reviewer-scoped credential. Never fall back to the process-wide credential over HTTP. */
+  undoClient?: HandrailClient;
+}
+
+export type McpPrincipalClientResolver = (principal: {
+  sub: string;
+  aud: string;
+  scopes: string[];
+  expiresAtMs: number;
+}) => McpExecutionContext | null;
+
 export class HandrailMcpCore {
   private readonly client: HandrailClient;
   private readonly undoClient?: HandrailClient;
@@ -179,7 +193,9 @@ export class HandrailMcpCore {
     return TOOL_REQUIRED_SCOPE[name as McpToolName] ?? "handrail:read";
   }
 
-  async handleRpc(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  async handleRpc(req: JsonRpcRequest, executionContext?: McpExecutionContext): Promise<JsonRpcResponse | null> {
+    const activeClient = executionContext?.client ?? this.client;
+    const activeUndoClient = executionContext ? executionContext.undoClient : this.undoClient;
     const id = req.id ?? null;
 
     if (req.method === "notifications/initialized") {
@@ -204,7 +220,7 @@ export class HandrailMcpCore {
       let allowed: AllowedActionDescriptor[] | undefined;
       if (this.defaultEnv) {
         try {
-          allowed = await this.client.listAllowedActions(this.defaultEnv);
+          allowed = await activeClient.listAllowedActions(this.defaultEnv);
         } catch {
           allowed = undefined;
         }
@@ -228,7 +244,7 @@ export class HandrailMcpCore {
       }
 
       try {
-        const resultPayload = await this.executeTool(name as McpToolName, args);
+        const resultPayload = await this.executeTool(name as McpToolName, args, activeClient, activeUndoClient);
         return {
           jsonrpc: "2.0",
           id,
@@ -263,15 +279,20 @@ export class HandrailMcpCore {
     };
   }
 
-  private async executeTool(name: McpToolName, rawArgs: Record<string, unknown>): Promise<unknown> {
+  private async executeTool(
+    name: McpToolName,
+    rawArgs: Record<string, unknown>,
+    client: HandrailClient,
+    undoClient?: HandrailClient
+  ): Promise<unknown> {
     switch (name) {
       case "list_allowed_actions": {
         const parsed = ListAllowedSchema.parse(rawArgs);
-        return { actions: await this.client.listAllowedActions(parsed.environment) };
+        return { actions: await client.listAllowedActions(parsed.environment) };
       }
       case "propose_change": {
         const parsed = ProposeChangeSchema.parse(rawArgs);
-        return this.client.proposeChange(
+        return client.proposeChange(
           {
             action_name: parsed.action_name,
             action_version: parsed.action_version,
@@ -285,21 +306,21 @@ export class HandrailMcpCore {
       }
       case "get_change_status": {
         const parsed = GetChangeStatusSchema.parse(rawArgs);
-        return this.client.getChangeStatus(parsed.proposal_id);
+        return client.getChangeStatus(parsed.proposal_id);
       }
       case "apply_change": {
         const parsed = ApplyChangeSchema.parse(rawArgs);
-        return this.client.applyChange(parsed.proposal_id);
+        return client.applyChange(parsed.proposal_id);
       }
       case "request_undo": {
         const parsed = RequestUndoSchema.parse(rawArgs);
-        if (!this.undoClient) {
+        if (!undoClient) {
           throw new HandrailError(
             "FORBIDDEN",
             "Undo requires human reviewer session/credentials configured on undoClient"
           );
         }
-        return this.undoClient.requestUndo(parsed.proposal_id, parsed.reason);
+        return undoClient.requestUndo(parsed.proposal_id, parsed.reason);
       }
     }
   }
@@ -332,7 +353,8 @@ export function startStdioMcpServer(core: HandrailMcpCore): { close: () => void 
 
 export function createHttpMcpServer(
   core: HandrailMcpCore,
-  oauth: OAuthVerifierConfig
+  oauth: OAuthVerifierConfig,
+  resolveClientForPrincipal?: McpPrincipalClientResolver
 ) {
   const resourceMetadataUrl = `${oauth.expectedResource.replace(/\/$/, "")}/.well-known/oauth-protected-resource`;
 
@@ -348,8 +370,18 @@ export function createHttpMcpServer(
 
     if (req.method === "POST" && urlPath === "/mcp") {
       const chunks: Buffer[] = [];
+      const maxBodyBytes = oauth.maxRequestBytes ?? 262_144;
+      let receivedBytes = 0;
       for await (const chunk of req) {
-        chunks.push(chunk as Buffer);
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        receivedBytes += buffer.byteLength;
+        if (receivedBytes > maxBodyBytes) {
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "request_too_large", message: "MCP request body exceeds configured limit" }));
+          req.resume();
+          return;
+        }
+        chunks.push(buffer);
       }
       let rpc: JsonRpcRequest;
       try {
@@ -381,7 +413,17 @@ export function createHttpMcpServer(
         return;
       }
 
-      const rpcResp = await core.handleRpc(rpc);
+      const executionContext = resolveClientForPrincipal?.(auth.principal);
+      if (!executionContext) {
+        res.writeHead(403, {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl, "insufficient_scope", "No Handrail principal mapping is configured for this OAuth subject"),
+        });
+        res.end(JSON.stringify({ error: "principal_not_mapped" }));
+        return;
+      }
+
+      const rpcResp = await core.handleRpc(rpc, executionContext);
       if (!rpcResp) {
         res.writeHead(202);
         res.end();
@@ -397,7 +439,12 @@ export function createHttpMcpServer(
   };
 
   const server = createServer((req, res) => {
-    void handler(req, res);
+    void handler(req, res).catch(() => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+      }
+      if (!res.writableEnded) res.end(JSON.stringify({ error: "internal_error" }));
+    });
   });
 
   return server;
