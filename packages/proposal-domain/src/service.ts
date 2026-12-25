@@ -995,6 +995,9 @@ export class ControlPlaneService {
     if (!env) {
       throw new HandrailError("NOT_FOUND", "Edge environment does not exist");
     }
+    if (env.kill_switch_state) {
+      throw new HandrailError("KILL_SWITCH_ACTIVE", "Environment kill switch is active; no new Edge work may be claimed");
+    }
     const now = this.now();
     const leaseId = randomUUID();
     // Store adapters atomically exclude non-PREVIEW tasks while write_enabled=false.
