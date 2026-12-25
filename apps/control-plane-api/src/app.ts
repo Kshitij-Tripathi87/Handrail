@@ -112,6 +112,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   }
 
   async function requireHuman(req: FastifyRequest): Promise<AuthenticatedHuman> {
+    // Local password sessions and a database boolean are not proof of federated MFA.
+    // Until OIDC/SAML step-up is implemented, production human authority fails closed.
+    if (process.env.NODE_ENV === "production") {
+      throw new HandrailError("SERVICE_UNAVAILABLE", "Production human approval is disabled until federated identity and verified MFA are configured");
+    }
     const sess = req.cpSession;
     if (!sess?.userId || !sess.tenantId) {
       throw new HandrailError("UNAUTHENTICATED", "No authenticated human session");
@@ -173,6 +178,9 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   app.post("/auth/login", async (req, reply) => {
+    if (process.env.NODE_ENV === "production") {
+      throw new HandrailError("SERVICE_UNAVAILABLE", "Local password login is disabled in production; configure a verified identity provider");
+    }
     const body = req.body as { tenant_id?: string; username?: string; password?: string };
     if (!body?.tenant_id || !body?.username || !body?.password) {
       throw new HandrailError("INVALID_REQUEST", "tenant_id, username, and password are required");
