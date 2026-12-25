@@ -25,12 +25,13 @@ HANDRAIL_SHADOW_DB_URL="postgresql://handrail_shadow_reader:<secret>@partner-pg.
   node scripts/pilot/verify-readonly-grants.mjs
 ```
 
-Expected exit code: `0`, with every probe passing:
+Expected exit code: `0`, with every non-mutating probe passing:
 - `approved_snapshot_select`: succeeds (`customer_id, support_tier, version, updated_at` only).
-- `deny_pii_email_select`, `deny_pii_phone_select`, `deny_pii_payment_ref_select`: all blocked with PostgreSQL `42501`.
-- `deny_insert`, `deny_update`, `deny_delete`, `deny_truncate`, `deny_ddl_create`: all blocked with PostgreSQL `42501` or `25006`.
+- `pii_column_select_denied`: effective SELECT privileges for `email`, `phone`, and `payment_reference` are all false. The verifier never reads PII values.
+- `effective_dml_privileges_denied`: effective table and column INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER privileges are all false. The verifier checks PostgreSQL privilege metadata and never executes a mutation against the partner target.
+- `restricted_login_role_attributes`, `zero_role_memberships`, `zero_database_schema_object_ownership`, `no_database_or_public_schema_create`: all pass.
 - `default_transaction_read_only_on`: `on`.
-- `zero_write_table_grants`: `0` write grants in `information_schema.role_table_grants`.
+- `zero_write_table_grants`: no direct write grants.
 
 If **any** probe fails, **STOP onboarding immediately** and escalate to the partner DBA.
 
