@@ -85,12 +85,16 @@ describe("@handrail/mcp-server", () => {
 
     const fixedNow = new Date("2026-12-25T10:00:00Z");
     const resourceUrl = "https://mcp.handrail.test";
-    serverToClose = createHttpMcpServer(core, {
-      expectedResource: resourceUrl,
-      authorizationServers: ["https://auth.handrail.test"],
-      publicKeysByKid: { "auth-k1": publicKey },
-      now: () => fixedNow,
-    });
+    serverToClose = createHttpMcpServer(
+      core,
+      {
+        expectedResource: resourceUrl,
+        authorizationServers: ["https://auth.handrail.test"],
+        publicKeysByKid: { "auth-k1": publicKey },
+        now: () => fixedNow,
+      },
+      (principal) => (principal.sub === "agent-1" ? { client: sdkClient } : null)
+    );
 
     await new Promise<void>((resolve) => serverToClose?.listen(0, "127.0.0.1", () => resolve()));
     const port = (serverToClose.address() as AddressInfo).port;
@@ -113,7 +117,7 @@ describe("@handrail/mcp-server", () => {
     // Wrong audience JWT -> 403
     const expSec = Math.floor(fixedNow.getTime() / 1000) + 600;
     const wrongAudJwt = makeEdDsaJwt(
-      { sub: "agent-1", aud: "https://other.resource", scope: "handrail:read handrail:propose", exp: expSec },
+      { sub: "agent-1", iss: "https://auth.handrail.test", aud: "https://other.resource", scope: "handrail:read handrail:propose", exp: expSec },
       "auth-k1",
       privateKey
     );
@@ -124,9 +128,33 @@ describe("@handrail/mcp-server", () => {
     });
     expect(wrongAud.status).toBe(403);
 
+    const wrongIssuerJwt = makeEdDsaJwt(
+      { sub: "agent-1", iss: "https://evil.handrail.test", aud: resourceUrl, scope: "handrail:read handrail:propose", exp: expSec },
+      "auth-k1",
+      privateKey
+    );
+    const wrongIssuer = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${wrongIssuerJwt}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    });
+    expect(wrongIssuer.status).toBe(401);
+
+    const unmappedJwt = makeEdDsaJwt(
+      { sub: "unmapped-agent", iss: "https://auth.handrail.test", aud: resourceUrl, scope: "handrail:read", exp: expSec },
+      "auth-k1",
+      privateKey
+    );
+    const unmapped = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${unmappedJwt}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+    });
+    expect(unmapped.status).toBe(403);
+
     // Valid RFC 8707 JWT -> 200 and proposes change via SDK
     const goodJwt = makeEdDsaJwt(
-      { sub: "agent-1", aud: resourceUrl, scope: "handrail:read handrail:propose", exp: expSec },
+      { sub: "agent-1", iss: "https://auth.handrail.test", aud: resourceUrl, scope: "handrail:read handrail:propose", exp: expSec },
       "auth-k1",
       privateKey
     );
