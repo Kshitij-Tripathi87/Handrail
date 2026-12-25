@@ -56,7 +56,7 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
   });
 
   function placeholder(idx: number): string {
-    return engine === "postgres" ? `${idx}` : "?";
+    return engine === "postgres" ? `$${idx}` : "?";
   }
 
   function targetTimestamp(iso: string): string {
@@ -269,4 +269,38 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
     expect(recoveredReceipt?.proposalId).toBe(p2);
     expect(recoveredReceipt?.affectedCount).toBe(1);
   });
+
+  if (engine === "mysql") {
+    it("MySQL fail-closed guard: rejects unindexed selectors with SELECTOR_NOT_LOCKS_SAFE", async () => {
+      harness = await createTargetHarness(engine, "adapter-mysql-unindexed");
+      await seedCustomers(harness);
+
+      const unindexedDef = registry.register({
+        action: "customer.unindexed_selector_test",
+        version: 1,
+        connection: "crm_primary",
+        enabled: true,
+        target: { table: "customers", primary_key: ["customer_id"] },
+        selectors: [{ name: "account_name", type: "string", required: true, unique: false }],
+        writable_columns: { support_tier: { type: "enum", values: ["standard", "priority"] } },
+        limits: {
+          max_rows: 1,
+          allowed_environments: ["staging"],
+          production_requires_human_approval: true,
+        },
+        sensitivity: {
+          display_columns: ["customer_id", "support_tier"],
+          redact_columns: ["email", "phone", "payment_reference"],
+        },
+        undo: {
+          mode: "conditional_restore_changed_columns",
+          require_current_value_equals_applied_value: true,
+          default_atomicity: "all_or_nothing",
+        },
+      });
+
+      const plan = compileActionPlan(unindexedDef, { account_name: "Acme Corp", support_tier: "priority" }, registry);
+      await expect(harness.adapter.preview(plan)).rejects.toMatchObject({ code: "SELECTOR_NOT_LOCKS_SAFE" });
+    });
+  }
 });
