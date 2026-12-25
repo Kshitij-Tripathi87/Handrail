@@ -25,7 +25,7 @@ COPY tests/package.json ./tests/
 
 RUN pnpm install --frozen-lockfile
 
-COPY tsconfig.base.json ./
+COPY tsconfig.json ./
 COPY packages/contracts ./packages/contracts
 COPY packages/action-contracts ./packages/action-contracts
 COPY packages/policy ./packages/policy

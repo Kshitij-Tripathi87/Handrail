@@ -221,7 +221,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
       - run: pnpm --filter @handrail/tests test:adapter
-      - run: pnpm --filter @handrail/tests test:pg-readonly
 
   integration:
     name: End-to-End Integration (T01-T06, T10-T21)

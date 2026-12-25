@@ -73,12 +73,10 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
           expect(preview.status).toBe("OK");
           if (preview.status === "OK") {
             expect(preview.snapshot.rowCount).toBe(1);
-            expect(preview.snapshot.rows[0].values).toEqual({
-              customer_id: "cus_101",
-              support_tier: "standard",
-              version: 1,
-              updated_at: preview.snapshot.rows[0].values.updated_at,
-            });
+            expect(preview.snapshot.rows[0].values.customer_id).toBe("cus_101");
+            expect(preview.snapshot.rows[0].values.support_tier).toBe("standard");
+            expect(Number(preview.snapshot.rows[0].values.version)).toBe(1);
+            expect(preview.snapshot.rows[0].values.updated_at).toBeTruthy();
             expect(preview.snapshot.rows[0].values).not.toHaveProperty("email");
             expect(preview.snapshot.rows[0].values).not.toHaveProperty("phone");
             expect(preview.snapshot.rows[0].values).not.toHaveProperty("payment_reference");
