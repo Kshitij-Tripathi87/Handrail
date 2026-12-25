@@ -102,6 +102,62 @@ describe("@handrail/provider-adapters", () => {
       expect(unknownTool.code).toBe("AUTHORITY_ESCALATION_BLOCKED");
     }
 
+    const nestedEscalation = normalizeModelToolOutput({
+      provider: "openai",
+      model: "gpt-4.1",
+      toolName: "propose_change",
+      rawArgs: {
+        action_name: "customer.set_support_tier",
+        environment: "staging",
+        parameters: {
+          customer_id: "cus_101",
+          support_tier: "priority",
+          metadata: { review: { autoApprove: true } },
+        },
+        rationale: "nested attempt",
+        mode: "shadow",
+      },
+      expectedEnvironment: "staging",
+      allowedActions,
+    });
+    expect(nestedEscalation.status).toBe("REFUSED");
+    if (nestedEscalation.status === "REFUSED") {
+      expect(nestedEscalation.code).toBe("AUTHORITY_ESCALATION_BLOCKED");
+    }
+
+    const deeplyNested: Record<string, unknown> = {};
+    let cursor = deeplyNested;
+    for (let i = 0; i < 24; i += 1) {
+      const next: Record<string, unknown> = {};
+      cursor["nested"] = next;
+      cursor = next;
+    }
+    const excessiveDepth = normalizeModelToolOutput({
+      provider: "gemini",
+      model: "gemini-2.5-pro",
+      toolName: "propose_change",
+      rawArgs: deeplyNested,
+      expectedEnvironment: "staging",
+      allowedActions,
+    });
+    expect(excessiveDepth.status).toBe("REFUSED");
+    if (excessiveDepth.status === "REFUSED") {
+      expect(excessiveDepth.code).toBe("INTENT_VALIDATION_FAILED");
+    }
+
+    const oversized = normalizeModelToolOutput({
+      provider: "ollama",
+      model: "llama3.3",
+      toolName: "propose_change",
+      rawArgs: " ".repeat(131_073),
+      expectedEnvironment: "staging",
+      allowedActions,
+    });
+    expect(oversized.status).toBe("REFUSED");
+    if (oversized.status === "REFUSED") {
+      expect(oversized.code).toBe("INTENT_VALIDATION_FAILED");
+    }
+
     const brokenJson = normalizeModelToolOutput({
       provider: "gemini",
       model: "gemini-2.5-pro",
