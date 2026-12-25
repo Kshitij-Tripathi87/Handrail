@@ -218,7 +218,7 @@ describe("real Chromium shadow observer console", () => {
         });
       });
 
-      await page.goto(baseUrl);
+      await page.goto(`${baseUrl}/settings`);
       const oidcLink = page.getByRole("link", { name: /Sign In with OIDC/i });
       await oidcLink.waitFor({ state: "visible" });
       await oidcLink.focus();
