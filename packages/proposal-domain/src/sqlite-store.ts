@@ -855,6 +855,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           `SELECT o.* FROM outbox_events o
            JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.environment_id = ? AND o.delivery_state = 'pending' AND o.next_attempt_at <= ?
+             AND e.kill_switch_state = 0
              AND (e.write_enabled = 1 OR o.task_type = 'PREVIEW')
            ORDER BY o.created_at ASC LIMIT 1`
         )
