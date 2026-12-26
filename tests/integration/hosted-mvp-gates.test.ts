@@ -190,24 +190,42 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
         payload: { email: "Alice@Partner.Test", roles: ["reviewer", "auditor"], ttl_hours: 24 },
       });
       expect(inviteRes.statusCode).toBe(201);
-      const { invitation, delivery_token } = inviteRes.json() as {
+      const inviteBody = inviteRes.json() as {
         invitation: { id: string; status: string };
-        delivery_token: string;
+        delivery_token?: string;
+        delivery_queued?: boolean;
       };
-      expect(delivery_token.startsWith("hr_inv_")).toBe(true);
+      const { invitation } = inviteBody;
+      // Production hardening: when encrypted notification queue is configured, raw token is NOT echoed in HTTP response
+      expect(inviteBody.delivery_queued).toBe(true);
+      expect(inviteBody.delivery_token).toBeUndefined();
 
-      // Verify raw token is NOT stored in DB, NOT in audit log, and encrypted in notification queue
+      // Verify raw token is encrypted at rest in notification queue and delivered out-of-band via provider
+      const queuedEnv = env.notificationQueue.listEnvelopes(h.tenantAId)[0];
+      const mailProvider = new InMemoryNotificationProvider(() => h!.clock.nowDate());
+      const drained = await env.notificationQueue.drainOnce(mailProvider);
+      expect(drained.delivered).toHaveLength(1);
+      const tokenMatch = /#token=(hr_inv_[0-9a-f]+)/.exec(mailProvider.sent[0].textBody);
+      expect(tokenMatch).not.toBeNull();
+      const delivery_token = tokenMatch![1];
+      expect(JSON.stringify(queuedEnv)).not.toContain(delivery_token);
+
+      // Verify raw token is NOT stored in DB
       const dbInvRow = h.cpDb
         .prepare(`SELECT token_hash FROM organization_invitations WHERE id = ?`)
         .get(invitation.id) as { token_hash: string };
       expect(dbInvRow.token_hash).not.toContain(delivery_token);
       expect(dbInvRow.token_hash).toHaveLength(64);
-      const queuedEnv = env.notificationQueue.listEnvelopes(h.tenantAId)[0];
-      expect(JSON.stringify(queuedEnv)).not.toContain(delivery_token);
-      const mailProvider = new InMemoryNotificationProvider(() => h!.clock.nowDate());
-      const drained = await env.notificationQueue.drainOnce(mailProvider);
-      expect(drained.delivered).toHaveLength(1);
-      expect(mailProvider.sent[0].textBody).toContain(delivery_token);
+
+      // Redacted notification delivery log never leaks raw tokens
+      const notifRes = await env.app.inject({
+        method: "GET",
+        url: `/v1/organizations/${h.tenantAId}/notifications`,
+        headers: { cookie: owner.cookie },
+      });
+      expect(notifRes.statusCode).toBe(200);
+      expect(notifRes.json().notifications).toHaveLength(1);
+      expect(notifRes.body).not.toContain(delivery_token);
 
       // Duplicate pending invite for same email returns 409 STATE_CONFLICT
       const dupInv = await env.app.inject({
@@ -488,6 +506,182 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
         payload: { name: "Should Fail Stale MFA" },
       });
       expect(staleMfaWrite.statusCode).toBe(403);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      await env.app.close();
+    }
+  });
+
+  it("Vertical Slice #1: self-service org provisioning -> env/agent setup -> policy simulation -> shadow proposal -> suspended-org fail-closed", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const env = await buildHostedEnv("hosted-vertical-slice");
+    h = env.harness;
+
+    try {
+      // 1. Fresh OIDC identity with verified email + fresh MFA creates a brand-new organization
+      const founder = await env.oidcLogin({
+        sub: "founder-sub-1",
+        email: "founder@neworg.test",
+        emailVerified: true,
+        withMfa: true,
+      });
+      expect(founder.callbackStatus).toBe(200);
+      expect(founder.callbackBody.tenant_id).toBeNull();
+
+      const createOrgRes = await env.app.inject({
+        method: "POST",
+        url: "/v1/organizations",
+        headers: { cookie: founder.cookie, "x-csrf-token": founder.csrf },
+        payload: { name: "Aurora FinOps", region: "us-east-1", retention_days: 90 },
+      });
+      expect(createOrgRes.statusCode).toBe(201);
+      const createdOrg = createOrgRes.json() as {
+        organization: { tenant_id: string; name: string; lifecycle_status: string };
+        default_environment: { id: string; name: string; write_enabled: boolean };
+      };
+      expect(createdOrg.organization.name).toBe("Aurora FinOps");
+      expect(createdOrg.default_environment.name).toBe("pilot-shadow");
+      expect(createdOrg.default_environment.write_enabled).toBe(false);
+
+      const founderOrgCookie = [
+        extractCookies(createOrgRes.headers["set-cookie"]),
+        founder.cookie.split("; ").find((c) => c.startsWith("_csrf=")) ?? "",
+      ]
+        .filter(Boolean)
+        .join("; ");
+
+      // 2. Creating a write-enabled environment is strictly blocked in production while Gate G7 is disabled
+      const blockedWriteEnv = await env.app.inject({
+        method: "POST",
+        url: "/v1/environments",
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: { name: "prod-live", write_enabled: true },
+      });
+      expect(blockedWriteEnv.statusCode).toBe(403);
+
+      // Creating an additional shadow-only environment succeeds and appears in GET /v1/environments
+      const extraEnvRes = await env.app.inject({
+        method: "POST",
+        url: "/v1/environments",
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: { name: "qa-shadow", write_enabled: false },
+      });
+      expect(extraEnvRes.statusCode).toBe(201);
+
+      const listEnvs = await env.app.inject({
+        method: "GET",
+        url: "/v1/environments",
+        headers: { cookie: founderOrgCookie },
+      });
+      expect(listEnvs.statusCode).toBe(200);
+      const envNames = (listEnvs.json().environments as Array<{ name: string }>).map((e) => e.name);
+      expect(envNames).toContain("pilot-shadow");
+      expect(envNames).toContain("qa-shadow");
+
+      // 3. Deterministic policy simulation (shadow vs live lock vs no-op)
+      const simShadow = await env.app.inject({
+        method: "POST",
+        url: `/v1/policies/${createdOrg.default_environment.id}/simulate`,
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: {
+          action_name: "customer.set_support_tier",
+          mode: "shadow",
+          row_count: 1,
+          before_row: { customer_id: "cus_101", support_tier: "standard", email: "secret@corp.test" },
+          proposed_updates: { support_tier: "priority" },
+        },
+      });
+      expect(simShadow.statusCode).toBe(200);
+      expect(simShadow.json().decision).toBe("REQUIRE_APPROVAL");
+      expect(simShadow.json().redacted_diff[0].redacted_columns).toContain("email");
+
+      const simLiveBlocked = await env.app.inject({
+        method: "POST",
+        url: `/v1/policies/${createdOrg.default_environment.id}/simulate`,
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: {
+          action_name: "customer.set_support_tier",
+          mode: "live",
+          row_count: 1,
+        },
+      });
+      expect(simLiveBlocked.statusCode).toBe(200);
+      expect(simLiveBlocked.json().decision).toBe("DENY");
+      expect(simLiveBlocked.json().rule_id).toBe("shadow_only_lock");
+
+      // 4. Register scoped agent -> strips 'apply' scope for shadow-only environment -> submits real shadow proposal
+      const regAgentRes = await env.app.inject({
+        method: "POST",
+        url: "/v1/agents",
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: {
+          client_id: "aurora-triage-agent",
+          environment_id: createdOrg.default_environment.id,
+          scopes: ["propose", "read", "apply"],
+        },
+      });
+      expect(regAgentRes.statusCode).toBe(201);
+      const regAgentBody = regAgentRes.json() as { agent: { scopes: string[] }; token: string };
+      expect(regAgentBody.agent.scopes).not.toContain("apply");
+      expect(regAgentBody.token.startsWith("hr_ag_")).toBe(true);
+
+      const propRes = await env.app.inject({
+        method: "POST",
+        url: "/v1/change-proposals",
+        headers: { authorization: `Bearer ${regAgentBody.token}`, "idempotency-key": "aurora-first-shadow" },
+        payload: {
+          action_name: "customer.set_support_tier",
+          environment: "pilot-shadow",
+          parameters: { customer_id: "cus_101", support_tier: "priority" },
+          reason: "First traceable shadow proposal for newly onboarded org",
+          mode: "shadow",
+        },
+      });
+      expect(propRes.statusCode).toBe(202);
+      const propId = propRes.json().proposal_id as string;
+
+      // Enriched proposal details include execution/attempt/compensation arrays & environment metadata
+      const detailRes = await env.app.inject({
+        method: "GET",
+        url: `/v1/change-proposals/${propId}`,
+        headers: { cookie: founderOrgCookie },
+      });
+      expect(detailRes.statusCode).toBe(200);
+      expect(Array.isArray(detailRes.json().executions)).toBe(true);
+      expect(Array.isArray(detailRes.json().attempts)).toBe(true);
+      expect(detailRes.json().environment.name).toBe("pilot-shadow");
+
+      // 5. Security hardening: suspending the organization blocks new agent proposals fail-closed while preserving reads
+      const suspendRes = await env.app.inject({
+        method: "POST",
+        url: `/v1/organizations/${createdOrg.organization.tenant_id}/lifecycle`,
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: { next_status: "suspended", reason: "Compliance pause" },
+      });
+      expect(suspendRes.statusCode).toBe(200);
+
+      const blockedProp = await env.app.inject({
+        method: "POST",
+        url: "/v1/change-proposals",
+        headers: { authorization: `Bearer ${regAgentBody.token}`, "idempotency-key": "aurora-while-suspended" },
+        payload: {
+          action_name: "customer.set_support_tier",
+          environment: "pilot-shadow",
+          parameters: { customer_id: "cus_101", support_tier: "priority" },
+          reason: "Should fail while org is suspended",
+          mode: "shadow",
+        },
+      });
+      expect(blockedProp.statusCode).toBe(409);
+
+      // Read-only audit remains accessible while suspended
+      const auditWhileSuspended = await env.app.inject({
+        method: "GET",
+        url: `/v1/organizations/${createdOrg.organization.tenant_id}/audit`,
+        headers: { cookie: founderOrgCookie },
+      });
+      expect(auditWhileSuspended.statusCode).toBe(200);
     } finally {
       process.env.NODE_ENV = prevEnv;
       await env.app.close();

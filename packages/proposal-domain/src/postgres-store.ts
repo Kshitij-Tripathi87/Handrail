@@ -29,11 +29,15 @@ import {
   type ApprovalDecisionRow,
   type AuditEventRow,
   type ChangeProposalRow,
+  type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type EdgeGatewayRow,
   type EnvironmentRow,
+  type ExecutionAttemptRow,
+  type ExecutionRecordRow,
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
@@ -3124,5 +3128,395 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     limit = 50
   ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }> {
     return this.getAuditEventsPage(tenantId, tenantId, cursor, limit);
+  }
+
+  async listEnvironments(tenantId: string): Promise<EnvironmentRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM environments WHERE tenant_id = $1 ORDER BY name ASC`, [tenantId]);
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        name: String(r.name),
+        write_enabled: Boolean(r.write_enabled),
+        kill_switch_state: Boolean(r.kill_switch_state),
+        kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      }));
+    });
+  }
+
+  async createEnvironmentAtomic(params: {
+    environment: EnvironmentRow;
+    initialPolicy?: PolicyVersionRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EnvironmentRow> {
+    return this.runInTenantTx(params.environment.tenant_id, async (client) => {
+      try {
+        await client.query(
+          `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, kill_switch_reason, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            params.environment.id,
+            params.environment.tenant_id,
+            params.environment.name,
+            params.environment.write_enabled,
+            params.environment.kill_switch_state,
+            params.environment.kill_switch_reason,
+            params.environment.updated_at,
+          ]
+        );
+      } catch (err) {
+        if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+          throw new HandrailError("STATE_CONFLICT", `Environment '${params.environment.name}' already exists`);
+        }
+        throw err;
+      }
+
+      if (params.initialPolicy) {
+        const p = params.initialPolicy;
+        await client.query(
+          `INSERT INTO policy_versions
+           (id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
+          [
+            p.id,
+            p.tenant_id,
+            p.environment_id,
+            p.version,
+            p.digest,
+            canonicalizeJson(p.rules),
+            p.signature,
+            p.kid,
+            p.valid_until,
+            p.published_by,
+            p.published_at,
+          ]
+        );
+      }
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.environment.tenant_id,
+        aggregate_id: params.environment.tenant_id,
+        event_type: "environment.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          environment_id: params.environment.id,
+          name: params.environment.name,
+          write_enabled: params.environment.write_enabled,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return params.environment;
+    });
+  }
+
+  async listEdgeGateways(tenantId: string): Promise<EdgeGatewayRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM edge_gateways WHERE tenant_id = $1 ORDER BY last_heartbeat_at DESC NULLS LAST, edge_name ASC`,
+        [tenantId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        environment_id: String(r.environment_id),
+        edge_name: String(r.edge_name),
+        bundle_version: Number(r.bundle_version),
+        last_heartbeat_at: r.last_heartbeat_at ? new Date(String(r.last_heartbeat_at)).toISOString() : null,
+        status: String(r.status),
+      }));
+    });
+  }
+
+  async registerAgentClientAtomic(params: {
+    agent: AgentClientRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AgentClientRow> {
+    return this.runInTenantTx(params.agent.tenant_id, async (client) => {
+      const a = params.agent;
+      try {
+        await client.query(
+          `INSERT INTO agent_clients
+           (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
+          [
+            a.id,
+            a.tenant_id,
+            a.environment_id,
+            a.client_id,
+            a.key_id,
+            a.token_hash,
+            a.audience,
+            canonicalizeJson(a.scopes),
+            a.expires_at,
+            a.revoked_at,
+            a.created_at,
+          ]
+        );
+      } catch (err) {
+        if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+          throw new HandrailError("STATE_CONFLICT", `Agent client '${a.client_id}' already exists`);
+        }
+        throw err;
+      }
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: a.tenant_id,
+        aggregate_id: a.tenant_id,
+        event_type: "agent.registered",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          agent_id: a.id,
+          client_id: a.client_id,
+          key_id: a.key_id,
+          environment_id: a.environment_id,
+          scopes: a.scopes,
+          expires_at: a.expires_at,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return a;
+    });
+  }
+
+  async listExecutionRecords(tenantId: string, proposalId: string): Promise<ExecutionRecordRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM execution_records WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at ASC`,
+        [tenantId, proposalId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        lease_id: String(r.lease_id),
+        epoch: Number(r.epoch),
+        status: String(r.status),
+        receipt_id: r.receipt_id ? String(r.receipt_id) : null,
+        affected_row_count: Number(r.affected_row_count),
+        effect_digest: r.effect_digest ? String(r.effect_digest) : null,
+        error_code: r.error_code ? String(r.error_code) : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
+  }
+
+  async listExecutionAttempts(tenantId: string, proposalId: string): Promise<ExecutionAttemptRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM execution_attempts WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY started_at ASC`,
+        [tenantId, proposalId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        outbox_id: String(r.outbox_id),
+        edge_id: String(r.edge_id),
+        lease_id: String(r.lease_id),
+        lease_token: String(r.lease_token),
+        lease_epoch: Number(r.lease_epoch),
+        status: String(r.status) as ExecutionAttemptRow["status"],
+        verification_status: String(r.verification_status) as ExecutionAttemptRow["verification_status"],
+        target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
+        error_code: r.error_code ? String(r.error_code) : null,
+        started_at: new Date(String(r.started_at)).toISOString(),
+        finished_at: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
+      }));
+    });
+  }
+
+  async listCompensationRecords(tenantId: string, proposalId: string): Promise<CompensationRecordRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM compensation_records WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at ASC`,
+        [tenantId, proposalId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        status: String(r.status) as CompensationRecordRow["status"],
+        changed_columns: parseJsonField<string[]>(r.changed_columns_json),
+        undo_digest: r.undo_digest ? String(r.undo_digest) : null,
+        blocked_reason: r.blocked_reason ? String(r.blocked_reason) : null,
+        actor_id: String(r.actor_id),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
+  }
+
+  async provisionOrganizationAtomic(params: {
+    organizationId: string;
+    tenantId: string;
+    name: string;
+    region: string;
+    retentionDays: number;
+    idpIssuer: string | null;
+    creatorIdentityId?: string | null;
+    creatorSubject: string;
+    creatorUserId: string;
+    creatorMfaVerified: boolean;
+    defaultEnv: EnvironmentRow;
+    defaultAction: ActionDefinitionRow;
+    defaultPolicy: PolicyVersionRow;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    membership: IdentityOrganizationSummary;
+    environment: EnvironmentRow;
+  }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO organizations (id, name, region, status, created_at) VALUES ($1, $2, $3, 'active', $4)`,
+        [params.organizationId, params.name, params.region, params.nowIso]
+      );
+      await client.query(
+        `INSERT INTO tenants (id, organization_id, isolation_mode, retention_days, status, created_at)
+         VALUES ($1, $2, 'shared_rls', $3, 'active', $4)`,
+        [params.tenantId, params.organizationId, params.retentionDays, params.nowIso]
+      );
+
+      // Establish transaction-local PostgreSQL FORCE RLS tenant context for the new tenant.
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [params.tenantId]);
+
+      await client.query(
+        `INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+         VALUES ($1, $2, $3, 'org_owner', 'active', $4, NULL, $5)`,
+        [params.creatorUserId, params.tenantId, params.creatorSubject, params.creatorMfaVerified, params.nowIso]
+      );
+
+      await client.query(
+        `INSERT INTO organization_lifecycle
+         (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+         VALUES ($1, $2, 'active', $3, false, NULL, $4, $5)`,
+        [params.tenantId, params.organizationId, params.idpIssuer, params.creatorUserId, params.nowIso]
+      );
+
+      if (params.creatorIdentityId) {
+        await client.query(
+          `INSERT INTO identity_memberships (tenant_id, identity_id, user_id, status, created_at, updated_at)
+           VALUES ($1, $2, $3, 'active', $4, $4)`,
+          [params.tenantId, params.creatorIdentityId, params.creatorUserId, params.nowIso]
+        );
+      }
+
+      await client.query(
+        `INSERT INTO user_role_bindings
+         (tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at)
+         VALUES ($1, $2, 'org_owner', $2, 'provisioning', 'Organization creator', $3)`,
+        [params.tenantId, params.creatorUserId, params.nowIso]
+      );
+
+      await client.query(
+        `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, kill_switch_reason, updated_at)
+         VALUES ($1, $2, $3, $4, false, NULL, $5)`,
+        [
+          params.defaultEnv.id,
+          params.tenantId,
+          params.defaultEnv.name,
+          params.defaultEnv.write_enabled,
+          params.nowIso,
+        ]
+      );
+
+      const act = params.defaultAction;
+      await client.query(
+        `INSERT INTO action_definitions (id, tenant_id, action_name, version, definition_json, max_rows, enabled, created_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)`,
+        [
+          act.id,
+          params.tenantId,
+          act.action_name,
+          act.version,
+          canonicalizeJson(act.definition),
+          act.max_rows,
+          act.enabled,
+          act.created_at,
+        ]
+      );
+
+      const pol = params.defaultPolicy;
+      await client.query(
+        `INSERT INTO policy_versions
+         (id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
+        [
+          pol.id,
+          params.tenantId,
+          pol.environment_id,
+          pol.version,
+          pol.digest,
+          canonicalizeJson(pol.rules),
+          pol.signature,
+          pol.kid,
+          pol.valid_until,
+          pol.published_by,
+          pol.published_at,
+        ]
+      );
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.provisioned",
+        actor_id: params.creatorUserId,
+        actor_role: "org_owner",
+        payload: {
+          organization_id: params.organizationId,
+          name: params.name,
+          region: params.region,
+          default_environment: params.defaultEnv.name,
+          write_enabled: params.defaultEnv.write_enabled,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      await client.query("COMMIT");
+
+      const profile: OrganizationProfileRow = {
+        tenant_id: params.tenantId,
+        organization_id: params.organizationId,
+        name: params.name,
+        region: params.region,
+        isolation_mode: "shared_rls",
+        retention_days: params.retentionDays,
+        lifecycle_status: "active",
+        idp_issuer: params.idpIssuer,
+        legal_hold: false,
+        closed_at: null,
+        created_at: params.nowIso,
+        updated_at: params.nowIso,
+      };
+      const membership: IdentityOrganizationSummary = {
+        tenant_id: params.tenantId,
+        organization_id: params.organizationId,
+        organization_name: params.name,
+        region: params.region,
+        lifecycle_status: "active",
+        user_id: params.creatorUserId,
+        membership_status: "active",
+        roles: ["org_owner"],
+      };
+      return { profile, membership, environment: params.defaultEnv };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }

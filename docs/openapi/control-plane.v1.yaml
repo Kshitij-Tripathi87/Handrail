@@ -374,16 +374,26 @@ paths:
         "200": { description: Reconciled }
   /v1/environments:
     get:
-      summary: List environments, shadow/write mode, active policy version, and kill switch state
+      summary: List environments, shadow/write mode, active policy version, connected Edge Gateways, and kill switch state
       security: [{ HumanSessionCookie: [] }]
       responses:
-        "200": { description: Environment list }
+        "200": { description: Environment list and connected Edges }
+    post:
+      summary: Create a new protected environment (shadow-only in production while Gate G7 is disabled)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "201": { description: Environment created with signed initial policy }
   /v1/agents:
     get:
       summary: List registered agent identities (token hashes omitted)
       security: [{ HumanSessionCookie: [] }]
       responses:
         "200": { description: Agent list }
+    post:
+      summary: Register a scoped agent identity for an environment (returns bearer token once)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "201": { description: Agent registered }
   /v1/agent-runs:
     post:
       summary: Create a bounded, durable multi-step agent run
@@ -794,6 +804,34 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Subscription and plan state }
+  /v1/organizations:
+    post:
+      summary: Provision a new tenant organization with default shadow-only environment and owner binding
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "201": { description: Organization provisioned and bound to active session }
+  /v1/policies/{id}/simulate:
+    post:
+      summary: Deterministically simulate active or draft policy evaluation without side effects
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Policy dry-run outcome and redacted diff preview }
+  /v1/organizations/{id}/notifications:
+    get:
+      summary: List redacted encrypted notification delivery envelopes for an organization
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Notification delivery log (never returns raw tokens) }
   /v1/billing/webhooks/{provider}:
     post:
       summary: Receive cryptographically signed provider billing webhook (idempotently deduplicated; never enables G7)

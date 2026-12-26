@@ -170,3 +170,67 @@ export const RevokeMemberRoleRequestSchema = z
   })
   .strict();
 export type RevokeMemberRoleRequest = z.infer<typeof RevokeMemberRoleRequestSchema>;
+
+export const CreateOrganizationRequestSchema = z
+  .object({
+    name: z.string().trim().min(2).max(200),
+    region: z.string().trim().min(2).max(64).optional().default("us-east-1"),
+    retention_days: z.number().int().min(7).max(3650).optional().default(90),
+    idp_issuer: z
+      .string()
+      .trim()
+      .url()
+      .max(2048)
+      .refine((v) => v.startsWith("https://"), "IdP issuer must use HTTPS")
+      .nullable()
+      .optional()
+      .default(null),
+  })
+  .strict();
+export type CreateOrganizationRequest = z.infer<typeof CreateOrganizationRequestSchema>;
+
+export const CreateEnvironmentRequestSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(2)
+      .max(64)
+      .regex(/^[a-z][a-z0-9-]*$/, "Environment name must be lowercase letters, digits, and hyphens"),
+    write_enabled: z.boolean().optional().default(false),
+  })
+  .strict();
+export type CreateEnvironmentRequest = z.infer<typeof CreateEnvironmentRequestSchema>;
+
+export const RegisterAgentRequestSchema = z
+  .object({
+    client_id: z
+      .string()
+      .trim()
+      .min(2)
+      .max(128)
+      .regex(/^[a-zA-Z0-9._-]+$/, "Agent client_id may contain only letters, digits, '.', '_', '-'"),
+    environment_id: z.string().uuid(),
+    scopes: z
+      .array(z.enum(["propose", "read", "apply"]))
+      .min(1)
+      .max(3)
+      .optional()
+      .default(["propose", "read"]),
+    ttl_days: z.number().int().min(1).max(365).optional().default(30),
+  })
+  .strict();
+export type RegisterAgentRequest = z.infer<typeof RegisterAgentRequestSchema>;
+
+export const SimulatePolicyRequestSchema = z
+  .object({
+    action_name: z.string().trim().min(1).max(128),
+    action_version: z.number().int().positive().optional().default(1),
+    mode: z.enum(["shadow", "live"]).optional().default("shadow"),
+    row_count: z.number().int().min(0).max(1000).optional().default(1),
+    before_row: z.record(z.unknown()).optional().default({ customer_id: "cus_101", support_tier: "standard" }),
+    proposed_updates: z.record(z.unknown()).optional().default({ support_tier: "priority" }),
+    draft_rules: z.record(z.unknown()).optional(),
+  })
+  .strict();
+export type SimulatePolicyRequest = z.infer<typeof SimulatePolicyRequestSchema>;

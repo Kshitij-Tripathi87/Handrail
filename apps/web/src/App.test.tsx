@@ -346,6 +346,21 @@ describe("@handrail/web Review Console", () => {
           status: 200,
         });
       }
+      if (url === "/v1/organizations/t1/notifications") {
+        return new Response(JSON.stringify({ notifications: [] }), { status: 200 });
+      }
+      if (url === "/v1/organizations/t1/audit") {
+        return new Response(JSON.stringify({ events: [], nextCursor: null }), { status: 200 });
+      }
+      if (url === "/v1/environments") {
+        return new Response(JSON.stringify({ environments: [] }), { status: 200 });
+      }
+      if (url === "/v1/agents") {
+        return new Response(JSON.stringify({ agents: [] }), { status: 200 });
+      }
+      if (url === "/v1/change-proposals") {
+        return new Response(JSON.stringify({ proposals: [] }), { status: 200 });
+      }
       return new Response("{}", { status: 200 });
     });
 
@@ -355,8 +370,88 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByText(/DISABLED \(Shadow-Only Boundary\)/i)).toBeTruthy();
       expect(screen.getByText(/Hosted Control Plane — Enterprise/i)).toBeTruthy();
       expect(screen.getByText("owner@acme.test")).toBeTruthy();
+      expect(screen.getByText(/Organization onboarding progress/i)).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Create organization/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Edit settings/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Edit roles/i })).toBeTruthy();
     });
     // Gate G7 must be read-only — never a write-enable toggle
     expect(screen.queryByRole("button", { name: /Enable.*Write/i })).toBeNull();
+  });
+
+  it("renders Execution Inspector with 5-stage lifecycle, readback verification, and Policy Simulator", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: "u1",
+            tenant_id: "t1",
+            role: "org_owner",
+            roles: ["org_owner", "reviewer"],
+            mfa_verified: true,
+            subject: "owner@acme.test",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "csrf-1" }), { status: 200 });
+      }
+      if (url === "/v1/environments") {
+        return new Response(
+          JSON.stringify({
+            environments: [
+              {
+                id: "env-1",
+                name: "pilot-shadow",
+                write_enabled: false,
+                kill_switch_state: false,
+                kill_switch_reason: null,
+                active_policy_version: 1,
+                active_policy_digest: "dig1",
+                active_policy_rules: { schema_version: 1, policy_id: "p1", version: 1, environment: "pilot-shadow", valid_until: "2027-01-01T00:00:00Z", default_decision: "deny", rules: [] },
+                edges: [],
+                updated_at: "2026-12-26T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/policies/env-1/simulate") {
+        return new Response(
+          JSON.stringify({
+            simulated: true,
+            environment: "pilot-shadow",
+            environment_mode: "shadow_only",
+            effective_mode: "shadow",
+            decision: "REQUIRE_APPROVAL",
+            rule_id: "require_approval.customer.set_support_tier",
+            reason: "Human reviewer approval required (role: reviewer)",
+            redacted_diff: [
+              {
+                before: { customer_id: "cus_101", support_tier: "standard" },
+                after: { customer_id: "cus_101", support_tier: "priority" },
+                redacted_columns: ["email", "phone"],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/policies"]} />);
+    await waitFor(() => {
+      expect(screen.getByText(/Deterministic Policy Simulator/i)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Simulate policy/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Decision: REQUIRE_APPROVAL/i)).toBeTruthy();
+      expect(screen.getByText(/email, phone/i)).toBeTruthy();
+    });
   });
 });

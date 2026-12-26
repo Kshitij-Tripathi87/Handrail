@@ -9,15 +9,19 @@ import {
   CreateAgentRunRequestSchema,
   CreateChangeProposalRequestSchema,
   CreateDelegationRequestSchema,
+  CreateEnvironmentRequestSchema,
   CreateInvitationRequestSchema,
+  CreateOrganizationRequestSchema,
   EdgeTaskAckRequestSchema,
   HandrailError,
   HumanRbacRole,
   ReconcileProposalRequestSchema,
+  RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
   RevokeInvitationRequestSchema,
   RevokeMemberRoleRequestSchema,
   SetMemberRolesRequestSchema,
+  SimulatePolicyRequestSchema,
   TransitionOrganizationLifecycleRequestSchema,
   UndoProposalRequestSchema,
   UpdateMemberStatusRequestSchema,
@@ -32,11 +36,12 @@ import {
 } from "@handrail/contracts";
 import {
   ActionRegistry,
+  DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
   signEnvelope,
   type SignedPolicyBundle,
 } from "@handrail/action-contracts";
 import { buildEventChain, verifyEventChain } from "@handrail/evidence";
-import { evaluateProposalPolicy, PolicyRuleSetV2Schema, type PolicyRuleSetV2 } from "@handrail/policy";
+import { evaluateProposalPolicy, PolicyRuleSetV2Schema, redactDiffRows, type PolicyRuleSetV2 } from "@handrail/policy";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import type {
   AgentRunRow,
@@ -47,6 +52,7 @@ import type {
   PolicyVersionRow,
 } from "./store.js";
 import {
+  generateAgentToken,
   generateDelegationToken,
   hashToken,
   parseAgentToken,
@@ -320,6 +326,7 @@ export class ControlPlaneService {
     }
 
     const now = this.now();
+    await this.assertOrganizationActiveForOperations(agent.tenantId, "submit proposals");
     await this.enforceRateLimitAndQuotas(agent, now.getTime());
 
     const parsed = CreateChangeProposalRequestSchema.safeParse(rawBody);
@@ -483,12 +490,29 @@ export class ControlPlaneService {
     if (!proposal) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
-    const snapshot = await this.store.getSnapshot(tenantId, proposalId);
-    const approval = await this.store.getLatestApproval(tenantId, proposalId);
+    const [snapshot, approval, executions, attempts, compensations, environment] = await Promise.all([
+      this.store.getSnapshot(tenantId, proposalId),
+      this.store.getLatestApproval(tenantId, proposalId),
+      this.store.listExecutionRecords ? this.store.listExecutionRecords(tenantId, proposalId) : Promise.resolve([]),
+      this.store.listExecutionAttempts ? this.store.listExecutionAttempts(tenantId, proposalId) : Promise.resolve([]),
+      this.store.listCompensationRecords ? this.store.listCompensationRecords(tenantId, proposalId) : Promise.resolve([]),
+      this.store.getEnvironmentById(tenantId, proposal.environment_id),
+    ]);
     return {
       proposal,
       snapshot,
       approval: approval ? { ...approval, artifact_json: undefined } : null,
+      executions,
+      attempts,
+      compensations,
+      environment: environment
+        ? {
+            id: environment.id,
+            name: environment.name,
+            write_enabled: environment.write_enabled,
+            kill_switch_state: environment.kill_switch_state,
+          }
+        : null,
     };
   }
 
@@ -597,6 +621,7 @@ export class ControlPlaneService {
     if (!proposal) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
+    await this.assertOrganizationActiveForOperations(human.tenantId, "approve proposals");
 
     const env = await this.store.getEnvironmentById(human.tenantId, proposal.environment_id);
     if (!env || !env.write_enabled) {
@@ -684,6 +709,7 @@ export class ControlPlaneService {
 
     const proposal = await this.store.getProposal(human.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "request undo");
 
     const now = this.now();
     assertValidTransition({
@@ -779,6 +805,7 @@ export class ControlPlaneService {
   async requestApply(agent: AuthenticatedAgent, proposalId: string) {
     const proposal = await this.store.getProposal(agent.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    await this.assertOrganizationActiveForOperations(agent.tenantId, "dispatch execution");
 
     const env = await this.store.getEnvironmentById(agent.tenantId, proposal.environment_id);
     if (!env || !env.write_enabled) {
@@ -877,6 +904,7 @@ export class ControlPlaneService {
 
     const proposal = await this.store.getProposal(human.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "request undo");
 
     const env = await this.store.getEnvironmentById(human.tenantId, proposal.environment_id);
     if (!env || !env.write_enabled) {
@@ -957,6 +985,7 @@ export class ControlPlaneService {
 
     const proposal = await this.store.getProposal(human.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "request undo");
 
     assertValidTransition({
       from: proposal.status,
@@ -2154,6 +2183,22 @@ export class ControlPlaneService {
   // ---------------------------------------------------------------------------
   // Identity Discovery, Organization Lifecycle, Invitations & Member/Role Admin
   // ---------------------------------------------------------------------------
+  private async assertOrganizationActiveForOperations(tenantId: string, operationLabel: string): Promise<void> {
+    if (!this.store.getOrganizationProfile) return;
+    const profile = await this.store.getOrganizationProfile(tenantId);
+    if (!profile) return;
+    if (
+      profile.lifecycle_status === "suspended" ||
+      profile.lifecycle_status === "closing" ||
+      profile.lifecycle_status === "closed"
+    ) {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        `Organization is '${profile.lifecycle_status}'; cannot ${operationLabel}`
+      );
+    }
+  }
+
   private async assertTenantOrgMatch(human: AuthenticatedHuman, orgOrTenantId: string) {
     if (!this.store.getOrganizationProfile) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Organization storage is unavailable");
@@ -2485,5 +2530,404 @@ export class ControlPlaneService {
       throw new HandrailError("POLICY_UNAVAILABLE", "Audit storage is unavailable");
     }
     return this.store.listOrganizationAuditPage(human.tenantId, cursor, limit);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hosted Organization Provisioning, Environments, Edges, Agents & Policy Sim
+  // ---------------------------------------------------------------------------
+  async provisionOrganization(
+    creator: {
+      identityId?: string | null;
+      subject: string;
+      mfaVerified: boolean;
+    },
+    rawBody: unknown
+  ) {
+    const parsed = CreateOrganizationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid organization payload");
+    }
+    if (!this.store.provisionOrganizationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Organization provisioning storage is unavailable");
+    }
+
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const organizationId = randomUUID();
+    const tenantId = randomUUID();
+    const creatorUserId = randomUUID();
+    const envId = randomUUID();
+
+    const registry = new ActionRegistry();
+    const parsedAction = registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
+    const allowedEnvs = Array.from(new Set([...parsedAction.limits.allowed_environments, "pilot-shadow"]));
+    const defaultActionDef = {
+      ...parsedAction,
+      limits: {
+        ...parsedAction.limits,
+        allowed_environments: allowedEnvs,
+      },
+    };
+
+    const validUntil = new Date(now.getTime() + 90 * 86_400_000).toISOString();
+    const defaultRules: PolicyRuleSetV2 = {
+      schema_version: 1,
+      policy_id: `pol-${tenantId.slice(0, 8)}-pilot-shadow`,
+      version: 1,
+      environment: "pilot-shadow",
+      valid_until: validUntil,
+      default_decision: "deny",
+      rules: [
+        {
+          action: defaultActionDef.action,
+          allowed_environments: ["pilot-shadow"],
+          max_rows_override: 1,
+          decision: "require_approval",
+          approver_role: "reviewer",
+          approval_ttl_seconds: 900,
+        },
+      ],
+    };
+    const policyId = randomUUID();
+    const policyDigest = sha256Hex(defaultRules);
+    const unsignedPolicy = {
+      id: policyId,
+      tenant_id: tenantId,
+      environment_id: envId,
+      version: 1,
+      digest: policyDigest,
+      rules: defaultRules,
+      kid: this.signingKid,
+      valid_until: validUntil,
+      published_by: creatorUserId,
+      published_at: nowIso,
+    };
+
+    const defaultPolicy: PolicyVersionRow = {
+      ...unsignedPolicy,
+      signature: signEnvelope(unsignedPolicy, this.signingPrivateKeyPem),
+    };
+
+    return this.store.provisionOrganizationAtomic({
+      organizationId,
+      tenantId,
+      name: parsed.data.name,
+      region: parsed.data.region,
+      retentionDays: parsed.data.retention_days,
+      idpIssuer: parsed.data.idp_issuer ?? null,
+      creatorIdentityId: creator.identityId ?? null,
+      creatorSubject: creator.subject,
+      creatorUserId,
+      creatorMfaVerified: creator.mfaVerified,
+      defaultEnv: {
+        id: envId,
+        tenant_id: tenantId,
+        name: "pilot-shadow",
+        write_enabled: false,
+        kill_switch_state: false,
+        kill_switch_reason: null,
+        updated_at: nowIso,
+      },
+      defaultAction: {
+        id: randomUUID(),
+        tenant_id: tenantId,
+        action_name: defaultActionDef.action,
+        version: defaultActionDef.version,
+        definition: defaultActionDef,
+        max_rows: defaultActionDef.limits.max_rows,
+        enabled: true,
+        created_at: nowIso,
+      },
+      defaultPolicy,
+      nowIso,
+    });
+  }
+
+  async listEnvironmentsWithEdges(tenantId: string) {
+    const envRows = this.store.listEnvironments
+      ? await this.store.listEnvironments(tenantId)
+      : (
+          await Promise.all(
+            ["pilot-shadow", "staging", "production", "demo"].map((name) =>
+              this.store.getEnvironmentByName(tenantId, name)
+            )
+          )
+        ).filter((e): e is NonNullable<typeof e> => e !== null);
+
+    const edges = this.store.listEdgeGateways ? await this.store.listEdgeGateways(tenantId) : [];
+
+    const environments = await Promise.all(
+      envRows.map(async (env) => {
+        const policy = await this.store.getActivePolicyVersion(tenantId, env.id);
+        const connectedEdges = edges.filter((e) => e.environment_id === env.id);
+        return {
+          id: env.id,
+          name: env.name,
+          mode: env.write_enabled ? ("write_enabled" as const) : ("shadow_only" as const),
+          write_enabled: env.write_enabled,
+          kill_switch_state: env.kill_switch_state,
+          kill_switch_reason: env.kill_switch_reason,
+          active_policy_version: policy?.version ?? null,
+          active_policy_digest: policy?.digest ?? null,
+          active_policy_rules: policy?.rules ?? null,
+          edges: connectedEdges,
+          updated_at: env.updated_at,
+        };
+      })
+    );
+
+    return { environments, edges };
+  }
+
+  async createEnvironment(
+    human: AuthenticatedHuman,
+    rawBody: unknown,
+    options: { allowWriteEnabled: boolean }
+  ) {
+    this.assertOrgAdminWithFreshMfa(human, "create environments");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "create environments");
+    const parsed = CreateEnvironmentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid environment request");
+    }
+    if (parsed.data.write_enabled && !options.allowWriteEnabled) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        "Write-enabled environments cannot be provisioned while Gate G7 is disabled; create a shadow-only environment"
+      );
+    }
+    if (!this.store.createEnvironmentAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Environment creation storage is unavailable");
+    }
+
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const envId = randomUUID();
+    const envName = parsed.data.name;
+
+    // Ensure default canonical action allows this environment
+    const existingAction = await this.store.getActionDefinition(human.tenantId, "customer.set_support_tier", 1);
+    if (existingAction && !existingAction.definition.limits.allowed_environments.includes(envName)) {
+      await this.store.upsertActionDefinition({
+        ...existingAction,
+        definition: {
+          ...existingAction.definition,
+          limits: {
+            ...existingAction.definition.limits,
+            allowed_environments: [...existingAction.definition.limits.allowed_environments, envName],
+          },
+        },
+      });
+    }
+
+    const validUntil = new Date(now.getTime() + 90 * 86_400_000).toISOString();
+    const rules: PolicyRuleSetV2 = {
+      schema_version: 1,
+      policy_id: `pol-${human.tenantId.slice(0, 8)}-${envName}`,
+      version: 1,
+      environment: envName,
+      valid_until: validUntil,
+      default_decision: "deny",
+      rules: [
+        {
+          action: "customer.set_support_tier",
+          allowed_environments: [envName],
+          max_rows_override: 1,
+          decision: "require_approval",
+          approver_role: "reviewer",
+          approval_ttl_seconds: 900,
+        },
+      ],
+    };
+    const policyId = randomUUID();
+    const policyDigest = sha256Hex(rules);
+    const unsignedPolicy = {
+      id: policyId,
+      tenant_id: human.tenantId,
+      environment_id: envId,
+      version: 1,
+      digest: policyDigest,
+      rules,
+      kid: this.signingKid,
+      valid_until: validUntil,
+      published_by: human.id,
+      published_at: nowIso,
+    };
+
+    const environment = await this.store.createEnvironmentAtomic({
+      environment: {
+        id: envId,
+        tenant_id: human.tenantId,
+        name: envName,
+        write_enabled: Boolean(parsed.data.write_enabled && options.allowWriteEnabled),
+        kill_switch_state: false,
+        kill_switch_reason: null,
+        updated_at: nowIso,
+      },
+      initialPolicy: {
+        ...unsignedPolicy,
+        signature: signEnvelope(unsignedPolicy, this.signingPrivateKeyPem),
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+
+    return { environment, initial_policy_version: 1 };
+  }
+
+  async registerAgent(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "register agent identities");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "register agent identities");
+    const parsed = RegisterAgentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid agent registration");
+    }
+    const env = await this.store.getEnvironmentById(human.tenantId, parsed.data.environment_id);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (!this.store.registerAgentClientAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent registration storage is unavailable");
+    }
+
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + parsed.data.ttl_days * 86_400_000).toISOString();
+    const generated = generateAgentToken();
+
+    // Shadow-only environments never receive 'apply' scope by default if not write-enabled.
+    const effectiveScopes = env.write_enabled
+      ? parsed.data.scopes
+      : parsed.data.scopes.filter((s) => s !== "apply");
+    const scopes = effectiveScopes.length > 0 ? effectiveScopes : ["propose", "read"];
+
+    const agent = await this.store.registerAgentClientAtomic({
+      agent: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: env.id,
+        client_id: parsed.data.client_id,
+        key_id: generated.keyId,
+        token_hash: generated.tokenHash,
+        audience: this.config.expectedAudience ?? "handrail-api",
+        scopes,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+
+    return {
+      agent: {
+        id: agent.id,
+        client_id: agent.client_id,
+        key_id: agent.key_id,
+        environment_id: agent.environment_id,
+        environment_name: env.name,
+        scopes: agent.scopes,
+        expires_at: agent.expires_at,
+        revoked_at: agent.revoked_at,
+      },
+      token: generated.token,
+      notice: "Copy this bearer token now. Handrail stores only a SHA-256 hash and will not show it again.",
+    };
+  }
+
+  async simulatePolicy(human: AuthenticatedHuman, environmentId: string, rawBody: unknown) {
+    const parsed = SimulatePolicyRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid simulation input");
+    }
+    const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Environment not found");
+    }
+
+    const actionRow = await this.store.getActionDefinition(
+      human.tenantId,
+      parsed.data.action_name,
+      parsed.data.action_version
+    );
+    if (!actionRow) {
+      return {
+        simulated: true,
+        environment: env.name,
+        environment_mode: env.write_enabled ? "write_enabled" : "shadow_only",
+        effective_mode: env.write_enabled ? parsed.data.mode : "shadow",
+        decision: "DENY" as const,
+        rule_id: "action_not_registered",
+        reason: `Action '${parsed.data.action_name}@${parsed.data.action_version}' is not registered in this organization`,
+        redacted_diff: [],
+      };
+    }
+
+    let ruleset: PolicyRuleSetV2 | null;
+    let policyDigest: string | null;
+    if (parsed.data.draft_rules) {
+      const checked = PolicyRuleSetV2Schema.safeParse(parsed.data.draft_rules);
+      if (!checked.success) {
+        throw new HandrailError("INVALID_REQUEST", checked.error.issues[0]?.message ?? "Draft policy ruleset is invalid");
+      }
+      ruleset = checked.data;
+      policyDigest = sha256Hex(checked.data);
+    } else {
+      const active = await this.store.getActivePolicyVersion(human.tenantId, env.id);
+      ruleset = active?.rules ?? null;
+      policyDigest = active?.digest ?? null;
+    }
+
+    if (!env.write_enabled && parsed.data.mode === "live") {
+      return {
+        simulated: true,
+        environment: env.name,
+        environment_mode: "shadow_only",
+        effective_mode: "shadow",
+        decision: "DENY" as const,
+        rule_id: "shadow_only_lock",
+        reason: `Environment '${env.name}' is locked to shadow-only mode; live execution requests are rejected server-side`,
+        policy_version: ruleset?.version ?? null,
+        policy_digest: policyDigest,
+        redacted_diff: [],
+      };
+    }
+
+    const beforeRows = parsed.data.row_count > 0 ? [parsed.data.before_row] : [];
+    const outcome = evaluateProposalPolicy({
+      actionDef: actionRow.definition,
+      policy: ruleset,
+      policyDigest,
+      environment: env.name,
+      trustedActor: { id: human.id, role: human.role, active: true },
+      killSwitchActive: env.kill_switch_state,
+      rowCount: parsed.data.row_count,
+      beforeRows,
+      proposedUpdates: parsed.data.proposed_updates,
+      now: this.now(),
+    });
+
+    const redactedDiff =
+      beforeRows.length > 0
+        ? redactDiffRows(beforeRows, parsed.data.proposed_updates, actionRow.definition.sensitivity)
+        : [];
+
+    return {
+      simulated: true,
+      environment: env.name,
+      environment_mode: env.write_enabled ? "write_enabled" : "shadow_only",
+      effective_mode: env.write_enabled ? parsed.data.mode : "shadow",
+      decision: outcome.decision,
+      rule_id: outcome.ruleId,
+      reason: outcome.reason,
+      error_code: outcome.errorCode ?? null,
+      approver_role: outcome.approverRole ?? null,
+      approval_ttl_seconds: outcome.approvalTtlSeconds ?? null,
+      policy_version: outcome.policyVersion ?? null,
+      policy_digest: outcome.policyDigest ?? null,
+      redacted_diff: redactedDiff,
+    };
   }
 }

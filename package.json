@@ -10,7 +10,8 @@
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "build": "pnpm -r build"
+    "build": "pnpm -r build",
+    "demo:live": "pnpm --filter @handrail/tests demo:live"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

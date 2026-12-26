@@ -971,4 +971,61 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     }
   });
 
+  it("19. Provisions a new organization, environment, and scoped agent strictly under handrail_cp_runtime FORCE RLS with zero cross-tenant leakage", async () => {
+    const founderSub = "pg-founder-" + randomUUID();
+    const founderIdentityId = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-founder.example/",
+      subject: founderSub,
+      email: "founder.pg@example.test",
+      emailVerified: true,
+    });
+
+    const provisioned = await service.provisionOrganization(
+      {
+        identityId: founderIdentityId,
+        subject: founderSub,
+        mfaVerified: true,
+      },
+      { name: "PgProvisionedOrg", region: "eu-central-1", retention_days: 120 }
+    );
+    const newTenantId = provisioned.profile.tenant_id;
+    expect(provisioned.environment.name).toBe("pilot-shadow");
+    expect(provisioned.environment.write_enabled).toBe(false);
+
+    // Founder discovers the newly provisioned org via SECURITY DEFINER helper
+    const orgs = await store.listIdentityOrganizations(founderIdentityId);
+    expect(orgs.some((o) => o.tenant_id === newTenantId && o.roles.includes("org_owner"))).toBe(true);
+
+    // Create a second shadow environment and register an agent under handrail_cp_runtime
+    const founderHuman = {
+      id: provisioned.membership.user_id,
+      tenantId: newTenantId,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const secondEnv = await service.createEnvironment(
+      founderHuman,
+      { name: "qa-shadow", write_enabled: false },
+      { allowWriteEnabled: false }
+    );
+    expect(secondEnv.environment.name).toBe("qa-shadow");
+
+    const envListing = await service.listEnvironmentsWithEdges(newTenantId);
+    expect(envListing.environments.map((e) => e.name).sort()).toEqual(["pilot-shadow", "qa-shadow"]);
+
+    const agentReg = await service.registerAgent(founderHuman, {
+      client_id: "pg-founder-agent",
+      environment_id: provisioned.environment.id,
+      scopes: ["propose", "read"],
+    });
+    expect(agentReg.token.startsWith("hr_ag_")).toBe(true);
+
+    // Cross-tenant FORCE RLS isolation: tenantA cannot see PgProvisionedOrg environments or agents
+    const tenantAEnvs = await store.listEnvironments(tenantA);
+    expect(tenantAEnvs.some((e) => e.id === provisioned.environment.id)).toBe(false);
+    const tenantAAgents = await store.listAgents(tenantA);
+    expect(tenantAAgents.some((a) => a.client_id === "pg-founder-agent")).toBe(false);
+  });
+
 });
