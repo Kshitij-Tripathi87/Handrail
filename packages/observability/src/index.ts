@@ -1,6 +1,12 @@
+import { randomBytes } from "node:crypto";
+
 /**
- * Handrail Telemetry & OpenTelemetry-compatible Metric Registry (Handbook §11.1).
- * Enforces strict secret/PII attribute redaction (T22).
+ * Handrail Telemetry & OpenTelemetry-compatible Metric Registry (Handbook §11.1, Defect D3 fix).
+ * - Fixed-bucket histograms (O(1) memory, zero RSS leak under sustained load)
+ * - Bounded ring-buffer span store (max 2048 spans)
+ * - Strict low-cardinality label guard on Prometheus metrics
+ * - Strict secret/PII attribute redaction (T22)
+ * - W3C traceparent context propagation & optional OTLP/HTTP JSON exporter
  */
 
 export const HANDRAIL_CORE_METRICS = [
@@ -20,7 +26,42 @@ export const HANDRAIL_CORE_METRICS = [
 
 export type HandrailCounterName = (typeof HANDRAIL_CORE_METRICS)[number];
 
+export type HandrailHistogramName =
+  | "handrail_proposal_execution_duration_ms"
+  | "handrail_edge_heartbeat_age_ms"
+  | "handrail_api_request_duration_ms"
+  | "handrail_model_call_duration_ms";
+
+export const DEFAULT_HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
+
 const FORBIDDEN_ATTR_PATTERN = /(email|phone|payment|secret|token|password|authorization|cookie|preimage)/i;
+
+const HIGH_CARDINALITY_LABEL_KEYS = new Set([
+  "proposal_id",
+  "user_id",
+  "run_id",
+  "request_id",
+  "trace_id",
+  "span_id",
+  "lease_id",
+  "customer_id",
+  "agent_id",
+  "idempotency_key",
+]);
+
+export function assertLowCardinalityLabels(labels: Record<string, string>): void {
+  for (const key of Object.keys(labels)) {
+    const normalized = key.toLowerCase();
+    if (HIGH_CARDINALITY_LABEL_KEYS.has(normalized)) {
+      throw new Error(
+        `High-cardinality Prometheus label '${key}' is forbidden on metrics; attach it to trace spans instead`
+      );
+    }
+    if (FORBIDDEN_ATTR_PATTERN.test(normalized)) {
+      throw new Error(`Sensitive Prometheus label '${key}' is forbidden`);
+    }
+  }
+}
 
 export function redactTelemetryAttributes(
   attrs: Record<string, string | number | boolean>,
@@ -38,19 +79,84 @@ export function redactTelemetryAttributes(
   return safe;
 }
 
+export interface TraceContext {
+  traceId: string;
+  spanId: string;
+  traceFlags: string;
+}
+
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+
+export function parseTraceparent(header: string | undefined): TraceContext | null {
+  if (!header) return null;
+  const m = TRACEPARENT_RE.exec(header.trim().toLowerCase());
+  if (!m) return null;
+  if (/^0+$/.test(m[1]) || /^0+$/.test(m[2])) return null;
+  return { traceId: m[1], spanId: m[2], traceFlags: m[3] };
+}
+
+export function createTraceContext(parent?: TraceContext | null): TraceContext {
+  return {
+    traceId: parent?.traceId ?? randomBytes(16).toString("hex"),
+    spanId: randomBytes(8).toString("hex"),
+    traceFlags: parent?.traceFlags ?? "01",
+  };
+}
+
+export function formatTraceparent(ctx: TraceContext): string {
+  return `00-${ctx.traceId}-${ctx.spanId}-${ctx.traceFlags}`;
+}
+
 export interface TelemetrySpan {
   name: string;
+  traceId?: string;
+  spanId?: string;
+  parentSpanId?: string;
   attributes: Record<string, string | number | boolean>;
   durationMs: number;
   recordedAt: string;
 }
 
+interface FixedBucketHistogram {
+  readonly bounds: readonly number[];
+  readonly counts: number[]; // length === bounds.length + 1 (last is +Inf)
+  count: number;
+  sum: number;
+  max: number;
+}
+
+function createHistogram(bounds: readonly number[] = DEFAULT_HISTOGRAM_BUCKETS_MS): FixedBucketHistogram {
+  return {
+    bounds,
+    counts: new Array<number>(bounds.length + 1).fill(0),
+    count: 0,
+    sum: 0,
+    max: 0,
+  };
+}
+
+export interface HandrailTelemetryOptions {
+  maxSpans?: number;
+  otlpEndpoint?: string;
+  serviceName?: string;
+}
+
 export class HandrailTelemetry {
   private readonly counters = new Map<HandrailCounterName, number>();
-  private readonly histograms = new Map<string, number[]>();
-  private readonly spans: TelemetrySpan[] = [];
+  private readonly labeledCounters = new Map<string, { name: string; labels: Record<string, string>; value: number }>();
+  private readonly histograms = new Map<string, FixedBucketHistogram>();
+  private readonly spanRing: Array<TelemetrySpan | undefined>;
+  private readonly maxSpans: number;
+  private spanHead = 0;
+  private spanCount = 0;
+  private readonly otlpEndpoint?: string;
+  private readonly serviceName: string;
 
-  constructor() {
+  constructor(options: HandrailTelemetryOptions = {}) {
+    this.maxSpans = Math.max(1, options.maxSpans ?? 2048);
+    this.spanRing = new Array<TelemetrySpan | undefined>(this.maxSpans);
+    this.otlpEndpoint = options.otlpEndpoint;
+    this.serviceName = options.serviceName ?? "handrail-control-plane";
     for (const metric of HANDRAIL_CORE_METRICS) {
       this.counters.set(metric, 0);
     }
@@ -60,10 +166,36 @@ export class HandrailTelemetry {
     this.counters.set(metric, (this.counters.get(metric) ?? 0) + delta);
   }
 
-  observeHistogram(name: "handrail_proposal_execution_duration_ms" | "handrail_edge_heartbeat_age_ms", value: number): void {
-    const list = this.histograms.get(name) ?? [];
-    list.push(value);
-    this.histograms.set(name, list);
+  incLabeled(metric: string, labels: Record<string, string>, delta = 1): void {
+    assertLowCardinalityLabels(labels);
+    const key = `${metric}|${Object.keys(labels)
+      .sort()
+      .map((k) => `${k}=${labels[k]}`)
+      .join(",")}`;
+    const existing = this.labeledCounters.get(key);
+    if (existing) {
+      existing.value += delta;
+    } else if (this.labeledCounters.size < 4096) {
+      this.labeledCounters.set(key, { name: metric, labels: { ...labels }, value: delta });
+    }
+  }
+
+  observeHistogram(name: HandrailHistogramName, value: number): void {
+    let hist = this.histograms.get(name);
+    if (!hist) {
+      hist = createHistogram();
+      this.histograms.set(name, hist);
+    }
+    const safeVal = Number.isFinite(value) && value >= 0 ? value : 0;
+    hist.count += 1;
+    hist.sum += safeVal;
+    if (safeVal > hist.max) hist.max = safeVal;
+    for (let i = 0; i < hist.bounds.length; i += 1) {
+      if (safeVal <= hist.bounds[i]) {
+        hist.counts[i] += 1;
+      }
+    }
+    hist.counts[hist.bounds.length] += 1;
   }
 
   recordSpan(
@@ -71,33 +203,65 @@ export class HandrailTelemetry {
     attributes: Record<string, string | number | boolean>,
     durationMs: number,
     additionalRedactKeys: string[] = [],
-    nowIso = new Date().toISOString()
+    nowIso = new Date().toISOString(),
+    trace?: { traceId?: string; spanId?: string; parentSpanId?: string }
   ): TelemetrySpan {
     const span: TelemetrySpan = {
       name,
+      ...(trace?.traceId ? { traceId: trace.traceId } : {}),
+      ...(trace?.spanId ? { spanId: trace.spanId } : {}),
+      ...(trace?.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
       attributes: redactTelemetryAttributes(attributes, additionalRedactKeys),
       durationMs,
       recordedAt: nowIso,
     };
-    this.spans.push(span);
+    this.spanRing[this.spanHead] = span;
+    this.spanHead = (this.spanHead + 1) % this.maxSpans;
+    if (this.spanCount < this.maxSpans) {
+      this.spanCount += 1;
+    }
     return span;
+  }
+
+  private getOrderedSpans(): TelemetrySpan[] {
+    const out: TelemetrySpan[] = [];
+    const start = this.spanCount < this.maxSpans ? 0 : this.spanHead;
+    for (let i = 0; i < this.spanCount; i += 1) {
+      const idx = (start + i) % this.maxSpans;
+      const item = this.spanRing[idx];
+      if (item) out.push(item);
+    }
+    return out;
   }
 
   snapshot(): {
     counters: Record<HandrailCounterName, number>;
-    histograms: Record<string, { count: number; sum: number; avg: number }>;
+    histograms: Record<string, { count: number; sum: number; avg: number; max: number; buckets: Record<string, number> }>;
     spans: TelemetrySpan[];
   } {
     const counters = {} as Record<HandrailCounterName, number>;
     for (const m of HANDRAIL_CORE_METRICS) {
       counters[m] = this.counters.get(m) ?? 0;
     }
-    const histograms: Record<string, { count: number; sum: number; avg: number }> = {};
-    for (const [k, vals] of this.histograms.entries()) {
-      const sum = vals.reduce((a, b) => a + b, 0);
-      histograms[k] = { count: vals.length, sum, avg: vals.length > 0 ? sum / vals.length : 0 };
+    const histograms: Record<
+      string,
+      { count: number; sum: number; avg: number; max: number; buckets: Record<string, number> }
+    > = {};
+    for (const [k, h] of this.histograms.entries()) {
+      const buckets: Record<string, number> = {};
+      for (let i = 0; i < h.bounds.length; i += 1) {
+        buckets[String(h.bounds[i])] = h.counts[i];
+      }
+      buckets["+Inf"] = h.counts[h.bounds.length];
+      histograms[k] = {
+        count: h.count,
+        sum: h.sum,
+        avg: h.count > 0 ? h.sum / h.count : 0,
+        max: h.max,
+        buckets,
+      };
     }
-    return { counters, histograms, spans: [...this.spans] };
+    return { counters, histograms, spans: this.getOrderedSpans() };
   }
 
   toPrometheusText(): string {
@@ -106,12 +270,78 @@ export class HandrailTelemetry {
       lines.push(`# TYPE ${m} counter`);
       lines.push(`${m} ${this.counters.get(m) ?? 0}`);
     }
-    for (const [k, vals] of this.histograms.entries()) {
-      const sum = vals.reduce((a, b) => a + b, 0);
-      lines.push(`# TYPE ${k} summary`);
-      lines.push(`${k}_count ${vals.length}`);
-      lines.push(`${k}_sum ${sum}`);
+    const seenLabeled = new Set<string>();
+    for (const entry of this.labeledCounters.values()) {
+      if (!seenLabeled.has(entry.name)) {
+        lines.push(`# TYPE ${entry.name} counter`);
+        seenLabeled.add(entry.name);
+      }
+      const labelStr = Object.entries(entry.labels)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}="${v.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`)
+        .join(",");
+      lines.push(`${entry.name}{${labelStr}} ${entry.value}`);
+    }
+    for (const [k, h] of this.histograms.entries()) {
+      lines.push(`# TYPE ${k} histogram`);
+      for (let i = 0; i < h.bounds.length; i += 1) {
+        lines.push(`${k}_bucket{le="${h.bounds[i]}"} ${h.counts[i]}`);
+      }
+      lines.push(`${k}_bucket{le="+Inf"} ${h.counts[h.bounds.length]}`);
+      lines.push(`${k}_count ${h.count}`);
+      lines.push(`${k}_sum ${h.sum}`);
     }
     return `${lines.join("\n")}\n`;
+  }
+
+  /**
+   * Builds an OTLP/HTTP JSON trace payload from the bounded span ring buffer
+   * and optionally exports it without blocking the request path.
+   */
+  buildOtlpTracePayload(): Record<string, unknown> {
+    const spans = this.getOrderedSpans().map((s) => {
+      const endNs = BigInt(Date.parse(s.recordedAt) || 0) * 1_000_000n;
+      const durNs = BigInt(Math.max(0, Math.round(s.durationMs * 1_000_000)));
+      const startNs = endNs > durNs ? endNs - durNs : 0n;
+      return {
+        traceId: s.traceId ?? "00000000000000000000000000000000",
+        spanId: s.spanId ?? "0000000000000000",
+        ...(s.parentSpanId ? { parentSpanId: s.parentSpanId } : {}),
+        name: s.name,
+        kind: 1,
+        startTimeUnixNano: startNs.toString(),
+        endTimeUnixNano: endNs.toString(),
+        attributes: Object.entries(s.attributes).map(([key, val]) => ({
+          key,
+          value:
+            typeof val === "boolean"
+              ? { boolValue: val }
+              : typeof val === "number"
+                ? { doubleValue: val }
+                : { stringValue: val },
+        })),
+      };
+    });
+    return {
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [{ key: "service.name", value: { stringValue: this.serviceName } }],
+          },
+          scopeSpans: [{ scope: { name: "@handrail/observability", version: "0.1.0" }, spans }],
+        },
+      ],
+    };
+  }
+
+  async flushOtlp(endpoint = this.otlpEndpoint, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+    if (!endpoint) return false;
+    const res = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.buildOtlpTracePayload()),
+      signal: AbortSignal.timeout(5_000),
+    });
+    return res.ok;
   }
 }

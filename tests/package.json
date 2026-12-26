@@ -11,11 +11,17 @@
     "test:adapter": "vitest run adapter-contract",
     "test:integration": "vitest run integration",
     "test:security": "vitest run security",
-    "test:evals": "vitest run agent-evals",
+    "test:evals": "vitest run agent-evals/evals.test.ts",
+    "test:redteam": "vitest run agent-evals/red-team.test.ts",
+    "test:fuzz": "vitest run fuzz",
+    "test:chaos": "vitest run chaos",
     "test:pilot": "vitest run pilot-shadow/pilot-shadow.test.ts",
     "test:pg-readonly": "vitest run pilot-shadow/postgres-readonly.test.ts",
+    "test:pg-concurrency": "vitest run pg-concurrency/postgres-cp-races.test.ts",
     "test:browser": "vitest run e2e/console.browser.test.ts",
-    "test:load": "vitest run performance/shadow-api-load.test.ts"
+    "test:load": "vitest run performance/shadow-api-load.test.ts",
+    "stress:smoke": "tsx performance/run-stress-suite.ts --profile=ci-smoke",
+    "stress:pilot": "tsx performance/run-stress-suite.ts --profile=pilot-gate"
   },
   "dependencies": {
     "@handrail/action-contracts": "workspace:*",
@@ -25,11 +31,14 @@
     "@handrail/edge-gateway-core": "workspace:*",
     "@handrail/evidence": "workspace:*",
     "@handrail/mcp-server": "workspace:*",
+    "@handrail/observability": "workspace:*",
     "@handrail/policy": "workspace:*",
     "@handrail/proposal-domain": "workspace:*",
     "@handrail/provider-adapters": "workspace:*",
     "@handrail/reference-agent": "workspace:*",
     "@handrail/sdk": "workspace:*",
+    "@handrail/verify": "workspace:*",
+    "@handrail/workers": "workspace:*",
     "bcryptjs": "^2.4.3",
     "mysql2": "^3.11.5",
     "pg": "^8.12.0"
@@ -38,6 +47,7 @@
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20.14.0",
     "@types/pg": "^8.11.6",
+    "tsx": "^4.16.0",
     "typescript": "^5.6.0",
     "vitest": "^1.6.0"
   }

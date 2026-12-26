@@ -24,6 +24,10 @@ export interface CompiledPlan {
   readColumns: string[];
   maxRows: number;
   undoMode: "conditional_restore_changed_columns" | "none";
+  executionMode: "table_update" | "stored_function";
+  functionSchema?: string;
+  functionName?: string;
+  argumentOrder?: string[];
 }
 
 export interface SnapshotRow {
@@ -177,7 +181,31 @@ export function compileActionPlan(
     readColumns: [...colSet].sort(),
     maxRows: def.limits.max_rows,
     undoMode: def.undo.mode,
+    executionMode: def.target.execution_mode ?? "table_update",
+    ...(def.target.function_schema ? { functionSchema: assertSafeIdentifier(def.target.function_schema) } : {}),
+    ...(def.target.function_name ? { functionName: assertSafeIdentifier(def.target.function_name) } : {}),
+    ...(def.target.argument_order ? { argumentOrder: [...def.target.argument_order] } : {}),
   };
+}
+
+export function resolveStoredFunctionArgs(
+  plan: CompiledPlan,
+  lease: LeaseContext,
+  row: SnapshotRow
+): unknown[] {
+  if (!plan.argumentOrder || plan.argumentOrder.length === 0) {
+    throw new HandrailError("INVALID_REQUEST", "Stored function execution requires argumentOrder");
+  }
+  return plan.argumentOrder.map((token) => {
+    if (token === "$proposal_id") return lease.proposalId;
+    if (token === "$request_digest") return lease.requestDigest;
+    if (token === "$expected_version") return row.values.version ?? null;
+    if (token === "$executed_at") return lease.executedAtIso;
+    if (token in plan.selectorValues) return plan.selectorValues[token];
+    if (token in plan.updateValues) return plan.updateValues[token];
+    if (token in row.pkValues) return row.pkValues[token];
+    throw new HandrailError("INVALID_REQUEST", `Unknown stored function argument '${token}'`);
+  });
 }
 
 export function serializePk(row: Record<string, unknown>, primaryKey: string[]): string {

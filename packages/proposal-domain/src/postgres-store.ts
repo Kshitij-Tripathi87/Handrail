@@ -1,25 +1,44 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { canonicalizeJson, type EdgeTaskType, type ProposalState } from "@handrail/contracts";
+import {
+  canonicalizeJson,
+  type AgentRunLimits,
+  type AgentRunState,
+  type AgentRunUsage,
+  type EdgeTaskType,
+  type ProposalState,
+} from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
   hashAuditEvent,
   type ActionDefinitionRow,
-  AgentClientRow,
-  ApprovalDecisionRow,
-  AuditEventRow,
-  ChangeProposalRow,
-  ControlPlaneStore,
-  CreateProposalAtomicInput,
-  EnvironmentRow,
-  OutboxEventRow,
-  PolicyVersionRow,
-  ProposalSnapshotRow,
-  SigningKeyRow,
-  TransitionAtomicInput,
-  UserRow,
+  type AgentCheckpointRow,
+  type AgentClientRow,
+  type AgentRunRow,
+  type AgentStepRow,
+  type ApprovalDecisionRow,
+  type AuditEventRow,
+  type ChangeProposalRow,
+  type ControlPlaneStore,
+  type CreateProposalAtomicInput,
+  type CreateProposalAtomicResult,
+  type DelegationChainRow,
+  type EnvironmentRow,
+  type OutboxEventRow,
+  type PolicyVersionRow,
+  type ProposalSnapshotRow,
+  type RateLimitDecision,
+  type SigningKeyRow,
+  type TenantQuotaRow,
+  type TrajectoryRecordRow,
+  type TransitionAtomicInput,
+  type UserRow,
 } from "./store.js";
+
+function parseJsonField<T>(val: unknown): T {
+  return typeof val === "string" ? (JSON.parse(val) as T) : (val as T);
+}
 
 function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
   return {
@@ -38,9 +57,7 @@ function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
     decision_source: (r.decision_source as ChangeProposalRow["decision_source"]) ?? null,
     reconciliation_required: Boolean(r.reconciliation_required),
     reconciliation_attempts: Number(r.reconciliation_attempts),
-    parameters: typeof r.parameters_json === "string"
-      ? (JSON.parse(r.parameters_json) as Record<string, unknown>)
-      : (r.parameters_json as Record<string, unknown>),
+    parameters: parseJsonField<Record<string, unknown>>(r.parameters_json),
     request_digest: String(r.request_digest),
     preview_digest: r.preview_digest ? String(r.preview_digest) : null,
     target_set_digest: r.target_set_digest ? String(r.target_set_digest) : null,
@@ -54,13 +71,83 @@ function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
   };
 }
 
+function mapPgOutbox(r: Record<string, unknown>): OutboxEventRow {
+  return {
+    id: String(r.id),
+    tenant_id: String(r.tenant_id),
+    environment_id: String(r.environment_id),
+    proposal_id: String(r.proposal_id),
+    task_type: r.task_type as EdgeTaskType,
+    delivery_state: r.delivery_state as OutboxEventRow["delivery_state"],
+    lease_id: r.lease_id ? String(r.lease_id) : null,
+    lease_token: r.lease_token ? String(r.lease_token) : null,
+    epoch: Number(r.epoch),
+    lease_expires_at: r.lease_expires_at ? new Date(String(r.lease_expires_at)).toISOString() : null,
+    attempts: Number(r.attempts),
+    next_attempt_at: new Date(String(r.next_attempt_at)).toISOString(),
+    priority: r.priority !== undefined ? Number(r.priority) : 0,
+    dead_letter_reason: r.dead_letter_reason ? String(r.dead_letter_reason) : null,
+    last_error_code: r.last_error_code ? String(r.last_error_code) : null,
+    replayed_from_id: r.replayed_from_id ? String(r.replayed_from_id) : null,
+    created_at: new Date(String(r.created_at)).toISOString(),
+  };
+}
+
+function mapPgAgentRun(r: Record<string, unknown>): AgentRunRow {
+  return {
+    id: String(r.id),
+    tenant_id: String(r.tenant_id),
+    environment_id: String(r.environment_id),
+    agent_id: String(r.agent_id),
+    delegation_id: r.delegation_id ? String(r.delegation_id) : null,
+    status: r.status as AgentRunState,
+    objective: String(r.objective),
+    allowed_actions: parseJsonField<string[]>(r.allowed_actions_json),
+    limits: parseJsonField<AgentRunLimits>(r.limits_json),
+    usage: parseJsonField<AgentRunUsage>(r.usage_json),
+    current_step: Number(r.current_step),
+    cancel_requested: Boolean(r.cancel_requested),
+    last_error: r.last_error ? String(r.last_error) : null,
+    created_at: new Date(String(r.created_at)).toISOString(),
+    updated_at: new Date(String(r.updated_at)).toISOString(),
+    expires_at: new Date(String(r.expires_at)).toISOString(),
+  };
+}
+
+function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
+  return {
+    id: String(r.id),
+    tenant_id: String(r.tenant_id),
+    environment_id: String(r.environment_id),
+    root_agent_id: String(r.root_agent_id),
+    parent_delegation_id: r.parent_delegation_id ? String(r.parent_delegation_id) : null,
+    delegate_name: String(r.delegate_name),
+    key_id: String(r.key_id),
+    token_hash: String(r.token_hash),
+    depth: Number(r.depth),
+    max_depth: Number(r.max_depth),
+    scopes: parseJsonField<string[]>(r.scopes_json),
+    allowed_actions: parseJsonField<string[]>(r.allowed_actions_json),
+    max_calls: Number(r.max_calls),
+    used_calls: Number(r.used_calls),
+    expires_at: new Date(String(r.expires_at)).toISOString(),
+    revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+    created_at: new Date(String(r.created_at)).toISOString(),
+  };
+}
+
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   constructor(private readonly pool: Pool) {}
 
-  private async runInTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  /**
+   * Executes a transaction scoped strictly to `tenantId` via transaction-local
+   * `set_config('app.tenant_id', $1, true)` (PgBouncer transaction-pooling safe, ADR-010).
+   */
+  private async runInTenantTx<T>(tenantId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
       const res = await fn(client);
       await client.query("COMMIT");
       return res;
@@ -72,17 +159,31 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     }
   }
 
+  /**
+   * Serialized per-aggregate audit append using row-level lock on `evidence_heads` (Fixes D2).
+   * Lock Order Tier 5 (always acquired last inside any transaction).
+   */
   private async appendAudit(
     client: PoolClient,
     ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">
   ): Promise<void> {
-    const prevRes = await client.query<{ sequence: string; digest: string }>(
-      `SELECT sequence, digest FROM audit_events WHERE tenant_id = $1 AND aggregate_id = $2 ORDER BY sequence DESC LIMIT 1 FOR UPDATE`,
+    await client.query(
+      `INSERT INTO evidence_heads (tenant_id, aggregate_id, last_sequence, last_digest, updated_at)
+       VALUES ($1, $2, 0, NULL, $3)
+       ON CONFLICT (tenant_id, aggregate_id) DO NOTHING`,
+      [ev.tenant_id, ev.aggregate_id, ev.occurred_at]
+    );
+
+    const headRes = await client.query<{ last_sequence: string; last_digest: string | null }>(
+      `SELECT last_sequence, last_digest
+       FROM evidence_heads
+       WHERE tenant_id = $1 AND aggregate_id = $2
+       FOR UPDATE`,
       [ev.tenant_id, ev.aggregate_id]
     );
-    const prev = prevRes.rows[0];
-    const seq = prev ? Number(prev.sequence) + 1 : 1;
-    const prevHash = prev ? prev.digest : null;
+    const head = headRes.rows[0];
+    const seq = head ? Number(head.last_sequence) + 1 : 1;
+    const prevHash = head?.last_digest ?? null;
     const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, ev.occurred_at);
 
     await client.query(
@@ -103,12 +204,27 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         ev.occurred_at,
       ]
     );
+
+    await client.query(
+      `UPDATE evidence_heads
+       SET last_sequence = $1, last_digest = $2, updated_at = $3
+       WHERE tenant_id = $4 AND aggregate_id = $5`,
+      [seq, digest, ev.occurred_at, ev.tenant_id, ev.aggregate_id]
+    );
   }
 
-  async getSigningKeys(): Promise<SigningKeyRow[]> {
-    const res = await this.pool.query(
-      `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status != 'retired'`
-    );
+  private async notifyOutbox(client: PoolClient, tenantId: string, environmentId: string): Promise<void> {
+    await client.query(`SELECT pg_notify('handrail_outbox', $1)`, [
+      JSON.stringify({ tenant_id: tenantId, environment_id: environmentId }),
+    ]);
+  }
+
+  async getSigningKeys(includeRetired = false): Promise<SigningKeyRow[]> {
+    const res = includeRetired
+      ? await this.pool.query(`SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys`)
+      : await this.pool.query(
+          `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status != 'retired'`
+        );
     return res.rows.map((r) => ({
       kid: String(r.kid),
       public_key_pem: String(r.public_key_pem),
@@ -128,36 +244,40 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null> {
-    const res = await this.pool.query(`SELECT * FROM environments WHERE tenant_id = $1 AND name = $2`, [tenantId, name]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      name: String(r.name),
-      write_enabled: Boolean(r.write_enabled),
-      kill_switch_state: Boolean(r.kill_switch_state),
-      kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
-      updated_at: new Date(String(r.updated_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM environments WHERE tenant_id = $1 AND name = $2`, [tenantId, name]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        name: String(r.name),
+        write_enabled: Boolean(r.write_enabled),
+        kill_switch_state: Boolean(r.kill_switch_state),
+        kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      };
+    });
   }
 
   async getEnvironmentById(tenantId: string, environmentId: string): Promise<EnvironmentRow | null> {
-    const res = await this.pool.query(`SELECT * FROM environments WHERE tenant_id = $1 AND id = $2`, [
-      tenantId,
-      environmentId,
-    ]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      name: String(r.name),
-      write_enabled: Boolean(r.write_enabled),
-      kill_switch_state: Boolean(r.kill_switch_state),
-      kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
-      updated_at: new Date(String(r.updated_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM environments WHERE tenant_id = $1 AND id = $2`, [
+        tenantId,
+        environmentId,
+      ]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        name: String(r.name),
+        write_enabled: Boolean(r.write_enabled),
+        kill_switch_state: Boolean(r.kill_switch_state),
+        kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      };
+    });
   }
 
   async setKillSwitchAtomic(params: {
@@ -169,27 +289,20 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     actorRole: string;
     nowIso: string;
   }): Promise<string[]> {
-    return this.runInTx(async (client) => {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      // Lock Order Tier 2: environments
       await client.query(
         `UPDATE environments SET kill_switch_state = $1, kill_switch_reason = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5`,
         [params.active, params.reason, params.nowIso, params.tenantId, params.environmentId]
       );
 
-      await this.appendAudit(client, {
-        id: randomUUID(),
-        tenant_id: params.tenantId,
-        aggregate_id: params.environmentId,
-        event_type: params.active ? "environment.kill_switch_activated" : "environment.kill_switch_cleared",
-        actor_id: params.actorId,
-        actor_role: params.actorRole,
-        payload: { reason: params.reason, active: params.active },
-        occurred_at: params.nowIso,
-      });
-
       const cancelled: string[] = [];
       if (params.active) {
+        // Lock Order Tier 3: change_proposals (ordered deterministically by id)
         const queued = await client.query<{ id: string; revision: string }>(
-          `SELECT id, revision FROM change_proposals WHERE tenant_id = $1 AND environment_id = $2 AND status IN ('PENDING_REVIEW', 'APPROVED') FOR UPDATE`,
+          `SELECT id, revision FROM change_proposals
+           WHERE tenant_id = $1 AND environment_id = $2 AND status IN ('PENDING_REVIEW', 'APPROVED')
+           ORDER BY id ASC FOR UPDATE`,
           [params.tenantId, params.environmentId]
         );
         for (const p of queued.rows) {
@@ -198,10 +311,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              WHERE id = $2 AND tenant_id = $3 AND revision = $4`,
             [params.nowIso, p.id, params.tenantId, Number(p.revision)]
           );
+          // Lock Order Tier 4: outbox_events
           await client.query(
-            `UPDATE outbox_events SET delivery_state = 'dead_letter' WHERE tenant_id = $1 AND proposal_id = $2 AND delivery_state = 'pending'`,
+            `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'kill_switch_activated'
+             WHERE tenant_id = $1 AND proposal_id = $2 AND delivery_state = 'pending'`,
             [params.tenantId, p.id]
           );
+          // Lock Order Tier 5: evidence_heads -> audit_events
           await this.appendAudit(client, {
             id: randomUUID(),
             tenant_id: params.tenantId,
@@ -215,47 +331,63 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           cancelled.push(p.id);
         }
       }
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.environmentId,
+        event_type: params.active ? "environment.kill_switch_activated" : "environment.kill_switch_cleared",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { reason: params.reason, active: params.active },
+        occurred_at: params.nowIso,
+      });
+
       return cancelled;
     });
   }
 
   async getUserBySubject(tenantId: string, externalSubject: string): Promise<UserRow | null> {
-    const res = await this.pool.query(`SELECT * FROM users WHERE tenant_id = $1 AND external_subject = $2`, [
-      tenantId,
-      externalSubject,
-    ]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      external_subject: String(r.external_subject),
-      role: String(r.role),
-      status: r.status as "active" | "disabled",
-      mfa_verified: Boolean(r.mfa_verified),
-      password_hash: r.password_hash ? String(r.password_hash) : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM users WHERE tenant_id = $1 AND external_subject = $2`, [
+        tenantId,
+        externalSubject,
+      ]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        external_subject: String(r.external_subject),
+        role: String(r.role),
+        status: r.status as "active" | "disabled",
+        mfa_verified: Boolean(r.mfa_verified),
+        password_hash: r.password_hash ? String(r.password_hash) : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async getUserById(tenantId: string, userId: string): Promise<UserRow | null> {
-    const res = await this.pool.query(`SELECT * FROM users WHERE tenant_id = $1 AND id = $2`, [tenantId, userId]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      external_subject: String(r.external_subject),
-      role: String(r.role),
-      status: r.status as "active" | "disabled",
-      mfa_verified: Boolean(r.mfa_verified),
-      password_hash: r.password_hash ? String(r.password_hash) : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM users WHERE tenant_id = $1 AND id = $2`, [tenantId, userId]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        external_subject: String(r.external_subject),
+        role: String(r.role),
+        status: r.status as "active" | "disabled",
+        mfa_verified: Boolean(r.mfa_verified),
+        password_hash: r.password_hash ? String(r.password_hash) : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async findAgentByKeyId(keyId: string): Promise<AgentClientRow | null> {
-    const res = await this.pool.query(`SELECT * FROM agent_clients WHERE key_id = $1`, [keyId]);
+    const res = await this.pool.query(`SELECT * FROM handrail_lookup_agent_by_key_id($1)`, [keyId]);
     const r = res.rows[0];
     if (!r) return null;
     return {
@@ -266,7 +398,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       key_id: String(r.key_id),
       token_hash: String(r.token_hash),
       audience: String(r.audience),
-      scopes: r.scopes_json as string[],
+      scopes: parseJsonField<string[]>(r.scopes_json),
       expires_at: new Date(String(r.expires_at)).toISOString(),
       revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
       created_at: new Date(String(r.created_at)).toISOString(),
@@ -274,145 +406,175 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getAgentById(tenantId: string, agentId: string): Promise<AgentClientRow | null> {
-    const res = await this.pool.query(`SELECT * FROM agent_clients WHERE tenant_id = $1 AND id = $2`, [
-      tenantId,
-      agentId,
-    ]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      environment_id: String(r.environment_id),
-      client_id: String(r.client_id),
-      key_id: String(r.key_id),
-      token_hash: String(r.token_hash),
-      audience: String(r.audience),
-      scopes: r.scopes_json as string[],
-      expires_at: new Date(String(r.expires_at)).toISOString(),
-      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM agent_clients WHERE tenant_id = $1 AND id = $2`, [
+        tenantId,
+        agentId,
+      ]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        environment_id: String(r.environment_id),
+        client_id: String(r.client_id),
+        key_id: String(r.key_id),
+        token_hash: String(r.token_hash),
+        audience: String(r.audience),
+        scopes: parseJsonField<string[]>(r.scopes_json),
+        expires_at: new Date(String(r.expires_at)).toISOString(),
+        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async listAgents(tenantId: string): Promise<AgentClientRow[]> {
-    const res = await this.pool.query(`SELECT * FROM agent_clients WHERE tenant_id = $1 ORDER BY created_at DESC`, [
-      tenantId,
-    ]);
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      environment_id: String(r.environment_id),
-      client_id: String(r.client_id),
-      key_id: String(r.key_id),
-      token_hash: String(r.token_hash),
-      audience: String(r.audience),
-      scopes: r.scopes_json as string[],
-      expires_at: new Date(String(r.expires_at)).toISOString(),
-      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-    }));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM agent_clients WHERE tenant_id = $1 ORDER BY created_at DESC`, [
+        tenantId,
+      ]);
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        environment_id: String(r.environment_id),
+        client_id: String(r.client_id),
+        key_id: String(r.key_id),
+        token_hash: String(r.token_hash),
+        audience: String(r.audience),
+        scopes: parseJsonField<string[]>(r.scopes_json),
+        expires_at: new Date(String(r.expires_at)).toISOString(),
+        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async revokeAgent(tenantId: string, agentId: string, revokedAtIso: string): Promise<boolean> {
-    const res = await this.pool.query(`UPDATE agent_clients SET revoked_at = $1 WHERE tenant_id = $2 AND id = $3`, [
-      revokedAtIso,
-      tenantId,
-      agentId,
-    ]);
-    return (res.rowCount ?? 0) > 0;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`UPDATE agent_clients SET revoked_at = $1 WHERE tenant_id = $2 AND id = $3`, [
+        revokedAtIso,
+        tenantId,
+        agentId,
+      ]);
+      // Cascade revocation to any sub-agent delegations rooted at this agent
+      await client.query(
+        `UPDATE delegation_chains SET revoked_at = COALESCE(revoked_at, $1) WHERE tenant_id = $2 AND root_agent_id = $3`,
+        [revokedAtIso, tenantId, agentId]
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
   }
 
   async listActionDefinitions(tenantId: string): Promise<ActionDefinitionRow[]> {
-    const res = await this.pool.query(`SELECT * FROM action_definitions WHERE tenant_id = $1 AND enabled = true`, [
-      tenantId,
-    ]);
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      action_name: String(r.action_name),
-      version: Number(r.version),
-      definition: r.definition_json as ActionDefinition,
-      max_rows: Number(r.max_rows),
-      enabled: Boolean(r.enabled),
-      created_at: new Date(String(r.created_at)).toISOString(),
-    }));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM action_definitions WHERE tenant_id = $1 AND enabled = true`, [
+        tenantId,
+      ]);
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        action_name: String(r.action_name),
+        version: Number(r.version),
+        definition: parseJsonField<ActionDefinition>(r.definition_json),
+        max_rows: Number(r.max_rows),
+        enabled: Boolean(r.enabled),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async getActionDefinition(tenantId: string, actionName: string, version?: number): Promise<ActionDefinitionRow | null> {
-    const res =
-      version !== undefined
-        ? await this.pool.query(
-            `SELECT * FROM action_definitions WHERE tenant_id = $1 AND action_name = $2 AND version = $3`,
-            [tenantId, actionName, version]
-          )
-        : await this.pool.query(
-            `SELECT * FROM action_definitions WHERE tenant_id = $1 AND action_name = $2 AND enabled = true ORDER BY version DESC LIMIT 1`,
-            [tenantId, actionName]
-          );
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      action_name: String(r.action_name),
-      version: Number(r.version),
-      definition: r.definition_json as ActionDefinition,
-      max_rows: Number(r.max_rows),
-      enabled: Boolean(r.enabled),
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res =
+        version !== undefined
+          ? await client.query(
+              `SELECT * FROM action_definitions WHERE tenant_id = $1 AND action_name = $2 AND version = $3`,
+              [tenantId, actionName, version]
+            )
+          : await client.query(
+              `SELECT * FROM action_definitions WHERE tenant_id = $1 AND action_name = $2 AND enabled = true ORDER BY version DESC LIMIT 1`,
+              [tenantId, actionName]
+            );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        action_name: String(r.action_name),
+        version: Number(r.version),
+        definition: parseJsonField<ActionDefinition>(r.definition_json),
+        max_rows: Number(r.max_rows),
+        enabled: Boolean(r.enabled),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async upsertActionDefinition(row: ActionDefinitionRow): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO action_definitions (id, tenant_id, action_name, version, definition_json, max_rows, enabled, created_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
-       ON CONFLICT (tenant_id, action_name, version) DO UPDATE SET definition_json = EXCLUDED.definition_json, max_rows = EXCLUDED.max_rows, enabled = EXCLUDED.enabled`,
-      [row.id, row.tenant_id, row.action_name, row.version, canonicalizeJson(row.definition), row.max_rows, row.enabled, row.created_at]
-    );
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO action_definitions (id, tenant_id, action_name, version, definition_json, max_rows, enabled, created_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+         ON CONFLICT (tenant_id, action_name, version) DO UPDATE SET definition_json = EXCLUDED.definition_json, max_rows = EXCLUDED.max_rows, enabled = EXCLUDED.enabled`,
+        [
+          row.id,
+          row.tenant_id,
+          row.action_name,
+          row.version,
+          canonicalizeJson(row.definition),
+          row.max_rows,
+          row.enabled,
+          row.created_at,
+        ]
+      );
+    });
   }
 
   async getActivePolicyVersion(tenantId: string, environmentId: string): Promise<PolicyVersionRow | null> {
-    const res = await this.pool.query(
-      `SELECT * FROM policy_versions WHERE tenant_id = $1 AND environment_id = $2 ORDER BY version DESC LIMIT 1`,
-      [tenantId, environmentId]
-    );
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      environment_id: String(r.environment_id),
-      version: Number(r.version),
-      digest: String(r.digest),
-      rules: r.rules_json as PolicyRuleSetV2,
-      signature: String(r.signature),
-      kid: String(r.kid),
-      valid_until: new Date(String(r.valid_until)).toISOString(),
-      published_by: String(r.published_by),
-      published_at: new Date(String(r.published_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM policy_versions WHERE tenant_id = $1 AND environment_id = $2 ORDER BY version DESC LIMIT 1`,
+        [tenantId, environmentId]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        environment_id: String(r.environment_id),
+        version: Number(r.version),
+        digest: String(r.digest),
+        rules: parseJsonField<PolicyRuleSetV2>(r.rules_json),
+        signature: String(r.signature),
+        kid: String(r.kid),
+        valid_until: new Date(String(r.valid_until)).toISOString(),
+        published_by: String(r.published_by),
+        published_at: new Date(String(r.published_at)).toISOString(),
+      };
+    });
   }
 
   async listPolicyVersions(tenantId: string, environmentId: string): Promise<PolicyVersionRow[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM policy_versions WHERE tenant_id = $1 AND environment_id = $2 ORDER BY version DESC`,
-      [tenantId, environmentId]
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      environment_id: String(r.environment_id),
-      version: Number(r.version),
-      digest: String(r.digest),
-      rules: r.rules_json as PolicyRuleSetV2,
-      signature: String(r.signature),
-      kid: String(r.kid),
-      valid_until: new Date(String(r.valid_until)).toISOString(),
-      published_by: String(r.published_by),
-      published_at: new Date(String(r.published_at)).toISOString(),
-    }));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM policy_versions WHERE tenant_id = $1 AND environment_id = $2 ORDER BY version DESC`,
+        [tenantId, environmentId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        environment_id: String(r.environment_id),
+        version: Number(r.version),
+        digest: String(r.digest),
+        rules: parseJsonField<PolicyRuleSetV2>(r.rules_json),
+        signature: String(r.signature),
+        kid: String(r.kid),
+        valid_until: new Date(String(r.valid_until)).toISOString(),
+        published_by: String(r.published_by),
+        published_at: new Date(String(r.published_at)).toISOString(),
+      }));
+    });
   }
 
   async publishPolicyAtomic(params: {
@@ -421,29 +583,38 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     actorRole: string;
     nowIso: string;
   }): Promise<{ invalidatedProposalIds: string[] }> {
-    return this.runInTx(async (client) => {
+    return this.runInTenantTx(params.policy.tenant_id, async (client) => {
       const p = params.policy;
+      // Lock Order Tier 2: environments
+      await client.query(`SELECT id FROM environments WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [
+        p.tenant_id,
+        p.environment_id,
+      ]);
+
       await client.query(
         `INSERT INTO policy_versions (
           id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at
         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
-        [p.id, p.tenant_id, p.environment_id, p.version, p.digest, canonicalizeJson(p.rules), p.signature, p.kid, p.valid_until, p.published_by, p.published_at]
+        [
+          p.id,
+          p.tenant_id,
+          p.environment_id,
+          p.version,
+          p.digest,
+          canonicalizeJson(p.rules),
+          p.signature,
+          p.kid,
+          p.valid_until,
+          p.published_by,
+          p.published_at,
+        ]
       );
 
-      await this.appendAudit(client, {
-        id: randomUUID(),
-        tenant_id: p.tenant_id,
-        aggregate_id: p.environment_id,
-        event_type: "policy.published",
-        actor_id: params.actorId,
-        actor_role: params.actorRole,
-        payload: { policy_id: p.id, version: p.version, digest: p.digest },
-        occurred_at: params.nowIso,
-      });
-
+      // Lock Order Tier 3: change_proposals
       const open = await client.query<{ id: string; revision: string; policy_version: string }>(
         `SELECT id, revision, policy_version FROM change_proposals
-         WHERE tenant_id = $1 AND environment_id = $2 AND status IN ('PENDING_REVIEW', 'APPROVED') AND policy_version < $3 FOR UPDATE`,
+         WHERE tenant_id = $1 AND environment_id = $2 AND status IN ('PENDING_REVIEW', 'APPROVED') AND policy_version < $3
+         ORDER BY id ASC FOR UPDATE`,
         [p.tenant_id, p.environment_id, p.version]
       );
 
@@ -467,6 +638,17 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         invalidatedProposalIds.push(prop.id);
       }
 
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: p.tenant_id,
+        aggregate_id: p.environment_id,
+        event_type: "policy.published",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { policy_id: p.id, version: p.version, digest: p.digest },
+        occurred_at: params.nowIso,
+      });
+
       return { invalidatedProposalIds };
     });
   }
@@ -477,17 +659,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     actionScope: string,
     keyHash: string
   ): Promise<{ request_fingerprint: string; proposal_id: string } | null> {
-    const res = await this.pool.query<{ request_fingerprint: string; proposal_id: string }>(
-      `SELECT request_fingerprint, proposal_id FROM idempotency_records
-       WHERE tenant_id = $1 AND agent_id = $2 AND action_scope = $3 AND key_hash = $4`,
-      [tenantId, agentId, actionScope, keyHash]
-    );
-    return res.rows[0] ?? null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ request_fingerprint: string; proposal_id: string }>(
+        `SELECT request_fingerprint, proposal_id FROM idempotency_records
+         WHERE tenant_id = $1 AND agent_id = $2 AND action_scope = $3 AND key_hash = $4`,
+        [tenantId, agentId, actionScope, keyHash]
+      );
+      return res.rows[0] ?? null;
+    });
   }
 
-  async createProposalAtomic(input: CreateProposalAtomicInput): Promise<void> {
-    await this.runInTx(async (client) => {
-      const pr = input.proposal;
+  /**
+   * Fixes D1: Atomic savepoint-backed idempotency insert inside the transaction.
+   * Zero 23505 exceptions or 500s under 100-way concurrent identical/conflicting submissions.
+   */
+  async createProposalAtomic(input: CreateProposalAtomicInput): Promise<CreateProposalAtomicResult> {
+    const pr = input.proposal;
+    return this.runInTenantTx(pr.tenant_id, async (client) => {
+      // Lock Order Tier 2: environments shared check
+      await client.query(`SELECT id FROM environments WHERE tenant_id = $1 AND id = $2 FOR SHARE`, [
+        pr.tenant_id,
+        pr.environment_id,
+      ]);
+
+      await client.query("SAVEPOINT sp_create_proposal");
       await client.query(
         `INSERT INTO change_proposals (
           id, tenant_id, environment_id, agent_id, action_name, action_version,
@@ -526,89 +721,129 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         ]
       );
 
-      await client.query(
+      const idemRes = await client.query(
         `INSERT INTO idempotency_records (id, tenant_id, agent_id, action_scope, key_hash, request_fingerprint, proposal_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [input.idempotencyId, pr.tenant_id, pr.agent_id, input.actionScope, pr.idempotency_key_hash, pr.request_digest, pr.id, pr.created_at]
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (tenant_id, agent_id, action_scope, key_hash) DO NOTHING
+         RETURNING id`,
+        [
+          input.idempotencyId,
+          pr.tenant_id,
+          pr.agent_id,
+          input.actionScope,
+          pr.idempotency_key_hash,
+          pr.request_digest,
+          pr.id,
+          pr.created_at,
+        ]
       );
 
-      await this.appendAudit(client, input.initialEvent);
+      if ((idemRes.rowCount ?? 0) === 0) {
+        // Concurrent request won the unique idempotency constraint: rollback proposal insert cleanly
+        await client.query("ROLLBACK TO SAVEPOINT sp_create_proposal");
+        await client.query("RELEASE SAVEPOINT sp_create_proposal");
+        const existingRes = await client.query<{ request_fingerprint: string; proposal_id: string }>(
+          `SELECT request_fingerprint, proposal_id FROM idempotency_records
+           WHERE tenant_id = $1 AND agent_id = $2 AND action_scope = $3 AND key_hash = $4`,
+          [pr.tenant_id, pr.agent_id, input.actionScope, pr.idempotency_key_hash]
+        );
+        const row = existingRes.rows[0];
+        return {
+          created: false,
+          existingProposalId: row?.proposal_id,
+          existingFingerprint: row?.request_fingerprint,
+        };
+      }
+
+      await client.query("RELEASE SAVEPOINT sp_create_proposal");
 
       if (input.outboxTask) {
         const ob = input.outboxTask;
         await client.query(
           `INSERT INTO outbox_events (
-            id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
-          ) VALUES ($1, $2, $3, $4, $5, 'pending', NULL, 0, NULL, 0, $6, $7)`,
-          [ob.id, ob.tenant_id, ob.environment_id, ob.proposal_id, ob.task_type, ob.next_attempt_at, ob.created_at]
+            id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token, epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
+          ) VALUES ($1, $2, $3, $4, $5, 'pending', NULL, NULL, 0, NULL, 0, $6, $7, $8)`,
+          [ob.id, ob.tenant_id, ob.environment_id, ob.proposal_id, ob.task_type, ob.next_attempt_at, ob.priority ?? 0, ob.created_at]
         );
+        await this.notifyOutbox(client, ob.tenant_id, ob.environment_id);
       }
+
+      await this.appendAudit(client, input.initialEvent);
+      return { created: true };
     });
   }
 
   async getProposal(tenantId: string, proposalId: string): Promise<ChangeProposalRow | null> {
-    const res = await this.pool.query(`SELECT * FROM change_proposals WHERE id = $1 AND tenant_id = $2`, [
-      proposalId,
-      tenantId,
-    ]);
-    return res.rows[0] ? mapPgProposal(res.rows[0]) : null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM change_proposals WHERE id = $1 AND tenant_id = $2`, [
+        proposalId,
+        tenantId,
+      ]);
+      return res.rows[0] ? mapPgProposal(res.rows[0]) : null;
+    });
   }
 
   async listProposals(tenantId: string, statusFilter?: ProposalState): Promise<ChangeProposalRow[]> {
-    const res = statusFilter
-      ? await this.pool.query(`SELECT * FROM change_proposals WHERE tenant_id = $1 AND status = $2 ORDER BY created_at DESC`, [
-          tenantId,
-          statusFilter,
-        ])
-      : await this.pool.query(`SELECT * FROM change_proposals WHERE tenant_id = $1 ORDER BY created_at DESC`, [
-          tenantId,
-        ]);
-    return res.rows.map(mapPgProposal);
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = statusFilter
+        ? await client.query(
+            `SELECT * FROM change_proposals WHERE tenant_id = $1 AND status = $2 ORDER BY created_at DESC`,
+            [tenantId, statusFilter]
+          )
+        : await client.query(`SELECT * FROM change_proposals WHERE tenant_id = $1 ORDER BY created_at DESC`, [
+            tenantId,
+          ]);
+      return res.rows.map(mapPgProposal);
+    });
   }
 
   async getSnapshot(tenantId: string, proposalId: string): Promise<ProposalSnapshotRow | null> {
-    const res = await this.pool.query(
-      `SELECT * FROM proposal_row_snapshots WHERE tenant_id = $1 AND proposal_id = $2`,
-      [tenantId, proposalId]
-    );
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      proposal_id: String(r.proposal_id),
-      row_count: Number(r.row_count),
-      pk_set_digest: String(r.pk_set_digest),
-      redacted_diff: r.redacted_diff_json as ProposalSnapshotRow["redacted_diff"],
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM proposal_row_snapshots WHERE tenant_id = $1 AND proposal_id = $2`,
+        [tenantId, proposalId]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        row_count: Number(r.row_count),
+        pk_set_digest: String(r.pk_set_digest),
+        redacted_diff: parseJsonField<ProposalSnapshotRow["redacted_diff"]>(r.redacted_diff_json),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async getLatestApproval(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow | null> {
-    const res = await this.pool.query(
-      `SELECT * FROM approval_decisions WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at DESC LIMIT 1`,
-      [tenantId, proposalId]
-    );
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      proposal_id: String(r.proposal_id),
-      decision: r.decision as "approved" | "rejected",
-      reviewer_id: String(r.reviewer_id),
-      exact_preview_digest: String(r.exact_preview_digest),
-      policy_version: Number(r.policy_version),
-      artifact_json: r.artifact_json as Record<string, unknown> | null,
-      reason: String(r.reason),
-      consumed_at: r.consumed_at ? new Date(String(r.consumed_at)).toISOString() : null,
-      expires_at: new Date(String(r.expires_at)).toISOString(),
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM approval_decisions WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, proposalId]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        decision: r.decision as "approved" | "rejected",
+        reviewer_id: String(r.reviewer_id),
+        exact_preview_digest: String(r.exact_preview_digest),
+        policy_version: Number(r.policy_version),
+        artifact_json: r.artifact_json ? parseJsonField<Record<string, unknown>>(r.artifact_json) : null,
+        reason: String(r.reason),
+        consumed_at: r.consumed_at ? new Date(String(r.consumed_at)).toISOString() : null,
+        expires_at: new Date(String(r.expires_at)).toISOString(),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
   }
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
-    return this.runInTx(async (client) => {
+    return this.runInTenantTx(input.tenantId, async (client) => {
       const sets: string[] = ["status = $1", "revision = revision + 1", "updated_at = $2"];
       const params: unknown[] = [input.nextStatus, input.updatedAt];
 
@@ -680,7 +915,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           `INSERT INTO execution_records (
             id, tenant_id, proposal_id, lease_id, epoch, status, receipt_id, affected_row_count, effect_digest, error_code, created_at
           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-          [ex.id, ex.tenant_id, ex.proposal_id, ex.lease_id, ex.epoch, ex.status, ex.receipt_id, ex.affected_row_count, ex.effect_digest, ex.error_code, ex.created_at]
+          [
+            ex.id,
+            ex.tenant_id,
+            ex.proposal_id,
+            ex.lease_id,
+            ex.epoch,
+            ex.status,
+            ex.receipt_id,
+            ex.affected_row_count,
+            ex.effect_digest,
+            ex.error_code,
+            ex.created_at,
+          ]
         );
       }
 
@@ -690,7 +937,36 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           `INSERT INTO compensation_records (
             id, tenant_id, proposal_id, status, changed_columns_json, undo_digest, blocked_reason, actor_id, created_at
           ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9)`,
-          [cm.id, cm.tenant_id, cm.proposal_id, cm.status, canonicalizeJson(cm.changed_columns), cm.undo_digest, cm.blocked_reason, cm.actor_id, cm.created_at]
+          [
+            cm.id,
+            cm.tenant_id,
+            cm.proposal_id,
+            cm.status,
+            canonicalizeJson(cm.changed_columns),
+            cm.undo_digest,
+            cm.blocked_reason,
+            cm.actor_id,
+            cm.created_at,
+          ]
+        );
+      }
+
+      if (input.attemptUpdate) {
+        const au = input.attemptUpdate;
+        await client.query(
+          `UPDATE execution_attempts
+           SET status = $1, verification_status = $2, target_receipt_digest = COALESCE($3, target_receipt_digest),
+               error_code = $4, finished_at = $5
+           WHERE tenant_id = $6 AND lease_id = $7`,
+          [
+            au.status,
+            au.verificationStatus,
+            au.targetReceiptDigest ?? null,
+            au.errorCode ?? null,
+            au.finishedAt ?? input.updatedAt,
+            input.tenantId,
+            au.leaseId,
+          ]
         );
       }
 
@@ -705,10 +981,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         const ob = input.outboxTask;
         await client.query(
           `INSERT INTO outbox_events (
-            id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
-          ) VALUES ($1, $2, $3, $4, $5, 'pending', NULL, 0, NULL, 0, $6, $7)`,
-          [ob.id, ob.tenant_id, ob.environment_id, ob.proposal_id, ob.task_type, ob.next_attempt_at, ob.created_at]
+            id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token, epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
+          ) VALUES ($1, $2, $3, $4, $5, 'pending', NULL, NULL, 0, NULL, 0, $6, $7, $8)`,
+          [ob.id, ob.tenant_id, ob.environment_id, ob.proposal_id, ob.task_type, ob.next_attempt_at, ob.priority ?? 0, ob.created_at]
         );
+        await this.notifyOutbox(client, ob.tenant_id, ob.environment_id);
       }
 
       await this.appendAudit(client, input.event);
@@ -717,57 +994,228 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getAuditEvents(tenantId: string, aggregateId?: string): Promise<AuditEventRow[]> {
-    const res = aggregateId
-      ? await this.pool.query(
-          `SELECT * FROM audit_events WHERE tenant_id = $1 AND aggregate_id = $2 ORDER BY sequence ASC`,
-          [tenantId, aggregateId]
-        )
-      : await this.pool.query(
-          `SELECT * FROM audit_events WHERE tenant_id = $1 ORDER BY occurred_at ASC, sequence ASC`,
-          [tenantId]
-        );
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = aggregateId
+        ? await client.query(
+            `SELECT * FROM audit_events WHERE tenant_id = $1 AND aggregate_id = $2 ORDER BY sequence ASC`,
+            [tenantId, aggregateId]
+          )
+        : await client.query(
+            `SELECT * FROM audit_events WHERE tenant_id = $1 ORDER BY occurred_at ASC, sequence ASC`,
+            [tenantId]
+          );
 
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      aggregate_id: String(r.aggregate_id),
-      sequence: Number(r.sequence),
-      event_type: String(r.event_type),
-      actor_id: String(r.actor_id),
-      actor_role: String(r.actor_role),
-      payload: r.payload_json as Record<string, unknown>,
-      prev_hash: r.prev_hash ? String(r.prev_hash) : null,
-      digest: String(r.digest),
-      occurred_at: new Date(String(r.occurred_at)).toISOString(),
-    }));
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        aggregate_id: String(r.aggregate_id),
+        sequence: Number(r.sequence),
+        event_type: String(r.event_type),
+        actor_id: String(r.actor_id),
+        actor_role: String(r.actor_role),
+        payload: parseJsonField<Record<string, unknown>>(r.payload_json),
+        prev_hash: r.prev_hash ? String(r.prev_hash) : null,
+        digest: String(r.digest),
+        occurred_at: new Date(String(r.occurred_at)).toISOString(),
+      }));
+    });
+  }
+
+  async getAuditEventsPage(
+    tenantId: string,
+    aggregateId: string,
+    cursor = 0,
+    limit = 100
+  ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM audit_events
+         WHERE tenant_id = $1 AND aggregate_id = $2 AND sequence > $3
+         ORDER BY sequence ASC
+         LIMIT $4`,
+        [tenantId, aggregateId, cursor, safeLimit + 1]
+      );
+      const hasMore = res.rows.length > safeLimit;
+      const slice = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
+      const events = slice.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        aggregate_id: String(r.aggregate_id),
+        sequence: Number(r.sequence),
+        event_type: String(r.event_type),
+        actor_id: String(r.actor_id),
+        actor_role: String(r.actor_role),
+        payload: parseJsonField<Record<string, unknown>>(r.payload_json),
+        prev_hash: r.prev_hash ? String(r.prev_hash) : null,
+        digest: String(r.digest),
+        occurred_at: new Date(String(r.occurred_at)).toISOString(),
+      }));
+      const nextCursor = hasMore && events.length > 0 ? events[events.length - 1].sequence : null;
+      return { events, nextCursor };
+    });
   }
 
   async getAllTenantAuditEvents(tenantId: string): Promise<AuditEventRow[]> {
     return this.getAuditEvents(tenantId);
   }
 
+  async consumeRateLimit(params: {
+    tenantId: string;
+    bucketKey: string;
+    capacity: number;
+    refillPerSecond: number;
+    cost?: number;
+    nowMs: number;
+  }): Promise<RateLimitDecision> {
+    const cost = params.cost ?? 1;
+    const nowIso = new Date(params.nowMs).toISOString();
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      // Lock Order Tier 1: rate_limit_buckets
+      await client.query(
+        `INSERT INTO rate_limit_buckets (bucket_key, tenant_id, tokens, last_refill_ms, updated_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (bucket_key) DO NOTHING`,
+        [params.bucketKey, params.tenantId, params.capacity, params.nowMs, nowIso]
+      );
+      const res = await client.query<{ tokens: number; last_refill_ms: string }>(
+        `SELECT tokens, last_refill_ms FROM rate_limit_buckets WHERE bucket_key = $1 FOR UPDATE`,
+        [params.bucketKey]
+      );
+      const row = res.rows[0];
+      const elapsedSec = Math.max(0, (params.nowMs - Number(row.last_refill_ms)) / 1000);
+      const refilled = Math.min(params.capacity, Number(row.tokens) + elapsedSec * params.refillPerSecond);
+      if (refilled >= cost) {
+        const remaining = refilled - cost;
+        await client.query(
+          `UPDATE rate_limit_buckets SET tokens = $1, last_refill_ms = $2, updated_at = $3 WHERE bucket_key = $4`,
+          [remaining, params.nowMs, nowIso, params.bucketKey]
+        );
+        return { allowed: true, remaining, retryAfterMs: 0 };
+      }
+      const deficit = cost - refilled;
+      const retryAfterMs =
+        params.refillPerSecond > 0 ? Math.max(100, Math.ceil((deficit / params.refillPerSecond) * 1000)) : 1000;
+      await client.query(
+        `UPDATE rate_limit_buckets SET tokens = $1, last_refill_ms = $2, updated_at = $3 WHERE bucket_key = $4`,
+        [refilled, params.nowMs, nowIso, params.bucketKey]
+      );
+      return { allowed: false, remaining: refilled, retryAfterMs };
+    });
+  }
+
+  async getTenantQuota(tenantId: string): Promise<TenantQuotaRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM tenant_quotas WHERE tenant_id = $1`, [tenantId]);
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        tenant_id: String(r.tenant_id),
+        max_inflight_proposals: Number(r.max_inflight_proposals),
+        max_pending_outbox: Number(r.max_pending_outbox),
+        max_concurrent_runs: Number(r.max_concurrent_runs),
+        max_rpm: Number(r.max_rpm),
+        max_burst: Number(r.max_burst),
+        max_daily_ai_cost_micros: Number(r.max_daily_ai_cost_micros),
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      };
+    });
+  }
+
+  async upsertTenantQuota(row: TenantQuotaRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO tenant_quotas (
+          tenant_id, max_inflight_proposals, max_pending_outbox, max_concurrent_runs, max_rpm, max_burst, max_daily_ai_cost_micros, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        ON CONFLICT (tenant_id) DO UPDATE SET
+          max_inflight_proposals = EXCLUDED.max_inflight_proposals,
+          max_pending_outbox = EXCLUDED.max_pending_outbox,
+          max_concurrent_runs = EXCLUDED.max_concurrent_runs,
+          max_rpm = EXCLUDED.max_rpm,
+          max_burst = EXCLUDED.max_burst,
+          max_daily_ai_cost_micros = EXCLUDED.max_daily_ai_cost_micros,
+          updated_at = EXCLUDED.updated_at`,
+        [
+          row.tenant_id,
+          row.max_inflight_proposals,
+          row.max_pending_outbox,
+          row.max_concurrent_runs,
+          row.max_rpm,
+          row.max_burst,
+          row.max_daily_ai_cost_micros,
+          row.updated_at,
+        ]
+      );
+    });
+  }
+
+  async countTenantActiveWork(tenantId: string): Promise<{
+    inflightProposals: number;
+    pendingOutbox: number;
+    activeRuns: number;
+  }> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const pRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM change_proposals WHERE tenant_id = $1 AND status IN ('PROPOSED', 'PENDING_REVIEW', 'APPROVED', 'APPLYING', 'UNDO_PENDING')`,
+        [tenantId]
+      );
+      const oRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM outbox_events WHERE tenant_id = $1 AND delivery_state IN ('pending', 'leased')`,
+        [tenantId]
+      );
+      const rRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*) AS cnt FROM agent_runs WHERE tenant_id = $1 AND status IN ('queued', 'running', 'waiting_approval', 'paused', 'cancelling')`,
+        [tenantId]
+      );
+      return {
+        inflightProposals: Number(pRes.rows[0]?.cnt ?? 0),
+        pendingOutbox: Number(oRes.rows[0]?.cnt ?? 0),
+        activeRuns: Number(rRes.rows[0]?.cnt ?? 0),
+      };
+    });
+  }
+
   async claimOutboxWork(params: {
     tenantId: string;
     environmentId: string;
+    edgeId?: string;
     leaseId: string;
+    leaseToken?: string;
     leaseExpiresAtIso: string;
     nowIso: string;
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null> {
-    return this.runInTx(async (client) => {
+    const leaseToken = params.leaseToken ?? randomBytes(16).toString("base64url");
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      // Lock Order Tier 2: environments shared lock (prevents concurrent kill-switch/shadow race)
+      const envRes = await client.query<{ write_enabled: boolean; kill_switch_state: boolean }>(
+        `SELECT write_enabled, kill_switch_state FROM environments WHERE tenant_id = $1 AND id = $2 FOR SHARE`,
+        [params.tenantId, params.environmentId]
+      );
+      const env = envRes.rows[0];
+      if (!env || env.kill_switch_state) return null;
+
+      // Lock Order Tier 4: outbox_events SKIP LOCKED (queue claiming only, ADR-009)
       const claimRes = await client.query(
         `UPDATE outbox_events
-         SET delivery_state = 'leased', lease_id = $1, epoch = epoch + 1, lease_expires_at = $2, attempts = attempts + 1
+         SET delivery_state = 'leased', lease_id = $1, lease_token = $2, epoch = epoch + 1, lease_expires_at = $3, attempts = attempts + 1
          WHERE id = (
            SELECT o.id FROM outbox_events o
-           JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
-           WHERE o.tenant_id = $3 AND o.environment_id = $4 AND o.delivery_state = 'pending' AND o.next_attempt_at <= $5
-             AND e.kill_switch_state = FALSE
-             AND (e.write_enabled = TRUE OR o.task_type = 'PREVIEW')
-           ORDER BY o.created_at ASC LIMIT 1
-           FOR UPDATE OF o, e SKIP LOCKED
+           WHERE o.tenant_id = $4 AND o.environment_id = $5 AND o.delivery_state = 'pending' AND o.next_attempt_at <= $6
+             AND ($7::boolean = TRUE OR o.task_type = 'PREVIEW')
+           ORDER BY o.priority DESC, o.created_at ASC LIMIT 1
+           FOR UPDATE OF o SKIP LOCKED
          )
          RETURNING *`,
-        [params.leaseId, params.leaseExpiresAtIso, params.tenantId, params.environmentId, params.nowIso]
+        [
+          params.leaseId,
+          leaseToken,
+          params.leaseExpiresAtIso,
+          params.tenantId,
+          params.environmentId,
+          params.nowIso,
+          env.write_enabled,
+        ]
       );
       const obRow = claimRes.rows[0];
       if (!obRow) return null;
@@ -793,7 +1241,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             reviewer_id: String(appRow.reviewer_id),
             exact_preview_digest: String(appRow.exact_preview_digest),
             policy_version: Number(appRow.policy_version),
-            artifact_json: appRow.artifact_json as Record<string, unknown> | null,
+            artifact_json: appRow.artifact_json ? parseJsonField<Record<string, unknown>>(appRow.artifact_json) : null,
             reason: String(appRow.reason),
             consumed_at: appRow.consumed_at ? new Date(String(appRow.consumed_at)).toISOString() : null,
             expires_at: new Date(String(appRow.expires_at)).toISOString(),
@@ -801,46 +1249,150 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           }
         : null;
 
-      const outbox: OutboxEventRow = {
-        id: String(obRow.id),
-        tenant_id: String(obRow.tenant_id),
-        environment_id: String(obRow.environment_id),
-        proposal_id: String(obRow.proposal_id),
-        task_type: obRow.task_type as EdgeTaskType,
-        delivery_state: "leased",
-        lease_id: params.leaseId,
-        epoch: Number(obRow.epoch),
-        lease_expires_at: params.leaseExpiresAtIso,
-        attempts: Number(obRow.attempts),
-        next_attempt_at: new Date(String(obRow.next_attempt_at)).toISOString(),
-        created_at: new Date(String(obRow.created_at)).toISOString(),
-      };
+      // Record execution attempt (Machine #3 + #4 separation, ADR-011)
+      await client.query(
+        `INSERT INTO execution_attempts (
+          id, tenant_id, proposal_id, outbox_id, edge_id, lease_id, lease_token, lease_epoch,
+          status, verification_status, target_receipt_digest, error_code, started_at, finished_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'leased','attempted',NULL,NULL,$9,NULL)`,
+        [
+          randomUUID(),
+          params.tenantId,
+          proposal.id,
+          String(obRow.id),
+          params.edgeId ?? "edge-unknown",
+          params.leaseId,
+          leaseToken,
+          Number(obRow.epoch),
+          params.nowIso,
+        ]
+      );
 
-      return { outbox, proposal, approval };
+      return { outbox: mapPgOutbox(obRow), proposal, approval };
     });
   }
 
   async getOutboxByLease(tenantId: string, leaseId: string): Promise<OutboxEventRow | null> {
-    const res = await this.pool.query(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND lease_id = $2`, [
-      tenantId,
-      leaseId,
-    ]);
-    const r = res.rows[0];
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      environment_id: String(r.environment_id),
-      proposal_id: String(r.proposal_id),
-      task_type: r.task_type as EdgeTaskType,
-      delivery_state: r.delivery_state as OutboxEventRow["delivery_state"],
-      lease_id: r.lease_id ? String(r.lease_id) : null,
-      epoch: Number(r.epoch),
-      lease_expires_at: r.lease_expires_at ? new Date(String(r.lease_expires_at)).toISOString() : null,
-      attempts: Number(r.attempts),
-      next_attempt_at: new Date(String(r.next_attempt_at)).toISOString(),
-      created_at: new Date(String(r.created_at)).toISOString(),
-    };
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND lease_id = $2`, [
+        tenantId,
+        leaseId,
+      ]);
+      return res.rows[0] ? mapPgOutbox(res.rows[0]) : null;
+    });
+  }
+
+  async heartbeatOutboxLease(params: {
+    tenantId: string;
+    leaseId: string;
+    leaseToken: string;
+    epoch: number;
+    stage: string;
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<{ ok: boolean; reason?: string; leaseExpiresAt?: string }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT id, delivery_state, lease_token, epoch, lease_expires_at
+         FROM outbox_events
+         WHERE tenant_id = $1 AND lease_id = $2
+         FOR UPDATE`,
+        [params.tenantId, params.leaseId]
+      );
+      const row = res.rows[0];
+      if (!row) return { ok: false, reason: "unknown_lease" };
+      if (row.delivery_state !== "leased") return { ok: false, reason: "lease_not_active" };
+      if (row.lease_token && String(row.lease_token) !== params.leaseToken) {
+        return { ok: false, reason: "lease_token_mismatch" };
+      }
+      if (Number(row.epoch) !== params.epoch) {
+        return { ok: false, reason: "stale_epoch" };
+      }
+      if (row.lease_expires_at && new Date(String(row.lease_expires_at)) <= new Date(params.nowIso)) {
+        return { ok: false, reason: "lease_expired" };
+      }
+
+      await client.query(
+        `UPDATE outbox_events SET lease_expires_at = $1 WHERE tenant_id = $2 AND id = $3`,
+        [params.leaseExpiresAtIso, params.tenantId, row.id]
+      );
+      await client.query(
+        `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = $1 AND lease_id = $2 AND status = 'leased'`,
+        [params.tenantId, params.leaseId]
+      );
+      return { ok: true, leaseExpiresAt: params.leaseExpiresAtIso };
+    });
+  }
+
+  async listDeadLetterOutbox(tenantId: string, limit = 100): Promise<OutboxEventRow[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM outbox_events WHERE tenant_id = $1 AND delivery_state = 'dead_letter' ORDER BY created_at DESC LIMIT $2`,
+        [tenantId, safeLimit]
+      );
+      return res.rows.map(mapPgOutbox);
+    });
+  }
+
+  async replayDeadLetterOutbox(params: {
+    tenantId: string;
+    outboxId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<OutboxEventRow | null> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [params.tenantId, params.outboxId]
+      );
+      const row = existing.rows[0];
+      if (!row || row.delivery_state !== "dead_letter") return null;
+
+      // Idempotency: if already replayed, return the existing replay task
+      const already = await client.query(
+        `SELECT * FROM outbox_events WHERE tenant_id = $1 AND replayed_from_id = $2 LIMIT 1`,
+        [params.tenantId, params.outboxId]
+      );
+      if (already.rows[0]) {
+        return mapPgOutbox(already.rows[0]);
+      }
+
+      const replayId = randomUUID();
+      const inserted = await client.query(
+        `INSERT INTO outbox_events (
+          id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+          epoch, lease_expires_at, attempts, next_attempt_at, priority, replayed_from_id, created_at
+        ) VALUES ($1,$2,$3,$4,$5,'pending',NULL,NULL,$6,NULL,0,$7,$8,$9,$10)
+        RETURNING *`,
+        [
+          replayId,
+          params.tenantId,
+          row.environment_id,
+          row.proposal_id,
+          row.task_type,
+          Number(row.epoch),
+          params.nowIso,
+          Number(row.priority ?? 0) + 1,
+          params.outboxId,
+          params.nowIso,
+        ]
+      );
+      await this.notifyOutbox(client, params.tenantId, String(row.environment_id));
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: String(row.proposal_id),
+        event_type: "outbox.dead_letter_replayed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { source_outbox_id: params.outboxId, replay_outbox_id: replayId, reason: params.reason },
+        occurred_at: params.nowIso,
+      });
+      return mapPgOutbox(inserted.rows[0]);
+    });
   }
 
   async updateEdgeHeartbeat(params: {
@@ -850,12 +1402,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     bundleVersion: number;
     nowIso: string;
   }): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO edge_gateways (id, tenant_id, environment_id, edge_name, bundle_version, last_heartbeat_at, status)
-       VALUES ($1, $2, $3, $1, $4, $5, 'connected')
-       ON CONFLICT (id) DO UPDATE SET bundle_version = EXCLUDED.bundle_version, last_heartbeat_at = EXCLUDED.last_heartbeat_at, status = 'connected'`,
-      [params.edgeId, params.tenantId, params.environmentId, params.bundleVersion, params.nowIso]
-    );
+    await this.runInTenantTx(params.tenantId, async (client) => {
+      await client.query(
+        `INSERT INTO edge_gateways (id, tenant_id, environment_id, edge_name, bundle_version, last_heartbeat_at, status)
+         VALUES ($1, $2, $3, $1, $4, $5, 'connected')
+         ON CONFLICT (id) DO UPDATE SET bundle_version = EXCLUDED.bundle_version, last_heartbeat_at = EXCLUDED.last_heartbeat_at, status = 'connected'`,
+        [params.edgeId, params.tenantId, params.environmentId, params.bundleVersion, params.nowIso]
+      );
+    });
   }
 
   async insertWebhookSubscription(params: {
@@ -865,10 +1419,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     secretHash: string;
     nowIso: string;
   }): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO webhook_subscriptions (id, tenant_id, url, secret_hash, enabled, created_at) VALUES ($1, $2, $3, $4, true, $5)`,
-      [params.id, params.tenantId, params.url, params.secretHash, params.nowIso]
-    );
+    await this.runInTenantTx(params.tenantId, async (client) => {
+      await client.query(
+        `INSERT INTO webhook_subscriptions (id, tenant_id, url, secret_hash, enabled, created_at) VALUES ($1, $2, $3, $4, true, $5)`,
+        [params.id, params.tenantId, params.url, params.secretHash, params.nowIso]
+      );
+    });
   }
 
   async sweepExpiredAndStale(params: {
@@ -876,12 +1432,16 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     nowIso: string;
     reconcileRetryDelayMs: number;
   }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }> {
-    return this.runInTx(async (client) => {
+    return this.runInTenantTx(params.tenantId, async (client) => {
       const expiredIds: string[] = [];
       const reconciliationIds: string[] = [];
 
+      // Lock Order Tier 3: SKIP LOCKED avoids contention with active reviewer approvals (Fixes D4)
       const expRows = await client.query<{ id: string; revision: string }>(
-        `SELECT id, revision FROM change_proposals WHERE tenant_id = $1 AND status IN ('PENDING_REVIEW', 'APPROVED') AND expires_at <= $2 FOR UPDATE`,
+        `SELECT id, revision FROM change_proposals
+         WHERE tenant_id = $1 AND status IN ('PENDING_REVIEW', 'APPROVED') AND expires_at <= $2
+         ORDER BY id ASC
+         FOR UPDATE SKIP LOCKED`,
         [params.tenantId, params.nowIso]
       );
       for (const row of expRows.rows) {
@@ -902,28 +1462,38 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         expiredIds.push(row.id);
       }
 
+      // Lock Order Tier 4: outbox_events SKIP LOCKED (Fixes D4)
       const staleLeases = await client.query<{
         outbox_id: string;
         proposal_id: string;
+        lease_id: string | null;
         epoch: string;
         environment_id: string;
         revision: string;
         status: string;
         reconciliation_attempts: string;
       }>(
-        `SELECT o.id AS outbox_id, o.proposal_id, o.epoch, p.environment_id, p.revision, p.status, p.reconciliation_attempts
+        `SELECT o.id AS outbox_id, o.proposal_id, o.lease_id, o.epoch, p.environment_id, p.revision, p.status, p.reconciliation_attempts
          FROM outbox_events o
          JOIN change_proposals p ON p.id = o.proposal_id AND p.tenant_id = o.tenant_id
          WHERE o.tenant_id = $1 AND o.delivery_state = 'leased' AND o.lease_expires_at <= $2
-         FOR UPDATE OF o`,
+         ORDER BY o.id ASC
+         FOR UPDATE OF o SKIP LOCKED`,
         [params.tenantId, params.nowIso]
       );
 
       for (const sl of staleLeases.rows) {
-        await client.query(`UPDATE outbox_events SET delivery_state = 'dead_letter' WHERE id = $1 AND tenant_id = $2`, [
-          sl.outbox_id,
-          params.tenantId,
-        ]);
+        await client.query(
+          `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'lease_expired' WHERE id = $1 AND tenant_id = $2`,
+          [sl.outbox_id, params.tenantId]
+        );
+        if (sl.lease_id) {
+          await client.query(
+            `UPDATE execution_attempts SET status = 'reconciliation_required', verification_status = 'reconciliation_required', finished_at = $1
+             WHERE tenant_id = $2 AND lease_id = $3 AND finished_at IS NULL`,
+            [params.nowIso, params.tenantId, sl.lease_id]
+          );
+        }
         if (sl.status === "APPLYING" || sl.status === "UNDO_PENDING") {
           const nextAttempts = Number(sl.reconciliation_attempts) + 1;
           await client.query(
@@ -934,10 +1504,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           const nextAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
           await client.query(
             `INSERT INTO outbox_events (
-              id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
-            ) VALUES ($1, $2, $3, $4, 'RECONCILE', 'pending', NULL, $5, NULL, 0, $6, $7)`,
+              id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token, epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
+            ) VALUES ($1, $2, $3, $4, 'RECONCILE', 'pending', NULL, NULL, $5, NULL, 0, $6, 1, $7)`,
             [randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, Number(sl.epoch), nextAt, params.nowIso]
           );
+          await this.notifyOutbox(client, params.tenantId, sl.environment_id);
           await this.appendAudit(client, {
             id: randomUUID(),
             tenant_id: params.tenantId,
@@ -953,6 +1524,547 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
 
       return { expiredIds, reconciliationIds };
+    });
+  }
+
+  async listActiveTenantIds(): Promise<string[]> {
+    const res = await this.pool.query<{ id: string }>(`SELECT id FROM handrail_list_active_tenant_ids()`);
+    return res.rows.map((r) => String(r.id));
+  }
+
+  async tryRunWithLeaderLock<T>(lockName: string, fn: () => Promise<T>): Promise<{ acquired: boolean; result?: T }> {
+    const client = await this.pool.connect();
+    let locked = false;
+    try {
+      const lockRes = await client.query<{ acquired: boolean }>(
+        `SELECT pg_try_advisory_lock(hashtext($1)) AS acquired`,
+        [lockName]
+      );
+      locked = Boolean(lockRes.rows[0]?.acquired);
+      if (!locked) return { acquired: false };
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      if (locked) {
+        await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [lockName]).catch(() => undefined);
+      }
+      client.release();
+    }
+  }
+
+  async purgeExpiredOperationalRecords(params: {
+    tenantId: string;
+    olderThanIso: string;
+  }): Promise<{ rateLimitBucketsDeleted: number }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query(
+        `DELETE FROM rate_limit_buckets WHERE tenant_id = $1 AND updated_at < $2`,
+        [params.tenantId, params.olderThanIso]
+      );
+      return { rateLimitBucketsDeleted: res.rowCount ?? 0 };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Durable Agent Runs (Machine #2)
+  // ---------------------------------------------------------------------------
+
+  async createAgentRun(row: AgentRunRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO agent_runs (
+          id, tenant_id, environment_id, agent_id, delegation_id, status, objective,
+          allowed_actions_json, limits_json, usage_json, current_step, cancel_requested,
+          last_error, created_at, updated_at, expires_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16)`,
+        [
+          row.id,
+          row.tenant_id,
+          row.environment_id,
+          row.agent_id,
+          row.delegation_id,
+          row.status,
+          row.objective,
+          canonicalizeJson(row.allowed_actions),
+          canonicalizeJson(row.limits),
+          canonicalizeJson(row.usage),
+          row.current_step,
+          row.cancel_requested,
+          row.last_error,
+          row.created_at,
+          row.updated_at,
+          row.expires_at,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: row.tenant_id,
+        aggregate_id: row.id,
+        event_type: "agent_run.created",
+        actor_id: row.agent_id,
+        actor_role: "agent",
+        payload: { environment_id: row.environment_id, delegation_id: row.delegation_id, limits: row.limits },
+        occurred_at: row.created_at,
+      });
+    });
+  }
+
+  async getAgentRun(tenantId: string, runId: string): Promise<AgentRunRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM agent_runs WHERE tenant_id = $1 AND id = $2`, [tenantId, runId]);
+      return res.rows[0] ? mapPgAgentRun(res.rows[0]) : null;
+    });
+  }
+
+  async listAgentRuns(tenantId: string, limit = 100): Promise<AgentRunRow[]> {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM agent_runs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        [tenantId, safeLimit]
+      );
+      return res.rows.map(mapPgAgentRun);
+    });
+  }
+
+  async updateAgentRun(params: {
+    tenantId: string;
+    runId: string;
+    status: AgentRunState;
+    currentStep?: number;
+    usage?: AgentRunUsage;
+    cancelRequested?: boolean;
+    lastError?: string | null;
+    updatedAt: string;
+  }): Promise<boolean> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const sets: string[] = ["status = $1", "updated_at = $2"];
+      const vals: unknown[] = [params.status, params.updatedAt];
+      const push = (col: string, v: unknown, cast = "") => {
+        vals.push(v);
+        sets.push(`${col} = $${vals.length}${cast}`);
+      };
+      if (params.currentStep !== undefined) push("current_step", params.currentStep);
+      if (params.usage !== undefined) push("usage_json", canonicalizeJson(params.usage), "::jsonb");
+      if (params.cancelRequested !== undefined) push("cancel_requested", params.cancelRequested);
+      if (params.lastError !== undefined) push("last_error", params.lastError);
+
+      const idIdx = vals.length + 1;
+      const tenIdx = vals.length + 2;
+      const res = await client.query(
+        `UPDATE agent_runs SET ${sets.join(", ")} WHERE id = $${idIdx} AND tenant_id = $${tenIdx}`,
+        [...vals, params.runId, params.tenantId]
+      );
+      return (res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async insertAgentStep(row: AgentStepRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO agent_steps (
+          id, tenant_id, run_id, step_index, kind, status, input_redacted_json, output_redacted_json,
+          proposal_id, error_code, duration_ms, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12)
+        ON CONFLICT (tenant_id, run_id, step_index) DO UPDATE SET
+          status = EXCLUDED.status, output_redacted_json = EXCLUDED.output_redacted_json,
+          proposal_id = EXCLUDED.proposal_id, error_code = EXCLUDED.error_code, duration_ms = EXCLUDED.duration_ms`,
+        [
+          row.id,
+          row.tenant_id,
+          row.run_id,
+          row.step_index,
+          row.kind,
+          row.status,
+          canonicalizeJson(row.input_redacted),
+          canonicalizeJson(row.output_redacted),
+          row.proposal_id,
+          row.error_code,
+          row.duration_ms,
+          row.created_at,
+        ]
+      );
+    });
+  }
+
+  async listAgentSteps(tenantId: string, runId: string): Promise<AgentStepRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM agent_steps WHERE tenant_id = $1 AND run_id = $2 ORDER BY step_index ASC`,
+        [tenantId, runId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        run_id: String(r.run_id),
+        step_index: Number(r.step_index),
+        kind: String(r.kind),
+        status: String(r.status),
+        input_redacted: parseJsonField<Record<string, unknown>>(r.input_redacted_json),
+        output_redacted: parseJsonField<Record<string, unknown>>(r.output_redacted_json),
+        proposal_id: r.proposal_id ? String(r.proposal_id) : null,
+        error_code: r.error_code ? String(r.error_code) : null,
+        duration_ms: Number(r.duration_ms),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
+  }
+
+  async insertAgentCheckpoint(row: AgentCheckpointRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO agent_checkpoints (id, tenant_id, run_id, step_index, state_digest, snapshot_redacted_json, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+         ON CONFLICT (tenant_id, run_id, step_index) DO UPDATE SET
+           state_digest = EXCLUDED.state_digest, snapshot_redacted_json = EXCLUDED.snapshot_redacted_json`,
+        [
+          row.id,
+          row.tenant_id,
+          row.run_id,
+          row.step_index,
+          row.state_digest,
+          canonicalizeJson(row.snapshot_redacted),
+          row.created_at,
+        ]
+      );
+    });
+  }
+
+  async getLatestAgentCheckpoint(tenantId: string, runId: string): Promise<AgentCheckpointRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM agent_checkpoints WHERE tenant_id = $1 AND run_id = $2 ORDER BY step_index DESC LIMIT 1`,
+        [tenantId, runId]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        run_id: String(r.run_id),
+        step_index: Number(r.step_index),
+        state_digest: String(r.state_digest),
+        snapshot_redacted: parseJsonField<Record<string, unknown>>(r.snapshot_redacted_json),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
+  }
+
+  async insertTrajectoryRecord(row: TrajectoryRecordRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO trajectory_records (id, tenant_id, run_id, step_index, record_type, payload_redacted_json, digest, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+        [
+          row.id,
+          row.tenant_id,
+          row.run_id,
+          row.step_index,
+          row.record_type,
+          canonicalizeJson(row.payload_redacted),
+          row.digest,
+          row.created_at,
+        ]
+      );
+    });
+  }
+
+  async listTrajectoryRecords(tenantId: string, runId: string): Promise<TrajectoryRecordRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM trajectory_records WHERE tenant_id = $1 AND run_id = $2 ORDER BY step_index ASC, created_at ASC`,
+        [tenantId, runId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        run_id: String(r.run_id),
+        step_index: Number(r.step_index),
+        record_type: String(r.record_type),
+        payload_redacted: parseJsonField<Record<string, unknown>>(r.payload_redacted_json),
+        digest: String(r.digest),
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
+  }
+
+  async expireStaleAgentRuns(tenantId: string, nowIso: string): Promise<string[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ id: string }>(
+        `UPDATE agent_runs SET status = 'expired', updated_at = $1
+         WHERE id IN (
+           SELECT id FROM agent_runs
+           WHERE tenant_id = $2 AND status IN ('queued', 'running', 'waiting_approval', 'paused') AND expires_at <= $1
+           FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id`,
+        [nowIso, tenantId]
+      );
+      for (const r of res.rows) {
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: tenantId,
+          aggregate_id: String(r.id),
+          event_type: "agent_run.expired",
+          actor_id: "reaper",
+          actor_role: "reaper",
+          payload: { expired_at: nowIso },
+          occurred_at: nowIso,
+        });
+      }
+      return res.rows.map((r) => String(r.id));
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Attenuated Sub-Agent Delegations (Phase 3)
+  // ---------------------------------------------------------------------------
+
+  async createDelegation(row: DelegationChainRow): Promise<void> {
+    await this.runInTenantTx(row.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO delegation_chains (
+          id, tenant_id, environment_id, root_agent_id, parent_delegation_id, delegate_name,
+          key_id, token_hash, depth, max_depth, scopes_json, allowed_actions_json,
+          max_calls, used_calls, expires_at, revoked_at, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17)`,
+        [
+          row.id,
+          row.tenant_id,
+          row.environment_id,
+          row.root_agent_id,
+          row.parent_delegation_id,
+          row.delegate_name,
+          row.key_id,
+          row.token_hash,
+          row.depth,
+          row.max_depth,
+          canonicalizeJson(row.scopes),
+          canonicalizeJson(row.allowed_actions),
+          row.max_calls,
+          row.used_calls,
+          row.expires_at,
+          row.revoked_at,
+          row.created_at,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: row.tenant_id,
+        aggregate_id: row.id,
+        event_type: "delegation.created",
+        actor_id: row.parent_delegation_id ?? row.root_agent_id,
+        actor_role: "agent",
+        payload: {
+          root_agent_id: row.root_agent_id,
+          parent_delegation_id: row.parent_delegation_id,
+          depth: row.depth,
+          scopes: row.scopes,
+          allowed_actions: row.allowed_actions,
+          max_calls: row.max_calls,
+          expires_at: row.expires_at,
+        },
+        occurred_at: row.created_at,
+      });
+    });
+  }
+
+  async findDelegationByKeyId(keyId: string): Promise<DelegationChainRow | null> {
+    const res = await this.pool.query(`SELECT * FROM handrail_lookup_delegation_by_key_id($1)`, [keyId]);
+    return res.rows[0] ? mapPgDelegation(res.rows[0]) : null;
+  }
+
+  async getDelegationById(tenantId: string, delegationId: string): Promise<DelegationChainRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM delegation_chains WHERE tenant_id = $1 AND id = $2`, [
+        tenantId,
+        delegationId,
+      ]);
+      return res.rows[0] ? mapPgDelegation(res.rows[0]) : null;
+    });
+  }
+
+  async listDelegations(tenantId: string): Promise<DelegationChainRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM delegation_chains WHERE tenant_id = $1 ORDER BY created_at DESC`,
+        [tenantId]
+      );
+      return res.rows.map(mapPgDelegation);
+    });
+  }
+
+  async incrementDelegationCall(
+    tenantId: string,
+    delegationId: string
+  ): Promise<{ ok: boolean; usedCalls: number; maxCalls: number }> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ used_calls: string; max_calls: string }>(
+        `UPDATE delegation_chains
+         SET used_calls = used_calls + 1
+         WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND used_calls < max_calls
+         RETURNING used_calls, max_calls`,
+        [tenantId, delegationId]
+      );
+      if (res.rows[0]) {
+        return { ok: true, usedCalls: Number(res.rows[0].used_calls), maxCalls: Number(res.rows[0].max_calls) };
+      }
+      const cur = await client.query<{ used_calls: string; max_calls: string }>(
+        `SELECT used_calls, max_calls FROM delegation_chains WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, delegationId]
+      );
+      return {
+        ok: false,
+        usedCalls: Number(cur.rows[0]?.used_calls ?? 0),
+        maxCalls: Number(cur.rows[0]?.max_calls ?? 0),
+      };
+    });
+  }
+
+  async revokeDelegationCascade(tenantId: string, delegationId: string, revokedAtIso: string): Promise<string[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ id: string }>(
+        `WITH RECURSIVE tree AS (
+           SELECT id FROM delegation_chains WHERE tenant_id = $1 AND id = $2
+           UNION ALL
+           SELECT d.id FROM delegation_chains d JOIN tree t ON d.parent_delegation_id = t.id WHERE d.tenant_id = $1
+         )
+         UPDATE delegation_chains
+         SET revoked_at = COALESCE(revoked_at, $3)
+         WHERE tenant_id = $1 AND id IN (SELECT id FROM tree)
+         RETURNING id`,
+        [tenantId, delegationId, revokedAtIso]
+      );
+      const ids = res.rows.map((r) => String(r.id));
+      for (const id of ids) {
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: tenantId,
+          aggregate_id: id,
+          event_type: "delegation.revoked",
+          actor_id: "system",
+          actor_role: "system",
+          payload: { root_revoked_id: delegationId },
+          occurred_at: revokedAtIso,
+        });
+      }
+      return ids;
+    });
+  }
+
+  async revokeDelegationsByRootAgent(tenantId: string, rootAgentId: string, revokedAtIso: string): Promise<string[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ id: string }>(
+        `UPDATE delegation_chains
+         SET revoked_at = COALESCE(revoked_at, $1)
+         WHERE tenant_id = $2 AND root_agent_id = $3 AND revoked_at IS NULL
+         RETURNING id`,
+        [revokedAtIso, tenantId, rootAgentId]
+      );
+      return res.rows.map((r) => String(r.id));
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reserve-Then-Settle AI Budget Accounting (ADR-013)
+  // ---------------------------------------------------------------------------
+
+  async reserveAiBudget(params: {
+    id: string;
+    tenantId: string;
+    runId?: string | null;
+    provider: string;
+    model: string;
+    taskClass: string;
+    dataClassification: string;
+    reserveCostMicros: number;
+    maxDailyCostMicros: number;
+    nowIso: string;
+  }): Promise<{ allowed: boolean; dailyCommittedMicros: number }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      // Lock Order Tier 1: serialize tenant AI budget reservations via tenant_quotas row
+      await client.query(
+        `INSERT INTO tenant_quotas (
+          tenant_id, max_inflight_proposals, max_pending_outbox, max_concurrent_runs,
+          max_rpm, max_burst, max_daily_ai_cost_micros, updated_at
+        ) VALUES ($1, 500, 1000, 25, 600, 100, $2, $3)
+        ON CONFLICT (tenant_id) DO NOTHING`,
+        [params.tenantId, params.maxDailyCostMicros, params.nowIso]
+      );
+      const qRes = await client.query<{ max_daily_ai_cost_micros: string }>(
+        `SELECT max_daily_ai_cost_micros FROM tenant_quotas WHERE tenant_id = $1 FOR UPDATE`,
+        [params.tenantId]
+      );
+      const cap = Math.min(params.maxDailyCostMicros, Number(qRes.rows[0]?.max_daily_ai_cost_micros ?? params.maxDailyCostMicros));
+      const dayStartIso = new Date(new Date(params.nowIso).getTime() - 24 * 60 * 60 * 1000).toISOString();
+      const sumRes = await client.query<{ total: string }>(
+        `SELECT COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_cost_micros WHEN status = 'settled' THEN settled_cost_micros ELSE 0 END), 0) AS total
+         FROM ai_budget_usage
+         WHERE tenant_id = $1 AND created_at >= $2`,
+        [params.tenantId, dayStartIso]
+      );
+      const committed = Number(sumRes.rows[0]?.total ?? 0);
+      if (committed + params.reserveCostMicros > cap) {
+        return { allowed: false, dailyCommittedMicros: committed };
+      }
+      await client.query(
+        `INSERT INTO ai_budget_usage (
+          id, tenant_id, run_id, provider, model, task_class, data_classification,
+          status, reserved_cost_micros, settled_cost_micros, input_tokens, output_tokens, latency_ms, created_at, settled_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'reserved',$8,0,0,0,0,$9,NULL)`,
+        [
+          params.id,
+          params.tenantId,
+          params.runId ?? null,
+          params.provider,
+          params.model,
+          params.taskClass,
+          params.dataClassification,
+          params.reserveCostMicros,
+          params.nowIso,
+        ]
+      );
+      return { allowed: true, dailyCommittedMicros: committed + params.reserveCostMicros };
+    });
+  }
+
+  async settleAiBudget(params: {
+    tenantId: string;
+    id: string;
+    status: "settled" | "released";
+    settledCostMicros: number;
+    inputTokens: number;
+    outputTokens: number;
+    latencyMs: number;
+    settledAtIso: string;
+  }): Promise<void> {
+    await this.runInTenantTx(params.tenantId, async (client) => {
+      await client.query(
+        `UPDATE ai_budget_usage
+         SET status = $1, settled_cost_micros = $2, input_tokens = $3, output_tokens = $4, latency_ms = $5, settled_at = $6
+         WHERE tenant_id = $7 AND id = $8`,
+        [
+          params.status,
+          params.settledCostMicros,
+          params.inputTokens,
+          params.outputTokens,
+          params.latencyMs,
+          params.settledAtIso,
+          params.tenantId,
+          params.id,
+        ]
+      );
+    });
+  }
+
+  async expireStaleAiBudgetReservations(tenantId: string, olderThanIso: string, nowIso: string): Promise<number> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `UPDATE ai_budget_usage SET status = 'expired', settled_at = $1
+         WHERE tenant_id = $2 AND status = 'reserved' AND created_at <= $3`,
+        [nowIso, tenantId, olderThanIso]
+      );
+      return res.rowCount ?? 0;
     });
   }
 }

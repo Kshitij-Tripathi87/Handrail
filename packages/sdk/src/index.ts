@@ -7,8 +7,13 @@
 import {
   isCanonicalHandbookErrorBody,
   TERMINAL_PROPOSAL_STATES,
+  type AgentRunLimits,
+  type AgentRunState,
+  type AgentRunUsage,
   type CanonicalErrorCode,
+  type CreateAgentRunRequest,
   type CreateChangeProposalRequest,
+  type CreateDelegationRequest,
   type ProposalState,
 } from "@handrail/contracts";
 
@@ -83,6 +88,44 @@ export interface AllowedActionDescriptor {
   action: string;
   version: number;
   inputSchema: Record<string, unknown>;
+}
+
+export interface AgentRunRecord {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  agent_id: string;
+  delegation_id: string | null;
+  status: AgentRunState;
+  objective: string;
+  allowed_actions: string[];
+  limits: AgentRunLimits;
+  usage: AgentRunUsage;
+  current_step: number;
+  cancel_requested: boolean;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface DelegationRecord {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  root_agent_id: string;
+  parent_delegation_id: string | null;
+  delegate_name: string;
+  key_id: string;
+  depth: number;
+  max_depth: number;
+  scopes: string[];
+  allowed_actions: string[];
+  max_calls: number;
+  used_calls: number;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
 }
 
 export class HandrailSdkError extends Error {
@@ -202,12 +245,70 @@ export class HandrailClient {
     return this.request<ChangeStatusResponse>("GET", `/v1/change-proposals/${encodeURIComponent(proposalId)}`);
   }
 
-  async getProposalEvents(proposalId: string): Promise<{
+  async getProposalEvents(
+    proposalId: string,
+    opts?: { cursor?: number; limit?: number }
+  ): Promise<{
     proposal_id: string;
     events: Array<Record<string, unknown>>;
     chain_valid: { valid: boolean; brokenAt?: number };
+    next_cursor?: number | null;
   }> {
-    return this.request("GET", `/v1/change-proposals/${encodeURIComponent(proposalId)}/events`);
+    const qs = new URLSearchParams();
+    if (opts?.cursor !== undefined) qs.set("cursor", String(opts.cursor));
+    if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request("GET", `/v1/change-proposals/${encodeURIComponent(proposalId)}/events${suffix}`);
+  }
+
+  async createAgentRun(input: CreateAgentRunRequest): Promise<{ run: AgentRunRecord }> {
+    return this.request<{ run: AgentRunRecord }>("POST", "/v1/agent-runs", input);
+  }
+
+  async getAgentRun(runId: string): Promise<{
+    run: AgentRunRecord;
+    steps: Array<Record<string, unknown>>;
+    latest_checkpoint: Record<string, unknown> | null;
+    trajectory: Array<Record<string, unknown>>;
+  }> {
+    return this.request("GET", `/v1/agent-runs/${encodeURIComponent(runId)}`);
+  }
+
+  async listAgentRuns(limit?: number): Promise<{ runs: AgentRunRecord[] }> {
+    const suffix = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.request<{ runs: AgentRunRecord[] }>("GET", `/v1/agent-runs${suffix}`);
+  }
+
+  async pauseAgentRun(runId: string): Promise<{ run: AgentRunRecord }> {
+    return this.request<{ run: AgentRunRecord }>("POST", `/v1/agent-runs/${encodeURIComponent(runId)}/pause`, {});
+  }
+
+  async resumeAgentRun(runId: string): Promise<{ run: AgentRunRecord }> {
+    return this.request<{ run: AgentRunRecord }>("POST", `/v1/agent-runs/${encodeURIComponent(runId)}/resume`, {});
+  }
+
+  async cancelAgentRun(runId: string, reason?: string): Promise<{ run: AgentRunRecord }> {
+    return this.request<{ run: AgentRunRecord }>(
+      "POST",
+      `/v1/agent-runs/${encodeURIComponent(runId)}/cancel`,
+      reason ? { reason } : {}
+    );
+  }
+
+  async createDelegation(input: CreateDelegationRequest): Promise<{ delegation: DelegationRecord; token: string }> {
+    return this.request<{ delegation: DelegationRecord; token: string }>("POST", "/v1/agents/delegations", input);
+  }
+
+  async listDelegations(): Promise<{ delegations: DelegationRecord[] }> {
+    return this.request<{ delegations: DelegationRecord[] }>("GET", "/v1/agents/delegations");
+  }
+
+  async revokeDelegation(delegationId: string): Promise<{ revoked: boolean; revoked_delegation_ids: string[] }> {
+    return this.request<{ revoked: boolean; revoked_delegation_ids: string[] }>(
+      "POST",
+      `/v1/agents/delegations/${encodeURIComponent(delegationId)}/revoke`,
+      {}
+    );
   }
 
   async applyChange(proposalId: string): Promise<ApplyChangeResponse> {

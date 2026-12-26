@@ -78,6 +78,53 @@ components:
         - UNDO_PENDING
         - UNDONE
         - UNDO_BLOCKED
+    AgentRunState:
+      type: string
+      enum:
+        - queued
+        - running
+        - waiting_approval
+        - paused
+        - cancelling
+        - completed
+        - failed
+        - expired
+    CreateAgentRunRequest:
+      type: object
+      additionalProperties: false
+      required: [environment, objective]
+      properties:
+        environment: { type: string, minLength: 1, maxLength: 64 }
+        objective: { type: string, minLength: 1, maxLength: 4000 }
+        allowed_actions:
+          type: array
+          items: { type: string }
+        limits:
+          type: object
+          additionalProperties: false
+          properties:
+            max_steps: { type: integer, minimum: 1, maximum: 100 }
+            max_wall_clock_ms: { type: integer, minimum: 1000, maximum: 3600000 }
+            max_input_tokens: { type: integer, minimum: 100 }
+            max_output_tokens: { type: integer, minimum: 100 }
+            max_cost_micros: { type: integer, minimum: 1 }
+            max_retries_per_step: { type: integer, minimum: 0, maximum: 5 }
+            max_tool_calls: { type: integer, minimum: 1, maximum: 200 }
+            max_tool_duration_ms: { type: integer, minimum: 500, maximum: 120000 }
+            max_proposals_per_run: { type: integer, minimum: 1, maximum: 50 }
+    CreateDelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [delegate_name, scopes, ttl_seconds]
+      properties:
+        delegate_name: { type: string, minLength: 1, maxLength: 128 }
+        scopes:
+          type: array
+          minItems: 1
+          items: { type: string }
+        environment: { type: string, minLength: 1, maxLength: 64 }
+        ttl_seconds: { type: integer, minimum: 30, maximum: 86400 }
+        max_calls: { type: integer, minimum: 1, maximum: 1000 }
     CreateChangeProposalRequest:
       type: object
       additionalProperties: false
@@ -230,7 +277,7 @@ paths:
         "404": { description: Not found (including cross-tenant requests) }
   /v1/change-proposals/{id}/events:
     get:
-      summary: Read ordered hash-chained audit events for a proposal
+      summary: Read ordered hash-chained audit events for a proposal with durable cursor pagination
       security:
         - AgentBearerAuth: []
         - HumanSessionCookie: []
@@ -239,8 +286,17 @@ paths:
           in: path
           required: true
           schema: { type: string, format: uuid }
+        - name: cursor
+          in: query
+          required: false
+          description: Last seen event sequence number (returns events with sequence > cursor)
+          schema: { type: integer, minimum: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
       responses:
-        "200": { description: Ordered event timeline }
+        "200": { description: Ordered event timeline with next_cursor }
   /v1/change-proposals/{id}/approve:
     post:
       summary: Approve exact preview digest and policy version (disabled in production shadow pilot)
@@ -324,6 +380,132 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "200": { description: Agent list }
+  /v1/agent-runs:
+    post:
+      summary: Create a bounded, durable multi-step agent run
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAgentRunRequest" }
+      responses:
+        "201": { description: Agent run created }
+        "429": { description: Tenant concurrency or AI budget limit exceeded }
+    get:
+      summary: List tenant-scoped agent runs
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      responses:
+        "200": { description: Agent run list }
+  /v1/agent-runs/{id}:
+    get:
+      summary: Read agent run state, limits, checkpoints, and step trajectory
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent run detail }
+        "404": { description: Not found }
+  /v1/agent-runs/{id}/pause:
+    post:
+      summary: Request a safe checkpoint pause for a running agent run
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent run paused }
+  /v1/agent-runs/{id}/resume:
+    post:
+      summary: Resume a paused or waiting_approval agent run from its latest durable checkpoint
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent run resumed }
+  /v1/agent-runs/{id}/cancel:
+    post:
+      summary: Request cancellation of an agent run (never marks post-dispatch target work cleanly cancelled)
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent run cancelling or cancelled }
+  /v1/agents/delegations:
+    post:
+      summary: Issue an attenuated child delegation token (hr_del_*) strictly narrowing parent rights
+      security: [{ AgentBearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateDelegationRequest" }
+      responses:
+        "201": { description: Attenuated delegation issued }
+        "403": { description: Attempted privilege amplification or depth limit exceeded }
+    get:
+      summary: List active and revoked delegations for tenant
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      responses:
+        "200": { description: Delegation list }
+  /v1/agents/delegations/{id}/revoke:
+    post:
+      summary: Revoke a delegation and atomically cascade revocation to all descendants
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Delegation and descendants revoked }
+  /v1/outbox/dead-letter:
+    get:
+      summary: List dead-lettered outbox tasks for operator inspection
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Dead-letter queue items }
+  /v1/outbox/dead-letter/{id}/replay:
+    post:
+      summary: Idempotently replay a dead-lettered outbox task with operator reason
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Outbox item re-queued }
   /v1/audit/exports:
     get:
       summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner)
@@ -355,11 +537,37 @@ paths:
         "200": { description: Heartbeat acknowledgment }
   /edge/v1/work/claim:
     post:
-      summary: Claim one signed Edge task assignment (PREVIEW only in shadow environments)
+      summary: Claim one signed Edge task assignment with optional long-poll wait_ms (0..25000)
+      security: [{ EdgeBearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                wait_ms: { type: integer, minimum: 0, maximum: 25000 }
+      responses:
+        "200": { description: Signed EdgeTaskAssignment with lease_token and epoch }
+        "204": { description: No pending work }
+  /edge/v1/work/stream:
+    get:
+      summary: Server-Sent Events wakeup hint stream for Edge workers (non-authoritative; claim via /edge/v1/work/claim)
       security: [{ EdgeBearerAuth: [] }]
       responses:
-        "200": { description: Signed EdgeTaskAssignment }
-        "204": { description: No pending work }
+        "200": { description: text/event-stream wakeup notifications }
+  /edge/v1/tasks/{id}/ack:
+    post:
+      summary: Renew lease heartbeat or acknowledge execution stage with lease_token and fencing epoch
+      security: [{ EdgeBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Stage acknowledged and lease extended }
+        "409": { description: Stale lease_token or superseded fencing epoch }
   /edge/v1/work/complete:
     post:
       summary: Report signed-task completion with redacted preview or verified receipt

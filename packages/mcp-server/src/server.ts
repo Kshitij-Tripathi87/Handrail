@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import { z } from "zod";
@@ -6,7 +7,8 @@ import { HandrailSdkError, type AllowedActionDescriptor, type HandrailClient } f
 import {
   buildProtectedResourceMetadata,
   buildWwwAuthenticateHeader,
-  verifyMcpAccessToken,
+  DynamicJwksResolver,
+  verifyMcpAccessTokenAsync,
   type OAuthVerifierConfig,
 } from "./oauth.js";
 
@@ -351,20 +353,150 @@ export function startStdioMcpServer(core: HandrailMcpCore): { close: () => void 
   return { close: () => rl.close() };
 }
 
+interface McpHttpSession {
+  sessionId: string;
+  subject: string;
+  inFlight: number;
+  sseStreams: Set<ServerResponse>;
+  createdAtMs: number;
+}
+
+function isOriginAllowed(origin: string | undefined, allowedOrigins?: string[]): boolean {
+  if (!origin) return true; // Non-browser CLI/SDK callers omit Origin
+  if (allowedOrigins && allowedOrigins.length > 0) {
+    return allowedOrigins.includes(origin);
+  }
+  try {
+    const u = new URL(origin);
+    return u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
 export function createHttpMcpServer(
   core: HandrailMcpCore,
   oauth: OAuthVerifierConfig,
   resolveClientForPrincipal?: McpPrincipalClientResolver
 ) {
   const resourceMetadataUrl = `${oauth.expectedResource.replace(/\/$/, "")}/.well-known/oauth-protected-resource`;
+  const jwksResolver = oauth.jwksUri
+    ? new DynamicJwksResolver(oauth.jwksUri, oauth.jwksCacheTtlMs, oauth.fetchImpl, oauth.now)
+    : undefined;
+  const sessions = new Map<string, McpHttpSession>();
+  let globalInFlight = 0;
+  const maxGlobalInFlight = oauth.maxConcurrentRequests ?? 64;
+  const maxSessionInFlight = oauth.maxConcurrentPerSession ?? 8;
+
+  const authenticateHttp = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    requiredScope: string
+  ): Promise<{ principal: { sub: string; aud: string; scopes: string[]; expiresAtMs: number }; executionContext: McpExecutionContext } | null> => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith("Bearer ")) {
+      res.writeHead(401, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl),
+      });
+      res.end(JSON.stringify({ error: "unauthorized", message: "Bearer token required" }));
+      return null;
+    }
+
+    const auth = await verifyMcpAccessTokenAsync(authHeader.slice(7), requiredScope, oauth, jwksResolver);
+    if (!auth.ok) {
+      res.writeHead(auth.status, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl, auth.error, auth.description),
+      });
+      res.end(JSON.stringify({ error: auth.error, message: auth.description }));
+      return null;
+    }
+
+    const executionContext = resolveClientForPrincipal?.(auth.principal);
+    if (!executionContext) {
+      res.writeHead(403, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": buildWwwAuthenticateHeader(
+          resourceMetadataUrl,
+          "insufficient_scope",
+          "No Handrail principal mapping is configured for this OAuth subject"
+        ),
+      });
+      res.end(JSON.stringify({ error: "principal_not_mapped" }));
+      return null;
+    }
+
+    return { principal: auth.principal, executionContext };
+  };
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const urlPath = (req.url ?? "/").split("?")[0];
+
+    // DNS-rebinding & CSRF protection: validate Origin header on every MCP endpoint
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (!isOriginAllowed(origin, oauth.allowedOrigins)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden_origin", message: "Origin header is not allowed" }));
+      return;
+    }
 
     if (req.method === "GET" && urlPath === "/.well-known/oauth-protected-resource") {
       const body = JSON.stringify(buildProtectedResourceMetadata(oauth));
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(body);
+      return;
+    }
+
+    // Streamable HTTP SSE notification stream (GET /mcp)
+    if (req.method === "GET" && urlPath === "/mcp") {
+      const authed = await authenticateHttp(req, res, "handrail:read");
+      if (!authed) return;
+      const sessionId = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : "";
+      const session = sessions.get(sessionId);
+      if (!session || session.subject !== authed.principal.sub) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "session_not_found" }));
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "Mcp-Session-Id": session.sessionId,
+      });
+      res.write(`: connected mcp_session=${session.sessionId}\n\n`);
+      session.sseStreams.add(res);
+      const keepalive = setInterval(() => {
+        if (!res.writableEnded) res.write(": ping\n\n");
+      }, 15_000);
+      keepalive.unref?.();
+      const cleanup = () => {
+        clearInterval(keepalive);
+        session.sseStreams.delete(res);
+      };
+      req.once("close", cleanup);
+      req.once("error", cleanup);
+      return;
+    }
+
+    // Streamable HTTP session teardown (DELETE /mcp)
+    if (req.method === "DELETE" && urlPath === "/mcp") {
+      const authed = await authenticateHttp(req, res, "handrail:read");
+      if (!authed) return;
+      const sessionId = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : "";
+      const session = sessions.get(sessionId);
+      if (!session || session.subject !== authed.principal.sub) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "session_not_found" }));
+        return;
+      }
+      for (const stream of session.sseStreams) {
+        if (!stream.writableEnded) stream.end();
+      }
+      sessions.delete(sessionId);
+      res.writeHead(204);
+      res.end();
       return;
     }
 
@@ -392,45 +524,73 @@ export function createHttpMcpServer(
         return;
       }
 
-      const authHeader = req.headers.authorization;
-      if (!authHeader?.startsWith("Bearer ")) {
-        res.writeHead(401, {
-          "Content-Type": "application/json",
-          "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl),
-        });
-        res.end(JSON.stringify({ error: "unauthorized", message: "Bearer token required" }));
-        return;
-      }
-
       const requiredScope = core.getRequiredScope(rpc);
-      const auth = verifyMcpAccessToken(authHeader.slice(7), requiredScope, oauth);
-      if (!auth.ok) {
-        res.writeHead(auth.status, {
+      const authed = await authenticateHttp(req, res, requiredScope);
+      if (!authed) return;
+
+      // Resolve or create Mcp-Session-Id bound strictly to authenticated subject
+      let sessionId = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : "";
+      let session = sessionId ? sessions.get(sessionId) : undefined;
+      if (sessionId && (!session || session.subject !== authed.principal.sub)) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "session_not_found", message: "Unknown or foreign Mcp-Session-Id" }));
+        return;
+      }
+      if (!session) {
+        sessionId = randomUUID();
+        session = {
+          sessionId,
+          subject: authed.principal.sub,
+          inFlight: 0,
+          sseStreams: new Set(),
+          createdAtMs: (oauth.now ? oauth.now() : new Date()).getTime(),
+        };
+        sessions.set(sessionId, session);
+      }
+
+      // Bounded global + per-session backpressure (429 / JSON-RPC -32029)
+      if (globalInFlight >= maxGlobalInFlight || session.inFlight >= maxSessionInFlight) {
+        res.writeHead(429, {
           "Content-Type": "application/json",
-          "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl, auth.error, auth.description),
+          "Retry-After": "1",
+          "Mcp-Session-Id": session.sessionId,
         });
-        res.end(JSON.stringify({ error: auth.error, message: auth.description }));
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            error: { code: -32029, message: "MCP concurrency limit exceeded; retry with backoff" },
+          })
+        );
         return;
       }
 
-      const executionContext = resolveClientForPrincipal?.(auth.principal);
-      if (!executionContext) {
-        res.writeHead(403, {
-          "Content-Type": "application/json",
-          "WWW-Authenticate": buildWwwAuthenticateHeader(resourceMetadataUrl, "insufficient_scope", "No Handrail principal mapping is configured for this OAuth subject"),
-        });
-        res.end(JSON.stringify({ error: "principal_not_mapped" }));
-        return;
-      }
+      globalInFlight += 1;
+      session.inFlight += 1;
+      const ac = new AbortController();
+      const onDisconnect = () => ac.abort();
+      req.once("close", onDisconnect);
 
-      const rpcResp = await core.handleRpc(rpc, executionContext);
-      if (!rpcResp) {
-        res.writeHead(202);
-        res.end();
-        return;
+      try {
+        const rpcResp = await core.handleRpc(rpc, authed.executionContext);
+        if (ac.signal.aborted || res.writableEnded) {
+          return;
+        }
+        if (!rpcResp) {
+          res.writeHead(202, { "Mcp-Session-Id": session.sessionId });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": session.sessionId,
+        });
+        res.end(JSON.stringify(rpcResp));
+      } finally {
+        req.off("close", onDisconnect);
+        globalInFlight -= 1;
+        session.inFlight -= 1;
       }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(rpcResp));
       return;
     }
 

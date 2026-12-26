@@ -6,6 +6,7 @@ import {
   classifyPreApplyRows,
   classifyUndoRows,
   quoteIdent,
+  resolveStoredFunctionArgs,
   sha256Canonical,
   type ApplyOutcome,
   type Capabilities,
@@ -162,20 +163,52 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
 
         await faultInjector?.check("before_update");
 
-        const tableSql = quoteIdent(plan.table, "postgres");
-        for (const row of check.rowsToMutate) {
-          const setSql = plan.updateColumns
-            .map((c, idx) => `${quoteIdent(c, "postgres")} = $${idx + 1}`)
-            .join(", ");
-          const setParams = plan.updateColumns.map((c) => plan.updateValues[c]);
-          const tsIdx = setParams.length + 1;
-          const { clause, params: pkParams } = buildPgWhere(plan.primaryKey, row.pkValues, tsIdx + 1);
-          const res = await client.query(
-            `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = $${tsIdx} WHERE ${clause}`,
-            [...setParams, lease.executedAtIso, ...pkParams]
+        if (plan.executionMode === "stored_function") {
+          if (!plan.functionName) {
+            throw new Error("Stored function execution requires functionName");
+          }
+          const fnRef = plan.functionSchema
+            ? `${quoteIdent(plan.functionSchema, "postgres")}.${quoteIdent(plan.functionName, "postgres")}`
+            : quoteIdent(plan.functionName, "postgres");
+          for (const row of check.rowsToMutate) {
+            const fnArgs = resolveStoredFunctionArgs(plan, lease, row);
+            const placeholders = fnArgs.map((_, idx) => `$${idx + 1}`).join(", ");
+            await client.query(`SELECT * FROM ${fnRef}(${placeholders})`, fnArgs);
+          }
+          // Independent postcondition readback inside the same transaction
+          const postRows = await selectRowsByPks(
+            client,
+            plan,
+            check.rowsToMutate.map((r) => r.pkValues)
           );
-          if ((res.rowCount ?? 0) !== 1) {
-            throw new Error(`Expected 1 row updated, got ${res.rowCount}`);
+          if (postRows.length !== check.rowsToMutate.length) {
+            throw new Error("Stored function postcondition failed: row count mismatch after execution");
+          }
+          for (const postRow of postRows) {
+            for (const col of plan.updateColumns) {
+              if (postRow[col] !== plan.updateValues[col]) {
+                throw new Error(
+                  `Stored function postcondition failed: column '${col}' expected '${String(plan.updateValues[col])}', observed '${String(postRow[col])}'`
+                );
+              }
+            }
+          }
+        } else {
+          const tableSql = quoteIdent(plan.table, "postgres");
+          for (const row of check.rowsToMutate) {
+            const setSql = plan.updateColumns
+              .map((c, idx) => `${quoteIdent(c, "postgres")} = $${idx + 1}`)
+              .join(", ");
+            const setParams = plan.updateColumns.map((c) => plan.updateValues[c]);
+            const tsIdx = setParams.length + 1;
+            const { clause, params: pkParams } = buildPgWhere(plan.primaryKey, row.pkValues, tsIdx + 1);
+            const res = await client.query(
+              `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = $${tsIdx} WHERE ${clause}`,
+              [...setParams, lease.executedAtIso, ...pkParams]
+            );
+            if ((res.rowCount ?? 0) !== 1) {
+              throw new Error(`Expected 1 row updated, got ${res.rowCount}`);
+            }
           }
         }
 

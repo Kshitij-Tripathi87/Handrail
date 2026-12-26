@@ -13,6 +13,7 @@ services:
       POSTGRES_DB: handrail_control_plane
     volumes:
       - ../../db/migrations/002_handbook_v1_schema.sql:/docker-entrypoint-initdb.d/002_handbook_v1_schema.sql:ro
+      - ../../db/migrations/003_backend_scale_rls_and_harness.sql:/docker-entrypoint-initdb.d/003_backend_scale_rls_and_harness.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   HandrailError,
   type CanonicalErrorCode,
+  type EdgeTaskAckRequest,
   type EdgeTaskAssignment,
   type EdgeTaskType,
 } from "@handrail/contracts";
@@ -26,9 +27,11 @@ import {
   type PolicyRuleSetV2,
 } from "@handrail/policy";
 import { EdgeLocalStore } from "./preimage-store.js";
+import { CircuitBreaker, Semaphore } from "./resilience.js";
 
 export interface EdgeWorkCompletionPayload {
   lease_id: string;
+  lease_token?: string;
   epoch: number;
   proposal_id: string;
   task_type: EdgeTaskType;
@@ -72,7 +75,8 @@ export interface EdgeControlPlaneClient {
     revoked_agent_ids: string[];
     server_time: string;
   }>;
-  claimWork(req: { edge_id: string; lease_ttl_ms: number }): Promise<EdgeTaskAssignment | null>;
+  claimWork(req: { edge_id: string; lease_ttl_ms: number; wait_ms?: number }): Promise<EdgeTaskAssignment | null>;
+  ackTask?(leaseId: string, body: EdgeTaskAckRequest): Promise<{ lease_expires_at?: string }>;
   completeWork(payload: EdgeWorkCompletionPayload): Promise<void>;
 }
 
@@ -85,6 +89,8 @@ export interface EdgeGatewayConfig {
   shadowOnly?: boolean;
   policyBundleMaxAgeSeconds?: number;
   undoWindowSeconds?: number;
+  maxTargetConcurrency?: number;
+  leaseHeartbeatIntervalMs?: number;
   preimageKeyId: string;
   preimageKeysById: Record<string, Buffer>;
 }
@@ -96,6 +102,8 @@ export class EdgeGateway {
   private readonly localStore: EdgeLocalStore;
   private readonly now: () => Date;
   private readonly faultInjector?: FaultInjector;
+  private readonly targetSemaphores = new Map<string, Semaphore>();
+  private readonly targetBreakers = new Map<string, CircuitBreaker>();
 
   private publicKeysByKid: Record<string, string> = {};
   private cachedBundle: SignedPolicyBundle | null = null;
@@ -121,6 +129,37 @@ export class EdgeGateway {
     }
     this.now = params.now ?? (() => new Date());
     this.faultInjector = params.faultInjector;
+    const maxPerTarget = Math.max(1, params.config.maxTargetConcurrency ?? 4);
+    for (const connName of Object.keys(params.adapters)) {
+      this.targetSemaphores.set(connName, new Semaphore(maxPerTarget));
+      this.targetBreakers.set(
+        connName,
+        new CircuitBreaker({ name: `target:${connName}`, failureThreshold: 5, resetTimeoutMs: 15_000, now: this.now })
+      );
+    }
+  }
+
+  private getTargetSemaphore(connection: string): Semaphore {
+    let sem = this.targetSemaphores.get(connection);
+    if (!sem) {
+      sem = new Semaphore(Math.max(1, this.config.maxTargetConcurrency ?? 4));
+      this.targetSemaphores.set(connection, sem);
+    }
+    return sem;
+  }
+
+  private getTargetBreaker(connection: string): CircuitBreaker {
+    let brk = this.targetBreakers.get(connection);
+    if (!brk) {
+      brk = new CircuitBreaker({
+        name: `target:${connection}`,
+        failureThreshold: 5,
+        resetTimeoutMs: 15_000,
+        now: this.now,
+      });
+      this.targetBreakers.set(connection, brk);
+    }
+    return brk;
   }
 
   setLocalKillSwitch(active: boolean): void {
@@ -222,10 +261,7 @@ export class EdgeGateway {
     return flushed;
   }
 
-  async pollOnce(): Promise<boolean> {
-    await this.flushOutbox();
-    await this.faultInjector?.check("control_plane_unreachable");
-
+  async sendHeartbeat(): Promise<void> {
     const bundle = await this.ensureFreshBundle();
     const hb = await this.client.heartbeat({
       edge_id: this.config.edgeId,
@@ -239,14 +275,27 @@ export class EdgeGateway {
     if (hb.kill_switch_active) {
       this.localKillSwitch = true;
     }
-    // Revocation is monotonic at the edge: a revoked principal stays blocked for
-    // this edge identity. Re-enable by provisioning a new agent identity.
     for (const agentId of hb.revoked_agent_ids) {
       this.localStore.persistAgentRevocation(agentId, this.now().toISOString());
       this.revokedAgentIds.add(agentId);
     }
+  }
 
-    const assignment = await this.client.claimWork({ edge_id: this.config.edgeId, lease_ttl_ms: 30_000 });
+  async claimNextWork(opts: { leaseTtlMs?: number; waitMs?: number } = {}): Promise<EdgeTaskAssignment | null> {
+    await this.ensureFreshBundle();
+    return this.client.claimWork({
+      edge_id: this.config.edgeId,
+      lease_ttl_ms: opts.leaseTtlMs ?? 30_000,
+      ...(opts.waitMs !== undefined ? { wait_ms: opts.waitMs } : {}),
+    });
+  }
+
+  async pollOnce(): Promise<boolean> {
+    await this.flushOutbox();
+    await this.faultInjector?.check("control_plane_unreachable");
+    await this.sendHeartbeat();
+
+    const assignment = await this.claimNextWork({ leaseTtlMs: 30_000 });
     if (!assignment) return false;
 
     await this.executeAssignment(assignment);
@@ -257,6 +306,23 @@ export class EdgeGateway {
     const now = this.now();
     let completion: EdgeWorkCompletionPayload;
     let applyDispatched = false;
+
+    // Periodic lease heartbeat renewal while executing long-running preview/apply/undo work
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    if (this.client.ackTask && assignment.lease_token) {
+      const intervalMs = Math.max(500, this.config.leaseHeartbeatIntervalMs ?? 10_000);
+      const ackFn = this.client.ackTask.bind(this.client);
+      const token = assignment.lease_token;
+      heartbeatTimer = setInterval(() => {
+        void ackFn(assignment.lease_id, {
+          lease_token: token,
+          epoch: assignment.epoch,
+          stage: "executing",
+          lease_ttl_ms: 30_000,
+        }).catch(() => undefined);
+      }, intervalMs);
+      heartbeatTimer.unref?.();
+    }
 
     try {
       const bundle = await this.verifyAssignment(assignment);
@@ -274,6 +340,11 @@ export class EdgeGateway {
         throw new HandrailError("EDGE_UNAVAILABLE", `No database adapter configured for '${actionDef.connection}'`);
       }
 
+      const targetSem = this.getTargetSemaphore(actionDef.connection);
+      const targetBreaker = this.getTargetBreaker(actionDef.connection);
+      const runTarget = <T>(fn: () => Promise<T>): Promise<T> =>
+        targetSem.run(() => targetBreaker.execute(fn));
+
       const lease: LeaseContext = {
         proposalId: assignment.proposal.proposal_id,
         requestDigest: assignment.proposal.request_digest,
@@ -285,7 +356,7 @@ export class EdgeGateway {
       };
 
       if (assignment.task_type === "PREVIEW") {
-        const preview = await adapter.preview(plan);
+        const preview = await runTarget(() => adapter.preview(plan));
         if (preview.status === "ZERO_MATCH") {
           completion = {
             lease_id: assignment.lease_id,
@@ -389,11 +460,8 @@ export class EdgeGateway {
         }
 
         // Check durable target receipt FIRST to prevent duplicate apply on crash/retry (T19)
-        const existingReceipt = await adapter.readReceipt(
-          lease.proposalId,
-          "apply",
-          lease.requestDigest,
-          this.faultInjector
+        const existingReceipt = await runTarget(() =>
+          adapter.readReceipt(lease.proposalId, "apply", lease.requestDigest, this.faultInjector)
         );
         if (existingReceipt) {
           completion = {
@@ -405,7 +473,7 @@ export class EdgeGateway {
             receipt: existingReceipt,
           };
         } else {
-          const currentPreview = await adapter.preview(plan);
+          const currentPreview = await runTarget(() => adapter.preview(plan));
           if (currentPreview.status === "ZERO_MATCH") {
             completion = {
               lease_id: assignment.lease_id,
@@ -478,7 +546,9 @@ export class EdgeGateway {
             );
 
             applyDispatched = true;
-            const applyRes = await adapter.apply(plan, currentPreview.snapshot, lease, this.faultInjector);
+            const applyRes = await runTarget(() =>
+              adapter.apply(plan, currentPreview.snapshot, lease, this.faultInjector)
+            );
             if (applyRes.status === "APPLIED") {
               completion = {
                 lease_id: assignment.lease_id,
@@ -515,11 +585,8 @@ export class EdgeGateway {
           }
         }
       } else if (assignment.task_type === "UNDO") {
-        const existingUndo = await adapter.readReceipt(
-          lease.proposalId,
-          "undo",
-          lease.requestDigest,
-          this.faultInjector
+        const existingUndo = await runTarget(() =>
+          adapter.readReceipt(lease.proposalId, "undo", lease.requestDigest, this.faultInjector)
         );
         if (existingUndo) {
           completion = {
@@ -537,7 +604,7 @@ export class EdgeGateway {
             this.config.preimageKeysById,
             now
           );
-          const undoRes = await adapter.undo(plan, preimage, lease, this.faultInjector);
+          const undoRes = await runTarget(() => adapter.undo(plan, preimage, lease, this.faultInjector));
           if (undoRes.status === "UNDONE") {
             completion = {
               lease_id: assignment.lease_id,
@@ -570,11 +637,8 @@ export class EdgeGateway {
         }
       } else {
         // RECONCILE
-        const receipt = await adapter.readReceipt(
-          lease.proposalId,
-          "apply",
-          lease.requestDigest,
-          this.faultInjector
+        const receipt = await runTarget(() =>
+          adapter.readReceipt(lease.proposalId, "apply", lease.requestDigest, this.faultInjector)
         );
         completion = receipt
           ? {
@@ -619,6 +683,14 @@ export class EdgeGateway {
           message: (err as Error).message,
         };
       }
+    } finally {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
+    }
+
+    if (assignment.lease_token && !completion.lease_token) {
+      completion = { ...completion, lease_token: assignment.lease_token };
     }
 
     this.localStore.enqueueOutbox({

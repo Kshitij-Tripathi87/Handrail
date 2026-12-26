@@ -303,4 +303,74 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       await expect(harness.adapter.preview(plan)).rejects.toMatchObject({ code: "SELECTOR_NOT_LOCKS_SAFE" });
     });
   }
+
+  if (engine === "postgres") {
+    it("PostgreSQL stored_function execution mode executes reviewed function and verifies postcondition readback", async () => {
+      harness = await createTargetHarness(engine, "adapter-pg-stored-fn");
+      await seedCustomers(harness);
+
+      await harness.execTargetSql(`
+        CREATE OR REPLACE FUNCTION public.handrail_test_set_tier(
+          p_customer_id text,
+          p_tier text,
+          p_expected_version bigint,
+          p_executed_at timestamptz
+        ) RETURNS void LANGUAGE plpgsql AS $$
+        BEGIN
+          UPDATE public.customers
+             SET support_tier = p_tier,
+                 version = version + 1,
+                 updated_at = p_executed_at
+           WHERE customer_id = p_customer_id AND version = p_expected_version;
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'Version precondition mismatch';
+          END IF;
+        END;
+        $$;
+      `);
+
+      const fnDef = registry.register({
+        action: "customer.set_support_tier_fn",
+        version: 1,
+        connection: "crm_primary",
+        enabled: true,
+        target: {
+          table: "customers",
+          primary_key: ["customer_id"],
+          concurrency_columns: ["version"],
+          execution_mode: "stored_function",
+          function_schema: "public",
+          function_name: "handrail_test_set_tier",
+          argument_order: ["customer_id", "support_tier", "$expected_version", "$executed_at"],
+        },
+        selectors: [{ name: "customer_id", type: "string", required: true, unique: true }],
+        writable_columns: { support_tier: { type: "enum", values: ["standard", "priority"] } },
+        limits: {
+          max_rows: 1,
+          allowed_environments: ["staging"],
+          production_requires_human_approval: true,
+        },
+        sensitivity: {
+          display_columns: ["customer_id", "support_tier"],
+          redact_columns: ["email", "phone", "payment_reference"],
+        },
+        undo: {
+          mode: "conditional_restore_changed_columns",
+          require_current_value_equals_applied_value: true,
+          default_atomicity: "all_or_nothing",
+        },
+      });
+
+      const plan = compileActionPlan(fnDef, { customer_id: "cus_101", support_tier: "priority" }, registry);
+      const preview = await harness.adapter.preview(plan);
+      expect(preview.status).toBe("OK");
+      if (preview.status !== "OK") return;
+
+      const proposalId = randomUUID();
+      const applyRes = await harness.adapter.apply(plan, preview.snapshot, makeLease(proposalId, "fn-d1"));
+      expect(applyRes.status).toBe("APPLIED");
+      const receipt = await harness.adapter.readReceipt(proposalId, "apply", "fn-d1");
+      expect(receipt?.affectedCount).toBe(1);
+    });
+  }
 });

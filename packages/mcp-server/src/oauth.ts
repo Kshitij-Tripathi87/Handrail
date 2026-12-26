@@ -1,7 +1,8 @@
-import { createHash, createVerify, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
+import { createHash, createPublicKey, createVerify, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
 
 /**
- * OAuth 2.1 + RFC 8707 Resource Indicator & PKCE utilities for Handrail HTTP MCP Transport.
+ * OAuth 2.1 + RFC 8707 Resource Indicator, PKCE & dynamic JWKS key discovery/rotation
+ * for Handrail Streamable HTTP MCP Transport.
  */
 
 export interface ProtectedResourceMetadata {
@@ -23,9 +24,87 @@ export interface OAuthVerifierConfig {
   authorizationServers: string[];
   scopesSupported?: string[];
   publicKeysByKid?: Record<string, string>;
+  jwksUri?: string;
+  jwksCacheTtlMs?: number;
+  fetchImpl?: typeof fetch;
   staticTokens?: Record<string, VerifiedMcpToken>;
+  allowedOrigins?: string[];
+  maxConcurrentRequests?: number;
+  maxConcurrentPerSession?: number;
   now?: () => Date;
   maxRequestBytes?: number;
+}
+
+export class DynamicJwksResolver {
+  private cachedKeys: Record<string, string> = {};
+  private fetchedAtMs = 0;
+
+  constructor(
+    private readonly jwksUri: string,
+    private readonly ttlMs = 300_000,
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly now: () => Date = () => new Date()
+  ) {}
+
+  async getPublicKeyPem(kid: string): Promise<string | undefined> {
+    const expired = this.now().getTime() - this.fetchedAtMs >= this.ttlMs;
+    if (!expired && this.cachedKeys[kid]) {
+      return this.cachedKeys[kid];
+    }
+    await this.refresh();
+    return this.cachedKeys[kid];
+  }
+
+  async refresh(): Promise<void> {
+    const res = await this.fetchImpl(this.jwksUri, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return;
+    const body = (await res.json()) as { keys?: Array<Record<string, unknown>> };
+    const next: Record<string, string> = {};
+    for (const jwk of body.keys ?? []) {
+      if (typeof jwk.kid !== "string") continue;
+      try {
+        const keyObj = createPublicKey({ key: jwk as never, format: "jwk" });
+        next[jwk.kid] = keyObj.export({ type: "spki", format: "pem" }).toString();
+      } catch {
+        // Skip unsupported JWK entries cleanly
+      }
+    }
+    this.cachedKeys = next;
+    this.fetchedAtMs = this.now().getTime();
+  }
+}
+
+export async function verifyMcpAccessTokenAsync(
+  rawToken: string,
+  requiredScope: string,
+  cfg: OAuthVerifierConfig,
+  jwksResolver?: DynamicJwksResolver
+): Promise<
+  { ok: true; principal: VerifiedMcpToken } | { ok: false; status: 401 | 403; error: string; description: string }
+> {
+  if (!jwksResolver || cfg.staticTokens?.[rawToken]) {
+    return verifyMcpAccessToken(rawToken, requiredScope, cfg);
+  }
+  const parts = rawToken.split(".");
+  if (parts.length !== 3) {
+    return { ok: false, status: 401, error: "invalid_token", description: "Malformed Bearer JWT" };
+  }
+  let kid: string | undefined;
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as { kid?: string };
+    kid = header.kid;
+  } catch {
+    return { ok: false, status: 401, error: "invalid_token", description: "Malformed Bearer JWT header" };
+  }
+  const mergedKeys: Record<string, string> = { ...(cfg.publicKeysByKid ?? {}) };
+  if (kid && !mergedKeys[kid]) {
+    const discovered = await jwksResolver.getPublicKeyPem(kid);
+    if (discovered) mergedKeys[kid] = discovered;
+  }
+  return verifyMcpAccessToken(rawToken, requiredScope, { ...cfg, publicKeysByKid: mergedKeys });
 }
 
 export function buildProtectedResourceMetadata(cfg: OAuthVerifierConfig): ProtectedResourceMetadata {

@@ -168,6 +168,7 @@ export const EdgeTaskAssignmentPayloadSchema = z
     message_id: z.string().uuid(),
     nonce: z.string().min(1),
     lease_id: z.string().uuid(),
+    lease_token: z.string().min(1).optional(),
     epoch: z.number().int().positive(),
     task_type: EdgeTaskType,
     expires_at: z.string().datetime(),

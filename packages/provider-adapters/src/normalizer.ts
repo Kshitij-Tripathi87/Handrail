@@ -1,7 +1,8 @@
 import type { AllowedActionDescriptor } from "@handrail/sdk";
+import { normalizeConfusableIdentifier } from "./firewall.js";
 import { HandrailActionIntentSchema, type NormalizedIntentResult, type ProviderName } from "./types.js";
 
-const normalizeAuthorityKey = (key: string): string => key.toLowerCase().replace(/[^a-z0-9]/g, "");
+const normalizeAuthorityKey = (key: string): string => normalizeConfusableIdentifier(key);
 
 const FORBIDDEN_AUTHORITY_KEYS = new Set(
   [

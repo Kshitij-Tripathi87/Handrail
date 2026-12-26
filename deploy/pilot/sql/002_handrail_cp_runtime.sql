@@ -45,6 +45,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE
   ON ALL TABLES IN SCHEMA public TO handrail_cp_runtime;
 GRANT USAGE, SELECT, UPDATE
   ON ALL SEQUENCES IN SCHEMA public TO handrail_cp_runtime;
+GRANT EXECUTE
+  ON ALL FUNCTIONS IN SCHEMA public TO handrail_cp_runtime;
 
 -- Future objects created by the bootstrap/migration owner inherit the same
 -- runtime grants. Keep migrations as a separate privileged deployment step.
@@ -52,6 +54,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE handrail_cp_bootstrap IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO handrail_cp_runtime;
 ALTER DEFAULT PRIVILEGES FOR ROLE handrail_cp_bootstrap IN SCHEMA public
   GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO handrail_cp_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE handrail_cp_bootstrap IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO handrail_cp_runtime;
 
 SELECT rolname, rolcanlogin, rolsuper, rolinherit, rolcreaterole,
        rolcreatedb, rolreplication, rolbypassrls

@@ -165,6 +165,7 @@ export async function createFullPilotHarness(
 
   let cpDb = openControlPlaneSqlite(cpDbPath);
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/001_control_plane.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/002_backend_scale_and_harness.sql"), "utf8"));
 
   const targetHandle = createTempSqliteDb(`${suiteName}-target`, "WAL");
   targetHandle.db.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));
