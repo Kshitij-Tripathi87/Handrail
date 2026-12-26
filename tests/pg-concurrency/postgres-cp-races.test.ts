@@ -304,7 +304,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       action_name: "customer.set_support_tier",
       action_version: 1,
       environment: "staging",
-      parameters: { customer_id: "cus_101", support_tier: "enterprise" },
+      parameters: { customer_id: "cus_101", support_tier: "standard" },
       reason: "Payload B",
       mode: "live",
     };
@@ -314,11 +314,13 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       ...Array.from({ length: 10 }, () => service.createChangeProposal(agentA, sharedKey, bodyB)),
     ]);
 
-    const fulfilled = settled.filter((s) => s.status === "fulfilled");
+    const fulfilled = settled.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
     const conflicts = settled.filter(
       (s) => s.status === "rejected" && s.reason instanceof HandrailError && s.reason.code === "IDEMPOTENCY_CONFLICT"
     );
     expect(fulfilled.length).toBe(10);
+    expect(new Set(fulfilled.map((f) => f.proposal.id)).size).toBe(1);
+    expect(fulfilled.filter((f) => !f.duplicate).length).toBe(1);
     expect(conflicts.length).toBe(10);
   });
 
