@@ -20,6 +20,7 @@ export interface AuthConfigInfo {
   local_login_enabled: boolean;
   production_mode: boolean;
   production_approvals_enabled: boolean;
+  organization_membership_roles_enabled: boolean;
 }
 
 export interface SessionInfo {
