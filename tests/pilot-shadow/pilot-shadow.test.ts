@@ -539,7 +539,7 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
         if (challenge !== capturedChallenge) {
           return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
         }
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowSec = Math.floor(harness.clock.nowMs() / 1000);
         const token = signJwt(
           { alg: "RS256", typ: "JWT", kid: "idp-hosted-1" },
           {
@@ -598,7 +598,7 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       allowOrganizationAdministration: true,
       allowProductionApprovals: false,
       fetchFn: mockFetch,
-      now: () => Date.now(),
+      now: () => harness.clock.nowMs(),
     };
 
     const previousNodeEnv = process.env.NODE_ENV;
