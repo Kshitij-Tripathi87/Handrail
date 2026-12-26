@@ -12,3 +12,8 @@ dist/
 coverage/
 generated_docs/
 *.tsbuildinfo
+test-results/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.pyc

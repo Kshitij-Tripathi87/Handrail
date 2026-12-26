@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import {
   assertProductionSecretsSafe,
   ControlPlaneService,
@@ -10,7 +10,7 @@ import {
   resolveSecretValue,
   SqliteControlPlaneStore,
 } from "@handrail/proposal-domain";
-import { buildControlPlaneApp } from "./app.js";
+import { buildControlPlaneApp, OutboxWakeupHub } from "./app.js";
 import type { OidcConfig } from "./oidc.js";
 export * from "./app.js";
 export * from "./oidc.js";
@@ -20,6 +20,10 @@ export interface ValidatedControlPlaneConfig {
   port: number;
   sqlitePath?: string;
   databaseUrl?: string;
+  pgPoolMax: number;
+  pgIdleTimeoutMs: number;
+  pgConnectionTimeoutMs: number;
+  pgStatementTimeoutMs: number;
   cookieSecret: string;
   csrfSecret: string;
   signingKid: string;
@@ -122,6 +126,10 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
     port: Number(env.PORT ?? 3000),
     sqlitePath,
     databaseUrl: databaseUrl ?? (isProd ? undefined : "postgres://handrail:handrail@localhost:5432/handrail"),
+    pgPoolMax: Number(env.PG_POOL_MAX ?? 20),
+    pgIdleTimeoutMs: Number(env.PG_IDLE_TIMEOUT_MS ?? 30_000),
+    pgConnectionTimeoutMs: Number(env.PG_CONNECTION_TIMEOUT_MS ?? 5_000),
+    pgStatementTimeoutMs: Number(env.PG_STATEMENT_TIMEOUT_MS ?? 10_000),
     cookieSecret: resolveSecretValue(env, "COOKIE_SECRET") ?? "dev-secret-change-in-prod",
     csrfSecret: resolveSecretValue(env, "CSRF_SECRET") ?? "dev-csrf-change-in-prod",
     signingKid: kid,
@@ -133,12 +141,91 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
   };
 }
 
+/**
+ * Starts a dedicated PostgreSQL LISTEN client forwarding `handrail_outbox`
+ * wakeups into the in-process OutboxWakeupHub so sibling API replicas wake up
+ * Edge long-pollers without Redis or Kafka.
+ */
+export async function startPostgresWakeupListener(
+  connectionString: string,
+  hub: OutboxWakeupHub
+): Promise<{ close: () => Promise<void> }> {
+  let stopped = false;
+  let client: Client | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = async () => {
+    if (stopped) return;
+    const c = new Client({ connectionString });
+    client = c;
+    c.on("notification", (msg) => {
+      if (msg.channel === "handrail_outbox" && msg.payload) {
+        const [tenantId, envId] = msg.payload.split(":");
+        if (tenantId && envId) {
+          hub.notify(tenantId, envId);
+        }
+      }
+    });
+    c.on("error", () => {
+      if (!stopped) {
+        reconnectTimer = setTimeout(() => {
+          void connect();
+        }, 1000);
+        reconnectTimer.unref?.();
+      }
+    });
+    try {
+      await c.connect();
+      await c.query("LISTEN handrail_outbox");
+    } catch {
+      if (!stopped) {
+        reconnectTimer = setTimeout(() => {
+          void connect();
+        }, 1000);
+        reconnectTimer.unref?.();
+      }
+    }
+  };
+
+  await connect();
+  return {
+    close: async () => {
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (client) {
+        try {
+          await client.end();
+        } catch {
+          // ignore close errors during shutdown
+        }
+      }
+    },
+  };
+}
+
 async function main() {
   const cfg = validateControlPlaneStartupConfig(process.env);
+  const wakeupHub = new OutboxWakeupHub();
+
+  let pool: Pool | null = null;
+  let listener: { close: () => Promise<void> } | null = null;
 
   const store = cfg.sqlitePath
     ? new SqliteControlPlaneStore(openControlPlaneSqlite(cfg.sqlitePath))
-    : new PostgresControlPlaneStore(new Pool({ connectionString: cfg.databaseUrl }));
+    : (() => {
+        pool = new Pool({
+          connectionString: cfg.databaseUrl,
+          max: cfg.pgPoolMax,
+          idleTimeoutMillis: cfg.pgIdleTimeoutMs,
+          connectionTimeoutMillis: cfg.pgConnectionTimeoutMs,
+          statement_timeout: cfg.pgStatementTimeoutMs,
+        });
+        return new PostgresControlPlaneStore(pool);
+      })();
+
+  if (cfg.databaseUrl && !cfg.sqlitePath) {
+    listener = await startPostgresWakeupListener(cfg.databaseUrl, wakeupHub);
+  }
 
   const service = new ControlPlaneService(store, {
     signingKid: cfg.signingKid,
@@ -146,6 +233,7 @@ async function main() {
     signingPublicKeyPem: cfg.signingPublicKey,
     expectedAudience: cfg.expectedAudience,
     allowLoopbackWebhooks: !cfg.isProd,
+    onOutboxEnqueued: (tenantId, environmentId) => wakeupHub.notify(tenantId, environmentId),
   });
   await service.ensureSigningKeyRegistered();
 
@@ -156,8 +244,18 @@ async function main() {
     csrfSecret: cfg.csrfSecret,
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
+    wakeupHub,
     logger: true,
   });
+
+  const shutdown = async () => {
+    await app.close();
+    await listener?.close();
+    if (pool) await pool.end();
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => void shutdown());
+  process.once("SIGINT", () => void shutdown());
 
   await app.listen({ port: cfg.port, host: "0.0.0.0" });
 }

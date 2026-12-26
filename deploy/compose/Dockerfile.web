@@ -9,8 +9,10 @@ COPY apps/control-plane-api/package.json ./apps/control-plane-api/
 COPY apps/edge-gateway/package.json ./apps/edge-gateway/
 COPY apps/reference-agent/package.json ./apps/reference-agent/
 COPY apps/web/package.json ./apps/web/
+COPY apps/workers/package.json ./apps/workers/
 COPY examples/demo-agent/package.json ./examples/demo-agent/
 COPY packages/action-contracts/package.json ./packages/action-contracts/
+COPY packages/connectors/package.json ./packages/connectors/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/db-adapters/package.json ./packages/db-adapters/
 COPY packages/edge-gateway/package.json ./packages/edge-gateway/
@@ -21,6 +23,7 @@ COPY packages/policy/package.json ./packages/policy/
 COPY packages/proposal-domain/package.json ./packages/proposal-domain/
 COPY packages/provider-adapters/package.json ./packages/provider-adapters/
 COPY packages/sdk/package.json ./packages/sdk/
+COPY packages/verify/package.json ./packages/verify/
 COPY tests/package.json ./tests/
 
 RUN pnpm install --frozen-lockfile

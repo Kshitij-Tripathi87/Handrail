@@ -74,8 +74,20 @@ export const ActionDefinitionSchema = z
         table: SafeIdentifierSchema,
         primary_key: z.array(SafeIdentifierSchema).min(1),
         concurrency_columns: z.array(SafeIdentifierSchema).optional(),
+        execution_mode: z.enum(["table_update", "stored_function"]).optional(),
+        function_schema: SafeIdentifierSchema.optional(),
+        function_name: SafeIdentifierSchema.optional(),
+        argument_order: z
+          .array(z.string().min(1).max(64).regex(/^(\$[a-z_]+|[a-zA-Z_][a-zA-Z0-9_]*)$/))
+          .optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (t) =>
+          t.execution_mode !== "stored_function" ||
+          (Boolean(t.function_name) && Array.isArray(t.argument_order) && t.argument_order.length > 0),
+        "stored_function execution_mode requires target.function_name and non-empty target.argument_order"
+      ),
     selectors: z.array(SelectorDefinitionSchema).min(1),
     writable_columns: z.record(SafeIdentifierSchema, WritableColumnDefinitionSchema).refine(
       (cols) => Object.keys(cols).length > 0,

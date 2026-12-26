@@ -1,0 +1,89 @@
+name: Handrail Backend Stress Qualification (50/150 RPS PG 16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Stress qualification profile"
+        required: true
+        default: "pilot-gate"
+        type: choice
+        options:
+          - pilot-gate
+          - ci-smoke
+  schedule:
+    - cron: "0 4 * * 1" # Weekly Monday 04:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  stress-qualification:
+    name: Multi-Replica PG 16 FORCE RLS Stress & Failover Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: handrail_stress_admin
+          POSTGRES_PASSWORD: handrail_stress_admin_ci_only
+          POSTGRES_DB: handrail_cp_stress
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      HANDRAIL_PG_CP_ADMIN_URL: postgres://handrail_stress_admin:handrail_stress_admin_ci_only@127.0.0.1:5432/handrail_cp_stress
+    steps:
+      - name: Checkout exact SHA-256 source commit
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
+          actual_sha="$(git rev-parse FETCH_HEAD)"
+          test "${actual_sha}" = "${EXPECTED_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - name: Run staged PG 16 multi-replica stress, failover & probe gate
+        run: |
+          PROFILE="${{ github.event.inputs.profile || 'pilot-gate' }}"
+          if [ "${PROFILE}" = "pilot-gate" ]; then
+            pnpm --filter @handrail/tests stress:pilot
+          else
+            pnpm --filter @handrail/tests stress:smoke
+          fi
+      - name: Verify independent black-box probe receipt offline
+        run: node packages/verify/dist/cli.js --probe-receipt test-results/probe-receipt.json
+      - name: Publish scorecard to job summary
+        if: always()
+        run: |
+          if [ -f test-results/stress-scorecard.md ]; then
+            cat test-results/stress-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload stress scorecard and signed probe receipt
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: handrail-pilot-gate-stress-scorecard
+          path: test-results/**
+          if-no-files-found: warn

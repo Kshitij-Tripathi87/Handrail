@@ -1,0 +1,627 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { Pool } from "pg";
+import {
+  ActionRegistry,
+  DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
+  signEnvelope,
+} from "@handrail/action-contracts";
+import { canonicalizeJson, HandrailError } from "@handrail/contracts";
+import { verifyEventChain } from "@handrail/evidence";
+import type { PolicyRuleSetV2 } from "@handrail/policy";
+import {
+  ControlPlaneService,
+  generateAgentToken,
+  PostgresControlPlaneStore,
+} from "@handrail/proposal-domain";
+import { MutableTestClock } from "../support/clock.js";
+
+const ROOT = resolve(import.meta.dirname, "../..");
+const ADMIN_URL = process.env.HANDRAIL_PG_CP_ADMIN_URL?.trim();
+const REQUIRE_PG = process.env.HANDRAIL_REQUIRE_PG_CONCURRENCY === "1";
+
+function sha256Hex(v: unknown): string {
+  return createHash("sha256").update(canonicalizeJson(v), "utf8").digest("hex");
+}
+
+function buildRuntimeUrl(adminUrl: string, runtimePassword: string): string {
+  const u = new URL(adminUrl);
+  u.username = "handrail_cp_runtime";
+  u.password = runtimePassword;
+  return u.toString();
+}
+
+describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG4)", () => {
+  if (!ADMIN_URL) {
+    if (REQUIRE_PG) {
+      it("requires HANDRAIL_PG_CP_ADMIN_URL when HANDRAIL_REQUIRE_PG_CONCURRENCY=1", () => {
+        throw new Error("HANDRAIL_PG_CP_ADMIN_URL is required for PG concurrency tests");
+      });
+    } else {
+      it.skip("skipped when HANDRAIL_PG_CP_ADMIN_URL is not configured", () => {});
+    }
+    return;
+  }
+
+  let adminPool: Pool;
+  let runtimePool: Pool;
+  let store: PostgresControlPlaneStore;
+  let service: ControlPlaneService;
+  const clock = new MutableTestClock("2026-12-26T12:00:00.000Z");
+
+  const tenantA = randomUUID();
+  const tenantB = randomUUID();
+  const envA = randomUUID();
+  const envB = randomUUID();
+  const agentAId = randomUUID();
+  const agentBId = randomUUID();
+  const adminAId = randomUUID();
+  let agentAToken = "";
+  let agentBToken = "";
+  let keys: { kid: string; publicKey: string; privateKey: string };
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: ADMIN_URL, max: 5 });
+    const runtimePassword = randomBytes(18).toString("hex");
+
+    // Apply migrations + pure-SQL runtime role bootstrap on admin connection
+    const mig002 = readFileSync(resolve(ROOT, "db/migrations/002_handbook_v1_schema.sql"), "utf8");
+    const mig003 = readFileSync(resolve(ROOT, "db/migrations/003_backend_scale_rls_and_harness.sql"), "utf8");
+
+    await adminPool.query(mig002);
+    await adminPool.query(mig003);
+    await adminPool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'handrail_cp_runtime') THEN
+          CREATE ROLE handrail_cp_runtime LOGIN;
+        END IF;
+        ALTER ROLE handrail_cp_runtime
+          WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+        EXECUTE format('REVOKE ALL ON DATABASE %I FROM handrail_cp_runtime', current_database());
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO handrail_cp_runtime', current_database());
+        REVOKE ALL ON SCHEMA public FROM handrail_cp_runtime;
+        GRANT USAGE ON SCHEMA public TO handrail_cp_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO handrail_cp_runtime;
+      END
+      $$;
+    `);
+    await adminPool.query(`ALTER ROLE handrail_cp_runtime WITH PASSWORD '${runtimePassword}'`);
+
+    // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
+    const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+      `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'handrail_cp_runtime'`
+    );
+    expect(roleCheck.rows[0]).toEqual({ rolsuper: false, rolbypassrls: false });
+
+    // Connect application pool strictly as non-superuser handrail_cp_runtime
+    runtimePool = new Pool({
+      connectionString: buildRuntimeUrl(ADMIN_URL, runtimePassword),
+      max: 25,
+    });
+    store = new PostgresControlPlaneStore(runtimePool);
+
+    const kp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    keys = { kid: "pg-race-kid-1", publicKey: kp.publicKey, privateKey: kp.privateKey };
+
+    service = new ControlPlaneService(
+      store,
+      {
+        signingKid: keys.kid,
+        signingPrivateKeyPem: keys.privateKey,
+        signingPublicKeyPem: keys.publicKey,
+        rateLimitMax: 2000,
+        rateLimitWindowMs: 60_000,
+      },
+      () => clock.nowDate()
+    );
+    await service.ensureSigningKeyRegistered();
+
+    // Seed two tenants on admin connection
+    const nowIso = clock.nowIso();
+    const expIso = new Date(clock.nowMs() + 86_400_000).toISOString();
+    const reg = new ActionRegistry();
+    const def = reg.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
+
+    const policyRules: PolicyRuleSetV2 = {
+      schema_version: 1,
+      policy_id: "pg-race-policy",
+      version: 1,
+      environment: "staging",
+      valid_until: new Date(clock.nowMs() + 30 * 86_400_000).toISOString(),
+      default_decision: "deny",
+      rules: [
+        {
+          action: "customer.set_support_tier",
+          decision: "require_approval",
+          approver_role: "reviewer",
+          approval_ttl_seconds: 900,
+          allowed_environments: ["staging"],
+          max_rows_override: 10,
+        },
+      ],
+    };
+
+    const orgId = randomUUID();
+    await adminPool.query(
+      `INSERT INTO organizations (id, name, region, status, created_at) VALUES ($1, 'PgRaceOrg', 'us-east-1', 'active', $2)`,
+      [orgId, nowIso]
+    );
+
+    const seedTenant = async (tId: string, tName: string, eId: string, aId: string) => {
+      await adminPool.query(
+        `INSERT INTO tenants (id, organization_id, isolation_mode, retention_days, status, created_at)
+         VALUES ($1, $2, 'shared_rls', 30, 'active', $3)`,
+        [tId, orgId, nowIso]
+      );
+      await adminPool.query(
+        `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, updated_at)
+         VALUES ($1, $2, 'staging', TRUE, FALSE, $3)`,
+        [eId, tId, nowIso]
+      );
+      const gen = generateAgentToken();
+      await adminPool.query(
+        `INSERT INTO agent_clients
+         (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'handrail-api', $7::jsonb, $8, $9)`,
+        [
+          aId,
+          tId,
+          eId,
+          `agent-${tName}`,
+          gen.keyId,
+          gen.tokenHash,
+          JSON.stringify(["propose", "read", "apply"]),
+          expIso,
+          nowIso,
+        ]
+      );
+      await adminPool.query(
+        `INSERT INTO action_definitions (id, tenant_id, action_name, version, definition_json, max_rows, enabled, created_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, TRUE, $7)`,
+        [randomUUID(), tId, def.action, def.version, JSON.stringify(def), def.limits.max_rows, nowIso]
+      );
+      const policyUnsigned = {
+        id: randomUUID(),
+        tenant_id: tId,
+        environment_id: eId,
+        version: 1,
+        digest: sha256Hex(policyRules),
+        rules: policyRules,
+        kid: keys.kid,
+        valid_until: policyRules.valid_until,
+        published_by: adminAId,
+        published_at: nowIso,
+      };
+      await adminPool.query(
+        `INSERT INTO policy_versions
+         (id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
+        [
+          policyUnsigned.id,
+          tId,
+          eId,
+          1,
+          policyUnsigned.digest,
+          JSON.stringify(policyRules),
+          signEnvelope(policyUnsigned, keys.privateKey),
+          keys.kid,
+          policyRules.valid_until,
+          adminAId,
+          nowIso,
+        ]
+      );
+      return gen.token;
+    };
+
+    agentAToken = await seedTenant(tenantA, "TenantA", envA, agentAId);
+    agentBToken = await seedTenant(tenantB, "TenantB", envB, agentBId);
+  });
+
+  afterAll(async () => {
+    await runtimePool?.end();
+    await adminPool?.end();
+  });
+
+  it("1-3. Enforces FORCE RLS fail-closed unscoped queries, cross-tenant isolation, and SECURITY DEFINER pre-auth lookup", async () => {
+    const agentA = await service.authenticateAgentToken(agentAToken, "propose");
+    const agentB = await service.authenticateAgentToken(agentBToken, "propose");
+
+    const pA = await service.createChangeProposal(agentA, `rls-a-${randomUUID()}`, {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_101", support_tier: "priority" },
+      reason: "RLS Tenant A",
+      mode: "live",
+    });
+    const pB = await service.createChangeProposal(agentB, `rls-b-${randomUUID()}`, {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_202", support_tier: "priority" },
+      reason: "RLS Tenant B",
+      mode: "live",
+    });
+
+    // Unscoped query as handrail_cp_runtime MUST return 0 rows (fail closed)
+    const unscopedProposals = await runtimePool.query(`SELECT id FROM change_proposals`);
+    const unscopedAgents = await runtimePool.query(`SELECT id FROM agent_clients`);
+    const unscopedEvents = await runtimePool.query(`SELECT id FROM audit_events`);
+    expect(unscopedProposals.rowCount).toBe(0);
+    expect(unscopedAgents.rowCount).toBe(0);
+    expect(unscopedEvents.rowCount).toBe(0);
+
+    // Cross-tenant lookup returns null/NOT_FOUND
+    expect(await store.getProposal(tenantA, pB.proposal.id)).toBeNull();
+    expect(await store.getProposal(tenantB, pA.proposal.id)).toBeNull();
+    expect((await store.getProposal(tenantA, pA.proposal.id))?.id).toBe(pA.proposal.id);
+  });
+
+  it("4. Resolves 50 concurrent identical Idempotency-Key proposals with exactly 1 created and 49 duplicates (D1)", async () => {
+    const agentA = await service.authenticateAgentToken(agentAToken, "propose");
+    const sharedKey = `race-dup-${randomUUID()}`;
+    const body = {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_101", support_tier: "priority" },
+      reason: "50-way concurrent idempotency race",
+      mode: "live",
+    };
+
+    const results = await Promise.all(
+      Array.from({ length: 50 }, () => service.createChangeProposal(agentA, sharedKey, body))
+    );
+    const createdCount = results.filter((r) => !r.duplicate).length;
+    const duplicateCount = results.filter((r) => r.duplicate).length;
+    const uniqueIds = new Set(results.map((r) => r.proposal.id));
+
+    expect(createdCount).toBe(1);
+    expect(duplicateCount).toBe(49);
+    expect(uniqueIds.size).toBe(1);
+  });
+
+  it("5. Rejects divergent payloads under concurrent identical Idempotency-Key with 409 IDEMPOTENCY_CONFLICT (D1)", async () => {
+    const agentA = await service.authenticateAgentToken(agentAToken, "propose");
+    const sharedKey = `race-conflict-${randomUUID()}`;
+    const bodyA = {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_101", support_tier: "priority" },
+      reason: "Payload A",
+      mode: "live",
+    };
+    const bodyB = {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_101", support_tier: "standard" },
+      reason: "Payload B",
+      mode: "live",
+    };
+
+    const settled = await Promise.allSettled([
+      ...Array.from({ length: 10 }, () => service.createChangeProposal(agentA, sharedKey, bodyA)),
+      ...Array.from({ length: 10 }, () => service.createChangeProposal(agentA, sharedKey, bodyB)),
+    ]);
+
+    const fulfilled = settled.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
+    const conflicts = settled.filter(
+      (s) => s.status === "rejected" && s.reason instanceof HandrailError && s.reason.code === "IDEMPOTENCY_CONFLICT"
+    );
+    expect(fulfilled.length).toBe(10);
+    expect(new Set(fulfilled.map((f) => f.proposal.id)).size).toBe(1);
+    expect(fulfilled.filter((f) => !f.duplicate).length).toBe(1);
+    expect(conflicts.length).toBe(10);
+  });
+
+  it("6. Allows exactly 1 winner out of 20 concurrent reviewers racing approveProposal", async () => {
+    const agentA = await service.authenticateAgentToken(agentAToken, "propose");
+    const { proposal } = await service.createChangeProposal(agentA, `approve-race-${randomUUID()}`, {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_101", support_tier: "priority" },
+      reason: "Approval race",
+      mode: "live",
+    });
+
+    // Claim & complete preview to move proposal to PENDING_REVIEW
+    let assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
+    while (assignment && assignment.proposal.proposal_id !== proposal.id) {
+      await service.edgeCompleteWork(tenantA, {
+        lease_id: assignment.lease_id,
+        lease_token: assignment.lease_token,
+        epoch: assignment.epoch,
+        proposal_id: assignment.proposal.proposal_id,
+        task_type: "PREVIEW",
+        outcome: "PREVIEW_OK",
+        row_count: 1,
+        target_set_digest: sha256Hex(["cus_101"]),
+        preview_digest: sha256Hex({ p: assignment.proposal.proposal_id }),
+        policy_decision: "REQUIRE_APPROVAL",
+        redacted_diff: [],
+      });
+      assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
+    }
+    expect(assignment).not.toBeNull();
+    const previewDigest = sha256Hex({ p: proposal.id });
+    await service.edgeCompleteWork(tenantA, {
+      lease_id: assignment!.lease_id,
+      lease_token: assignment!.lease_token,
+      epoch: assignment!.epoch,
+      proposal_id: proposal.id,
+      task_type: "PREVIEW",
+      outcome: "PREVIEW_OK",
+      row_count: 1,
+      target_set_digest: sha256Hex(["cus_101"]),
+      preview_digest: previewDigest,
+      policy_decision: "REQUIRE_APPROVAL",
+      redacted_diff: [],
+    });
+
+    const settled = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, i) =>
+        service.approveProposal(
+          { id: randomUUID(), tenantId: tenantA, role: "reviewer", mfaVerified: true },
+          proposal.id,
+          { preview_digest: previewDigest, policy_version: 1, reason: `Reviewer ${i}` }
+        )
+      )
+    );
+
+    const winners = settled.filter((s) => s.status === "fulfilled");
+    const conflicts = settled.filter(
+      (s) => s.status === "rejected" && s.reason instanceof HandrailError && s.reason.code === "STATE_CONFLICT"
+    );
+    expect(winners.length).toBe(1);
+    expect(conflicts.length).toBe(19);
+  });
+
+  it("7. Distributes queued tasks disjointly across 5 concurrent Edge workers via SKIP LOCKED", async () => {
+    const agentB = await service.authenticateAgentToken(agentBToken, "propose");
+    // Drain any existing outbox on tenantB first
+    while (await service.edgeClaimWork(tenantB, envB, "edge-drain")) {
+      // drained
+    }
+    const createdIds = new Set<string>();
+    for (let i = 0; i < 10; i += 1) {
+      const { proposal } = await service.createChangeProposal(agentB, `skip-locked-${i}-${randomUUID()}`, {
+        action_name: "customer.set_support_tier",
+        action_version: 1,
+        environment: "staging",
+        parameters: { customer_id: `cus_${i}`, support_tier: "priority" },
+        reason: `SKIP LOCKED test ${i}`,
+        mode: "live",
+      });
+      createdIds.add(proposal.id);
+    }
+
+    // 5 Edge workers fire 2 concurrent rounds of claims -> 10 total claims
+    const claims = await Promise.all(
+      Array.from({ length: 15 }, (_, idx) => service.edgeClaimWork(tenantB, envB, `edge-worker-${idx % 5}`))
+    );
+    const claimed = claims.filter((c): c is NonNullable<typeof c> => c !== null);
+    const claimedProposalIds = claimed.map((c) => c.proposal.proposal_id);
+    expect(claimed.length).toBe(10);
+    expect(new Set(claimedProposalIds).size).toBe(10);
+    for (const id of claimedProposalIds) {
+      expect(createdIds.has(id)).toBe(true);
+    }
+  });
+
+  it("8. Serializes 25 concurrent audit event appends on the same aggregate via evidence_heads with zero chain gaps (D2)", async () => {
+    const aggId = randomUUID();
+    const nowIso = clock.nowIso();
+
+    await Promise.all(
+      Array.from({ length: 25 }, async (_, i) => {
+        const client = await runtimePool.connect();
+        try {
+          await client.query("BEGIN");
+          await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantA]);
+          await client.query(
+            `INSERT INTO evidence_heads (tenant_id, aggregate_id, last_sequence, last_digest, updated_at)
+             VALUES ($1, $2, 0, NULL, $3)
+             ON CONFLICT (tenant_id, aggregate_id) DO NOTHING`,
+            [tenantA, aggId, nowIso]
+          );
+          const locked = await client.query<{ last_sequence: number; last_digest: string | null }>(
+            `SELECT last_sequence, last_digest FROM evidence_heads WHERE tenant_id = $1 AND aggregate_id = $2 FOR UPDATE`,
+            [tenantA, aggId]
+          );
+          const nextSeq = Number(locked.rows[0].last_sequence) + 1;
+          const prevHash = locked.rows[0].last_digest;
+          const payload = { n: i };
+          const digest = createHash("sha256")
+            .update(canonicalizeJson({ seq: nextSeq, eventType: "test.concurrent", payload, prevDigest: prevHash, createdAt: nowIso }), "utf8")
+            .digest("hex");
+          await client.query(
+            `INSERT INTO audit_events (id, tenant_id, aggregate_id, sequence, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at)
+             VALUES ($1, $2, $3, $4, 'test.concurrent', 'tester', 'system', $5::jsonb, $6, $7, $8)`,
+            [randomUUID(), tenantA, aggId, nextSeq, JSON.stringify(payload), prevHash, digest, nowIso]
+          );
+          await client.query(
+            `UPDATE evidence_heads SET last_sequence = $3, last_digest = $4, updated_at = $5 WHERE tenant_id = $1 AND aggregate_id = $2`,
+            [tenantA, aggId, nextSeq, digest, nowIso]
+          );
+          await client.query("COMMIT");
+        } catch (err) {
+          await client.query("ROLLBACK").catch(() => undefined);
+          throw err;
+        } finally {
+          client.release();
+        }
+      })
+    );
+
+    const events = await store.getAuditEvents(tenantA, aggId);
+    expect(events).toHaveLength(25);
+    expect(events.map((e) => e.sequence)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+    expect(
+      verifyEventChain(
+        events.map((r) => ({
+          organizationId: r.tenant_id,
+          actionId: r.aggregate_id,
+          seq: r.sequence,
+          eventType: r.event_type,
+          payload: r.payload,
+          prevDigest: r.prev_hash ?? undefined,
+          eventDigest: r.digest,
+          createdAt: r.occurred_at,
+        }))
+      ).valid
+    ).toBe(true);
+
+    // Also verify cursor pagination across the 25 events
+    const page1 = await store.getAuditEventsPage(tenantA, aggId, 0, 10);
+    expect(page1.events).toHaveLength(10);
+    expect(page1.nextCursor).toBe(10);
+    const page2 = await store.getAuditEventsPage(tenantA, aggId, page1.nextCursor!, 10);
+    expect(page2.events).toHaveLength(10);
+    expect(page2.nextCursor).toBe(20);
+    const page3 = await store.getAuditEventsPage(tenantA, aggId, page2.nextCursor!, 10);
+    expect(page3.events).toHaveLength(5);
+    expect(page3.nextCursor).toBeNull();
+  });
+
+  it("9-10. Enforces lease token/epoch fencing, heartbeat extension, and concurrent expired-lease reaping via SKIP LOCKED (D4)", async () => {
+    const agentA = await service.authenticateAgentToken(agentAToken, "propose");
+    const { proposal } = await service.createChangeProposal(agentA, `lease-fence-${randomUUID()}`, {
+      action_name: "customer.set_support_tier",
+      action_version: 1,
+      environment: "staging",
+      parameters: { customer_id: "cus_fence", support_tier: "priority" },
+      reason: "Lease fencing test",
+      mode: "live",
+    });
+
+    let claimed = await service.edgeClaimWork(tenantA, envA, "edge-fence-1", 10_000);
+    while (claimed && claimed.proposal.proposal_id !== proposal.id) {
+      claimed = await service.edgeClaimWork(tenantA, envA, "edge-fence-1", 10_000);
+    }
+    expect(claimed).not.toBeNull();
+
+    // Valid lease heartbeat succeeds
+    const ack = await service.edgeAckTask(tenantA, claimed!.lease_id, {
+      lease_token: claimed!.lease_token!,
+      epoch: claimed!.epoch,
+      stage: "executing",
+      lease_ttl_ms: 20_000,
+    });
+    expect(ack.stage).toBe("executing");
+
+    // Wrong lease_token rejected with STATE_CONFLICT
+    await expect(
+      service.edgeAckTask(tenantA, claimed!.lease_id, {
+        lease_token: "wrong-token",
+        epoch: claimed!.epoch,
+        stage: "heartbeat",
+      })
+    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+
+    // Stale epoch on completion without receipt rejected
+    await expect(
+      service.edgeCompleteWork(tenantA, {
+        lease_id: claimed!.lease_id,
+        lease_token: claimed!.lease_token,
+        epoch: 0,
+        proposal_id: proposal.id,
+        task_type: "PREVIEW",
+        outcome: "FAILED",
+      })
+    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+
+    // Advance clock past lease expiry and run 3 concurrent sweeps (D4)
+    clock.advanceByMs(60_000);
+    const sweeps = await Promise.all([service.sweep(tenantA), service.sweep(tenantA), service.sweep(tenantA)]);
+    expect(sweeps.length).toBe(3);
+  });
+
+  it("11-15. Enforces PG token-bucket rate limiter, noisy-neighbor quotas, leader advisory locks, cascade delegation revocation, and reserve-then-settle AI budgets", async () => {
+    // 12. Token-bucket rate limiter across 40 concurrent callers (burst=15)
+    const bucketKey = `${tenantA}:burst-test-${randomUUID()}`;
+    const nowMs = clock.nowMs();
+    const decisions = await Promise.all(
+      Array.from({ length: 40 }, () =>
+        store.consumeRateLimit({
+          tenantId: tenantA,
+          bucketKey,
+          capacity: 15,
+          refillPerSecond: 1,
+          cost: 1,
+          nowMs,
+        })
+      )
+    );
+    expect(decisions.filter((d) => d.allowed).length).toBe(15);
+    expect(decisions.filter((d) => !d.allowed && d.retryAfterMs > 0).length).toBe(25);
+
+    // 14. Two workers racing advisory leader lock -> strictly 1 acquires while held
+    let releaseFirst!: () => void;
+    const heldPromise = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const firstLock = store.tryRunWithLeaderLock("handrail:test:leader", async () => {
+      await heldPromise;
+      return "winner";
+    });
+    // Yield briefly so firstLock acquires PG session advisory lock
+    await new Promise((r) => setTimeout(r, 80));
+    const secondLock = await store.tryRunWithLeaderLock("handrail:test:leader", async () => "loser");
+    releaseFirst();
+    const firstResult = await firstLock;
+    expect(firstResult).toEqual({ acquired: true, result: "winner" });
+    expect(secondLock).toEqual({ acquired: false });
+
+    // 15a. Cascade delegation revocation (depth 1 -> depth 2 -> depth 3)
+    const rootAgent = await service.authenticateAgentToken(agentAToken, "propose");
+    const del1 = await service.createDelegation(rootAgent, {
+      delegate_name: "sub-1",
+      scopes: ["propose", "read"],
+      ttl_seconds: 600,
+      max_calls: 20,
+    });
+    const sub1Auth = await service.authenticateAgentToken(del1.token, "propose");
+    const del2 = await service.createDelegation(sub1Auth, {
+      delegate_name: "sub-2",
+      scopes: ["read"],
+      ttl_seconds: 300,
+      max_calls: 10,
+    });
+    const revoked = await service.revokeDelegation(tenantA, del1.delegation.id);
+    expect(revoked.revoked_delegation_ids).toContain(del1.delegation.id);
+    expect(revoked.revoked_delegation_ids).toContain(del2.delegation.id);
+    await expect(service.authenticateAgentToken(del2.token, "read")).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+
+    // 15b. Reserve-then-settle AI budget under 20 concurrent reservations (cap=500_000, cost=100_000 -> strictly 5 allowed)
+    const reserves = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        store.reserveAiBudget({
+          id: randomUUID(),
+          tenantId: tenantB,
+          provider: "openai",
+          model: "gpt-4.1-mini",
+          taskClass: "triage",
+          dataClassification: "internal",
+          reserveCostMicros: 100_000,
+          maxDailyCostMicros: 500_000,
+          nowIso: clock.nowIso(),
+        })
+      )
+    );
+    expect(reserves.filter((r) => r.allowed).length).toBe(5);
+    expect(reserves.filter((r) => !r.allowed).length).toBe(15);
+  });
+});

@@ -6,6 +6,7 @@ import {
   classifyPreApplyRows,
   classifyUndoRows,
   quoteIdent,
+  resolveStoredFunctionArgs,
   sha256Canonical,
   type ApplyOutcome,
   type Capabilities,
@@ -182,19 +183,52 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
 
         await faultInjector?.check("before_update");
 
-        const tableSql = quoteIdent(plan.table, "mysql");
-        const ts = toMysqlTimestamp(lease.executedAtIso);
-        for (const row of check.rowsToMutate) {
-          const setSql = plan.updateColumns.map((c) => `${quoteIdent(c, "mysql")} = ?`).join(", ");
-          const setParams = plan.updateColumns.map((c) => plan.updateValues[c]);
-          const { clause, params: pkParams } = buildMysqlWhere(plan.primaryKey, row.pkValues);
-          const [res] = await conn.query<ResultSetHeader>(
-            `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = ? WHERE ${clause}`,
-            [...setParams, ts, ...pkParams]
+        if (plan.executionMode === "stored_function") {
+          if (!plan.functionName) {
+            throw new Error("Stored function execution requires functionName");
+          }
+          const fnRef = plan.functionSchema
+            ? `${quoteIdent(plan.functionSchema, "mysql")}.${quoteIdent(plan.functionName, "mysql")}`
+            : quoteIdent(plan.functionName, "mysql");
+          for (const row of check.rowsToMutate) {
+            const fnArgs = resolveStoredFunctionArgs(plan, lease, row).map((v) =>
+              typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(v) ? toMysqlTimestamp(v) : v
+            );
+            const placeholders = fnArgs.map(() => "?").join(", ");
+            await conn.query(`CALL ${fnRef}(${placeholders})`, fnArgs);
+          }
+          const postRows = await selectRowsByPks(
+            conn,
+            plan,
+            check.rowsToMutate.map((r) => r.pkValues)
           );
-          // Assert changedRows === 1 for rowsToMutate (without CLIENT_FOUND_ROWS, avoids silent no-op masking)
-          if (res.changedRows !== 1) {
-            throw new Error(`Expected 1 row changed, got changedRows=${res.changedRows}`);
+          if (postRows.length !== check.rowsToMutate.length) {
+            throw new Error("Stored procedure postcondition failed: row count mismatch");
+          }
+          for (const postRow of postRows) {
+            for (const col of plan.updateColumns) {
+              if (postRow[col] !== plan.updateValues[col]) {
+                throw new Error(
+                  `Stored procedure postcondition failed: column '${col}' expected '${String(plan.updateValues[col])}', observed '${String(postRow[col])}'`
+                );
+              }
+            }
+          }
+        } else {
+          const tableSql = quoteIdent(plan.table, "mysql");
+          const ts = toMysqlTimestamp(lease.executedAtIso);
+          for (const row of check.rowsToMutate) {
+            const setSql = plan.updateColumns.map((c) => `${quoteIdent(c, "mysql")} = ?`).join(", ");
+            const setParams = plan.updateColumns.map((c) => plan.updateValues[c]);
+            const { clause, params: pkParams } = buildMysqlWhere(plan.primaryKey, row.pkValues);
+            const [res] = await conn.query<ResultSetHeader>(
+              `UPDATE ${tableSql} SET ${setSql}, version = version + 1, updated_at = ? WHERE ${clause}`,
+              [...setParams, ts, ...pkParams]
+            );
+            // Assert changedRows === 1 for rowsToMutate (without CLIENT_FOUND_ROWS, avoids silent no-op masking)
+            if (res.changedRows !== 1) {
+              throw new Error(`Expected 1 row changed, got changedRows=${res.changedRows}`);
+            }
           }
         }
 

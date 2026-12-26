@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import {
   canonicalizeJson,
+  type AgentRunLimits,
+  type AgentRunState,
+  type AgentRunUsage,
   type DecisionSource,
   type EdgeTaskType,
+  type ExecutionAttemptStatus,
   type ProposalState,
   type TerminalReason,
+  type VerificationStatus,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -141,6 +146,23 @@ export interface ExecutionRecordRow {
   created_at: string;
 }
 
+export interface ExecutionAttemptRow {
+  id: string;
+  tenant_id: string;
+  proposal_id: string;
+  outbox_id: string;
+  edge_id: string;
+  lease_id: string;
+  lease_token: string;
+  lease_epoch: number;
+  status: ExecutionAttemptStatus;
+  verification_status: VerificationStatus;
+  target_receipt_digest: string | null;
+  error_code: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
 export interface CompensationRecordRow {
   id: string;
   tenant_id: string;
@@ -175,10 +197,15 @@ export interface OutboxEventRow {
   task_type: EdgeTaskType;
   delivery_state: "pending" | "leased" | "completed" | "dead_letter";
   lease_id: string | null;
+  lease_token?: string | null;
   epoch: number;
   lease_expires_at: string | null;
   attempts: number;
   next_attempt_at: string;
+  priority?: number;
+  dead_letter_reason?: string | null;
+  last_error_code?: string | null;
+  replayed_from_id?: string | null;
   created_at: string;
 }
 
@@ -190,12 +217,128 @@ export interface SigningKeyRow {
   created_at: string;
 }
 
+export interface TenantQuotaRow {
+  tenant_id: string;
+  max_inflight_proposals: number;
+  max_pending_outbox: number;
+  max_concurrent_runs: number;
+  max_rpm: number;
+  max_burst: number;
+  max_daily_ai_cost_micros: number;
+  updated_at: string;
+}
+
+export interface RateLimitDecision {
+  allowed: boolean;
+  remaining: number;
+  retryAfterMs: number;
+}
+
+export interface AgentRunRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  agent_id: string;
+  delegation_id: string | null;
+  status: AgentRunState;
+  objective: string;
+  allowed_actions: string[];
+  limits: AgentRunLimits;
+  usage: AgentRunUsage;
+  current_step: number;
+  cancel_requested: boolean;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface AgentStepRow {
+  id: string;
+  tenant_id: string;
+  run_id: string;
+  step_index: number;
+  kind: string;
+  status: string;
+  input_redacted: Record<string, unknown>;
+  output_redacted: Record<string, unknown>;
+  proposal_id: string | null;
+  error_code: string | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface AgentCheckpointRow {
+  id: string;
+  tenant_id: string;
+  run_id: string;
+  step_index: number;
+  state_digest: string;
+  snapshot_redacted: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface TrajectoryRecordRow {
+  id: string;
+  tenant_id: string;
+  run_id: string;
+  step_index: number;
+  record_type: string;
+  payload_redacted: Record<string, unknown>;
+  digest: string;
+  created_at: string;
+}
+
+export interface DelegationChainRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  root_agent_id: string;
+  parent_delegation_id: string | null;
+  delegate_name: string;
+  key_id: string;
+  token_hash: string;
+  depth: number;
+  max_depth: number;
+  scopes: string[];
+  allowed_actions: string[];
+  max_calls: number;
+  used_calls: number;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface AiBudgetUsageRow {
+  id: string;
+  tenant_id: string;
+  run_id: string | null;
+  provider: string;
+  model: string;
+  task_class: string;
+  data_classification: string;
+  status: "reserved" | "settled" | "released" | "expired";
+  reserved_cost_micros: number;
+  settled_cost_micros: number;
+  input_tokens: number;
+  output_tokens: number;
+  latency_ms: number;
+  created_at: string;
+  settled_at: string | null;
+}
+
 export interface CreateProposalAtomicInput {
   proposal: ChangeProposalRow;
   idempotencyId: string;
   actionScope: string;
   initialEvent: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">;
-  outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "epoch" | "lease_expires_at" | "attempts">;
+  outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
+}
+
+export interface CreateProposalAtomicResult {
+  created: boolean;
+  existingProposalId?: string;
+  existingFingerprint?: string;
 }
 
 export interface TransitionAtomicInput {
@@ -216,8 +359,16 @@ export interface TransitionAtomicInput {
   consumeApprovalProposalId?: string;
   execution?: ExecutionRecordRow;
   compensation?: CompensationRecordRow;
-  outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "epoch" | "lease_expires_at" | "attempts">;
+  outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
   completeLeaseId?: string;
+  attemptUpdate?: {
+    leaseId: string;
+    status: ExecutionAttemptStatus;
+    verificationStatus: VerificationStatus;
+    targetReceiptDigest?: string | null;
+    errorCode?: string | null;
+    finishedAt?: string | null;
+  };
   event: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">;
 }
 
@@ -234,7 +385,7 @@ export function hashAuditEvent(
 }
 
 export interface ControlPlaneStore {
-  getSigningKeys(): Promise<SigningKeyRow[]>;
+  getSigningKeys(includeRetired?: boolean): Promise<SigningKeyRow[]>;
   upsertSigningKey(key: SigningKeyRow): Promise<void>;
 
   getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null>;
@@ -277,7 +428,7 @@ export interface ControlPlaneStore {
     keyHash: string
   ): Promise<{ request_fingerprint: string; proposal_id: string } | null>;
 
-  createProposalAtomic(input: CreateProposalAtomicInput): Promise<void>;
+  createProposalAtomic(input: CreateProposalAtomicInput): Promise<CreateProposalAtomicResult>;
   getProposal(tenantId: string, proposalId: string): Promise<ChangeProposalRow | null>;
   listProposals(tenantId: string, statusFilter?: ProposalState): Promise<ChangeProposalRow[]>;
   getSnapshot(tenantId: string, proposalId: string): Promise<ProposalSnapshotRow | null>;
@@ -286,16 +437,59 @@ export interface ControlPlaneStore {
   transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean>;
 
   getAuditEvents(tenantId: string, aggregateId?: string): Promise<AuditEventRow[]>;
+  getAuditEventsPage(
+    tenantId: string,
+    aggregateId: string,
+    cursor?: number,
+    limit?: number
+  ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }>;
   getAllTenantAuditEvents(tenantId: string): Promise<AuditEventRow[]>;
+
+  consumeRateLimit(params: {
+    tenantId: string;
+    bucketKey: string;
+    capacity: number;
+    refillPerSecond: number;
+    cost?: number;
+    nowMs: number;
+  }): Promise<RateLimitDecision>;
+
+  getTenantQuota(tenantId: string): Promise<TenantQuotaRow | null>;
+  upsertTenantQuota(row: TenantQuotaRow): Promise<void>;
+  countTenantActiveWork(tenantId: string): Promise<{
+    inflightProposals: number;
+    pendingOutbox: number;
+    activeRuns: number;
+  }>;
 
   claimOutboxWork(params: {
     tenantId: string;
     environmentId: string;
+    edgeId?: string;
     leaseId: string;
+    leaseToken?: string;
     leaseExpiresAtIso: string;
     nowIso: string;
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null>;
   getOutboxByLease(tenantId: string, leaseId: string): Promise<OutboxEventRow | null>;
+  heartbeatOutboxLease(params: {
+    tenantId: string;
+    leaseId: string;
+    leaseToken: string;
+    epoch: number;
+    stage: string;
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<{ ok: boolean; reason?: string; leaseExpiresAt?: string }>;
+  listDeadLetterOutbox(tenantId: string, limit?: number): Promise<OutboxEventRow[]>;
+  replayDeadLetterOutbox(params: {
+    tenantId: string;
+    outboxId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<OutboxEventRow | null>;
 
   updateEdgeHeartbeat(params: {
     edgeId: string;
@@ -318,4 +512,70 @@ export interface ControlPlaneStore {
     nowIso: string;
     reconcileRetryDelayMs: number;
   }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }>;
+
+  listActiveTenantIds(): Promise<string[]>;
+  tryRunWithLeaderLock<T>(lockName: string, fn: () => Promise<T>): Promise<{ acquired: boolean; result?: T }>;
+  purgeExpiredOperationalRecords(params: {
+    tenantId: string;
+    olderThanIso: string;
+  }): Promise<{ rateLimitBucketsDeleted: number }>;
+
+  // Durable multi-step agent runs (Machine #2)
+  createAgentRun(row: AgentRunRow): Promise<void>;
+  getAgentRun(tenantId: string, runId: string): Promise<AgentRunRow | null>;
+  listAgentRuns(tenantId: string, limit?: number): Promise<AgentRunRow[]>;
+  updateAgentRun(params: {
+    tenantId: string;
+    runId: string;
+    status: AgentRunState;
+    currentStep?: number;
+    usage?: AgentRunUsage;
+    cancelRequested?: boolean;
+    lastError?: string | null;
+    updatedAt: string;
+  }): Promise<boolean>;
+  insertAgentStep(row: AgentStepRow): Promise<void>;
+  listAgentSteps(tenantId: string, runId: string): Promise<AgentStepRow[]>;
+  insertAgentCheckpoint(row: AgentCheckpointRow): Promise<void>;
+  getLatestAgentCheckpoint(tenantId: string, runId: string): Promise<AgentCheckpointRow | null>;
+  insertTrajectoryRecord(row: TrajectoryRecordRow): Promise<void>;
+  listTrajectoryRecords(tenantId: string, runId: string): Promise<TrajectoryRecordRow[]>;
+  expireStaleAgentRuns(tenantId: string, nowIso: string): Promise<string[]>;
+
+  // Attenuated sub-agent delegations (Phase 3)
+  createDelegation(row: DelegationChainRow): Promise<void>;
+  findDelegationByKeyId(keyId: string): Promise<DelegationChainRow | null>;
+  getDelegationById(tenantId: string, delegationId: string): Promise<DelegationChainRow | null>;
+  listDelegations(tenantId: string): Promise<DelegationChainRow[]>;
+  incrementDelegationCall(
+    tenantId: string,
+    delegationId: string
+  ): Promise<{ ok: boolean; usedCalls: number; maxCalls: number }>;
+  revokeDelegationCascade(tenantId: string, delegationId: string, revokedAtIso: string): Promise<string[]>;
+  revokeDelegationsByRootAgent(tenantId: string, rootAgentId: string, revokedAtIso: string): Promise<string[]>;
+
+  // Reserve-then-settle AI budget accounting (Phase 4)
+  reserveAiBudget(params: {
+    id: string;
+    tenantId: string;
+    runId?: string | null;
+    provider: string;
+    model: string;
+    taskClass: string;
+    dataClassification: string;
+    reserveCostMicros: number;
+    maxDailyCostMicros: number;
+    nowIso: string;
+  }): Promise<{ allowed: boolean; dailyCommittedMicros: number }>;
+  settleAiBudget(params: {
+    tenantId: string;
+    id: string;
+    status: "settled" | "released";
+    settledCostMicros: number;
+    inputTokens: number;
+    outputTokens: number;
+    latencyMs: number;
+    settledAtIso: string;
+  }): Promise<void>;
+  expireStaleAiBudgetReservations(tenantId: string, olderThanIso: string, nowIso: string): Promise<number>;
 }

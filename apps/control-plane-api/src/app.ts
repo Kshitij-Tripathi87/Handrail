@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import cookie from "@fastify/cookie";
 import csrf from "@fastify/csrf-protection";
@@ -10,7 +11,13 @@ import {
   type RbacRole,
 } from "@handrail/contracts";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
-import { HandrailTelemetry } from "@handrail/observability";
+import {
+  createTraceContext,
+  formatTraceparent,
+  HandrailTelemetry,
+  parseTraceparent,
+  type TraceContext,
+} from "@handrail/observability";
 import {
   ControlPlaneService,
   type AuthenticatedAgent,
@@ -18,6 +25,79 @@ import {
   type ControlPlaneStore,
 } from "@handrail/proposal-domain";
 import { createPkceTransaction, OidcClient, type OidcConfig, type OidcPkceTransaction } from "./oidc.js";
+
+/**
+ * In-process wakeup hub fed by local outbox inserts AND PostgreSQL LISTEN/NOTIFY
+ * (`handrail_outbox`). Purely a latency hint; authoritative task state always lives in DB.
+ */
+export class OutboxWakeupHub {
+  private readonly emitter = new EventEmitter();
+
+  constructor() {
+    this.emitter.setMaxListeners(1000);
+  }
+
+  private channel(tenantId: string, environmentId: string): string {
+    return `${tenantId}:${environmentId}`;
+  }
+
+  notify(tenantId: string, environmentId: string): void {
+    this.emitter.emit(this.channel(tenantId, environmentId), {
+      tenant_id: tenantId,
+      environment_id: environmentId,
+      notified_at: new Date().toISOString(),
+    });
+  }
+
+  subscribe(
+    tenantId: string,
+    environmentId: string,
+    listener: (payload: { tenant_id: string; environment_id: string; notified_at: string }) => void
+  ): () => void {
+    const ch = this.channel(tenantId, environmentId);
+    this.emitter.on(ch, listener);
+    return () => {
+      this.emitter.off(ch, listener);
+    };
+  }
+
+  waitForWakeup(
+    tenantId: string,
+    environmentId: string,
+    timeoutMs: number,
+    abortSignal?: AbortSignal
+  ): Promise<boolean> {
+    if (timeoutMs <= 0 || abortSignal?.aborted) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const ch = this.channel(tenantId, environmentId);
+      let settled = false;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.emitter.off(ch, onNotify);
+        abortSignal?.removeEventListener("abort", onAbort);
+      };
+      const onNotify = () => {
+        cleanup();
+        resolve(true);
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve(false);
+      }, timeoutMs);
+      timer.unref?.();
+      this.emitter.once(ch, onNotify);
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
 
 interface HumanSession {
   userId?: string;
@@ -37,6 +117,8 @@ declare module "fastify" {
     cpHuman?: AuthenticatedHuman;
     cpEdge?: { edgeId: string; tenantId: string; environmentId: string };
     cpSession: HumanSession;
+    cpTrace: TraceContext;
+    cpStartedAtMs: number;
   }
 }
 
@@ -48,12 +130,14 @@ export interface ControlPlaneAppOptions {
   edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string }>;
   oidc?: OidcConfig;
   telemetry?: HandrailTelemetry;
+  wakeupHub?: OutboxWakeupHub;
   bodyLimitBytes?: number;
   logger?: boolean;
 }
 
 export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promise<FastifyInstance> {
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
+  const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
@@ -91,6 +175,12 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   app.setErrorHandler((err, req, reply) => {
     const requestId = req.id ?? randomUUID();
     if (err instanceof HandrailError) {
+      if (err.code === "RATE_LIMITED" && err.details && typeof err.details === "object") {
+        const retryMs = (err.details as { retry_after_ms?: unknown }).retry_after_ms;
+        if (typeof retryMs === "number" && Number.isFinite(retryMs) && retryMs > 0) {
+          reply.header("Retry-After", String(Math.max(1, Math.ceil(retryMs / 1000))));
+        }
+      }
       return reply.code(err.httpStatus).send(err.toResponseBody(requestId));
     }
     const fastifyErr = err as { statusCode?: number; code?: string; message?: string };
@@ -107,6 +197,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   app.addHook("onRequest", async (req) => {
+    req.cpStartedAtMs = performance.now();
+    const incomingTp = typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined;
+    req.cpTrace = createTraceContext(parseTraceparent(incomingTp));
+
     const raw = req.cookies?.["handrail_cp_session"];
     let parsed: HumanSession = {};
     if (raw) {
@@ -120,6 +214,22 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       }
     }
     req.cpSession = parsed;
+  });
+
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (req.cpTrace) {
+      reply.header("traceparent", formatTraceparent(req.cpTrace));
+    }
+    return payload;
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    const durationMs = Math.max(0, performance.now() - (req.cpStartedAtMs ?? performance.now()));
+    telemetry.observeHistogram("handrail_api_request_duration_ms", durationMs);
+    telemetry.incLabeled("handrail_http_requests_total", {
+      method: req.method,
+      status_class: `${Math.floor(reply.statusCode / 100)}xx`,
+    });
   });
 
   async function requireAgent(req: FastifyRequest, scope: string): Promise<AuthenticatedAgent> {
@@ -152,7 +262,6 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     if (isProd) {
-      // Production requires federated OIDC identity; local password cookies are never accepted.
       if (sess.authMethod !== "oidc" || !oidcClient) {
         throw new HandrailError(
           "POLICY_UNAVAILABLE",
@@ -211,6 +320,16 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     };
     req.cpHuman = human;
     return human;
+  }
+
+  async function requireCsrf(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      (app.csrfProtection as (r: FastifyRequest, rep: FastifyReply, done: (e?: unknown) => void) => void)(
+        req,
+        reply,
+        (err?: unknown) => (err ? reject(err) : resolve())
+      );
+    });
   }
 
   async function requireEdge(req: FastifyRequest) {
@@ -430,7 +549,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("INVALID_REQUEST", "Idempotency-Key header is required");
     }
     const res = await opts.service.createChangeProposal(agent, idempotencyKey, req.body);
-    if (!res.duplicate) telemetry.inc("handrail_proposals_submitted_total");
+    if (!res.duplicate) {
+      telemetry.inc("handrail_proposals_submitted_total");
+      wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
+    }
     return reply.code(res.duplicate ? 200 : 202).send({
       proposal_id: res.proposal.id,
       status: res.proposal.status,
@@ -462,6 +584,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.get("/v1/change-proposals/:id/events", async (req) => {
     const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
     let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
@@ -470,6 +593,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const human = await requireHuman(req);
       tenantId = human.tenantId;
     }
+    if (q.cursor !== undefined || q.limit !== undefined) {
+      const cursor = q.cursor !== undefined ? Number.parseInt(q.cursor, 10) : undefined;
+      const limit = q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined;
+      if ((cursor !== undefined && !Number.isFinite(cursor)) || (limit !== undefined && !Number.isFinite(limit))) {
+        throw new HandrailError("INVALID_REQUEST", "cursor and limit must be integers");
+      }
+      return opts.service.getProposalEventsPage(tenantId, id, cursor, limit);
+    }
     return opts.service.getProposalEvents(tenantId, id);
   });
 
@@ -477,6 +608,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const agent = await requireAgent(req, "apply");
     const { id } = req.params as { id: string };
     const res = await opts.service.requestApply(agent, id);
+    wakeupHub.notify(agent.tenantId, agent.environmentId);
     return reply.code(202).send(res);
   });
 
@@ -486,13 +618,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const agent = await requireAgent(req, "propose");
       return opts.service.cancelProposal({ tenantId: agent.tenantId, id: agent.id, role: "agent" }, id);
     }
-    await new Promise<void>((resolve, reject) => {
-      (app.csrfProtection as (r: FastifyRequest, rep: FastifyReply, done: (e?: unknown) => void) => void)(
-        req,
-        reply,
-        (err?: unknown) => (err ? reject(err) : resolve())
-      );
-    });
+    await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireWriteAuthority: true });
     return opts.service.cancelProposal({ tenantId: human.tenantId, id: human.id, role: "security_admin" }, id);
   });
@@ -529,6 +655,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const { id } = req.params as { id: string };
       const res = await opts.service.requestUndo(human, id, req.body);
       telemetry.inc("handrail_undo_requested_total");
+      const detail = await opts.service.getProposalDetails(human.tenantId, id);
+      wakeupHub.notify(human.tenantId, detail.proposal.environment_id);
       return reply.code(202).send(res);
     }
   );
@@ -540,6 +668,152 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const human = await requireHuman(req, { requireWriteAuthority: true });
       const { id } = req.params as { id: string };
       return opts.service.reconcileProposal(human, id, req.body);
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // Durable Agent Runs API (Machine #2 — ADR-011)
+  // ---------------------------------------------------------------------------
+  app.post("/v1/agent-runs", async (req, reply) => {
+    const agent = await requireAgent(req, "propose");
+    const run = await opts.service.createAgentRun(agent, req.body);
+    return reply.code(201).send({ run });
+  });
+
+  app.get("/v1/agent-runs", async (req) => {
+    const q = req.query as { limit?: string };
+    const limit = q.limit ? Math.min(200, Math.max(1, Number.parseInt(q.limit, 10) || 50)) : 50;
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "read");
+      tenantId = agent.tenantId;
+    } else {
+      const human = await requireHuman(req);
+      tenantId = human.tenantId;
+    }
+    const runs = await opts.service.listAgentRuns(tenantId, limit);
+    return { runs };
+  });
+
+  app.get("/v1/agent-runs/:id", async (req) => {
+    const { id } = req.params as { id: string };
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "read");
+      tenantId = agent.tenantId;
+    } else {
+      const human = await requireHuman(req);
+      tenantId = human.tenantId;
+    }
+    return opts.service.getAgentRunDetails(tenantId, id);
+  });
+
+  app.post("/v1/agent-runs/:id/pause", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "propose");
+      tenantId = agent.tenantId;
+    } else {
+      await requireCsrf(req, reply);
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      tenantId = human.tenantId;
+    }
+    const run = await opts.service.pauseAgentRun(tenantId, id);
+    return { run };
+  });
+
+  app.post("/v1/agent-runs/:id/resume", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "propose");
+      tenantId = agent.tenantId;
+    } else {
+      await requireCsrf(req, reply);
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      tenantId = human.tenantId;
+    }
+    const run = await opts.service.resumeAgentRun(tenantId, id);
+    return { run };
+  });
+
+  app.post("/v1/agent-runs/:id/cancel", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { reason?: string };
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "propose");
+      tenantId = agent.tenantId;
+    } else {
+      await requireCsrf(req, reply);
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      tenantId = human.tenantId;
+    }
+    const run = await opts.service.cancelAgentRun(tenantId, id, body.reason);
+    return { run };
+  });
+
+  // ---------------------------------------------------------------------------
+  // Attenuated Sub-Agent Delegations API (Phase 3)
+  // ---------------------------------------------------------------------------
+  app.post("/v1/agents/delegations", async (req, reply) => {
+    const agent = await requireAgent(req, "propose");
+    const res = await opts.service.createDelegation(agent, req.body);
+    return reply.code(201).send(res);
+  });
+
+  app.get("/v1/agents/delegations", async (req) => {
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "read");
+      tenantId = agent.tenantId;
+    } else {
+      const human = await requireHuman(req);
+      tenantId = human.tenantId;
+    }
+    const delegations = await opts.service.listDelegations(tenantId);
+    return { delegations };
+  });
+
+  app.post("/v1/agents/delegations/:id/revoke", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    let tenantId: string;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "propose");
+      tenantId = agent.tenantId;
+    } else {
+      await requireCsrf(req, reply);
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      if (human.role !== "security_admin" && human.role !== "org_owner") {
+        throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
+      }
+      tenantId = human.tenantId;
+    }
+    return opts.service.revokeDelegation(tenantId, id);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Dead-Letter Outbox Inspection & Replay
+  // ---------------------------------------------------------------------------
+  app.get("/v1/outbox/dead-letter", async (req) => {
+    const human = await requireHuman(req);
+    const q = req.query as { limit?: string };
+    const limit = q.limit ? Math.min(200, Math.max(1, Number.parseInt(q.limit, 10) || 100)) : 100;
+    const tasks = await opts.service.listDeadLetterOutbox(human, limit);
+    return { tasks };
+  });
+
+  app.post(
+    "/v1/outbox/dead-letter/:id/replay",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const { id } = req.params as { id: string };
+      const body = (req.body ?? {}) as { reason?: string };
+      const res = await opts.service.replayDeadLetterOutbox(human, id, body.reason ?? "");
+      wakeupHub.notify(res.replayed_task.tenant_id, res.replayed_task.environment_id);
+      return reply.code(202).send(res);
     }
   );
 
@@ -632,13 +906,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/v1/agents/:id/revoke", { preHandler: app.csrfProtection }, async (req) => {
     const human = await requireHuman(req, { requireWriteAuthority: true });
-    if (human.role !== "security_admin" && human.role !== "org_owner") {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke agent tokens");
-    }
     const { id } = req.params as { id: string };
-    const ok = await opts.store.revokeAgent(human.tenantId, id, new Date().toISOString());
-    if (!ok) throw new HandrailError("NOT_FOUND", "Agent not found");
-    return { revoked: true, agent_id: id };
+    return opts.service.revokeAgent(human, id);
   });
 
   // ---------------------------------------------------------------------------
@@ -667,10 +936,68 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/edge/v1/work/claim", async (req, reply) => {
     const edge = await requireEdge(req);
-    const body = (req.body ?? {}) as { lease_ttl_ms?: number };
-    const assignment = await opts.service.edgeClaimWork(edge.tenantId, edge.environmentId, edge.edgeId, body.lease_ttl_ms);
-    if (!assignment) return reply.code(204).send();
-    return assignment;
+    const body = (req.body ?? {}) as { lease_ttl_ms?: number; wait_ms?: number };
+    const waitMs = Math.min(25_000, Math.max(0, Number(body.wait_ms ?? 0) || 0));
+    const deadline = performance.now() + waitMs;
+
+    const ac = new AbortController();
+    const onClose = () => ac.abort();
+    req.raw.once("close", onClose);
+    try {
+      while (true) {
+        const assignment = await opts.service.edgeClaimWork(
+          edge.tenantId,
+          edge.environmentId,
+          edge.edgeId,
+          body.lease_ttl_ms
+        );
+        if (assignment) return assignment;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0 || ac.signal.aborted) {
+          return reply.code(204).send();
+        }
+        await wakeupHub.waitForWakeup(edge.tenantId, edge.environmentId, remaining, ac.signal);
+      }
+    } finally {
+      req.raw.off("close", onClose);
+    }
+  });
+
+  app.get("/edge/v1/work/stream", async (req, reply) => {
+    const edge = await requireEdge(req);
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    reply.raw.write(`: connected edge=${edge.edgeId}\n\n`);
+
+    const unsubscribe = wakeupHub.subscribe(edge.tenantId, edge.environmentId, (payload) => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`event: work_available\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    });
+    const keepalive = setInterval(() => {
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(": ping\n\n");
+      }
+    }, 15_000);
+    keepalive.unref?.();
+
+    const cleanup = () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    };
+    req.raw.once("close", cleanup);
+    req.raw.once("error", cleanup);
+  });
+
+  app.post("/edge/v1/tasks/:id/ack", async (req) => {
+    const edge = await requireEdge(req);
+    const { id } = req.params as { id: string };
+    return opts.service.edgeAckTask(edge.tenantId, id, req.body);
   });
 
   app.post("/edge/v1/work/complete", async (req) => {
@@ -681,7 +1008,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     else if (payload.outcome === "FAILED") telemetry.inc("handrail_executions_failed_total");
     else if (payload.outcome === "UNDONE") telemetry.inc("handrail_undo_completed_total");
     else if (payload.outcome === "UNDO_BLOCKED") telemetry.inc("handrail_undo_blocked_total");
-    else if (payload.outcome === "RECONCILIATION_REQUIRED") telemetry.inc("handrail_reconciliation_required_total");
+    else if (payload.outcome === "RECONCILIATION_REQUIRED") {
+      telemetry.inc("handrail_reconciliation_required_total");
+      wakeupHub.notify(edge.tenantId, edge.environmentId);
+    }
     return opts.service.edgeCompleteWork(edge.tenantId, payload);
   });
 

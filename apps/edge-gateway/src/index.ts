@@ -10,8 +10,14 @@ import { isAbsolute } from "node:path";
 import { Pool as PgPool } from "pg";
 import mysql from "mysql2/promise";
 import { createMysqlAdapter, createPostgresAdapter, createSqliteAdapter, openSqliteConnection, type DatabaseAdapter } from "@handrail/db-adapters";
-import { EdgeGateway, EdgeLocalStore, type EdgeControlPlaneClient, type EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
-import type { EdgeTaskAssignment } from "@handrail/contracts";
+import {
+  EdgeGateway,
+  EdgeLocalStore,
+  EdgeWorkerPool,
+  type EdgeControlPlaneClient,
+  type EdgeWorkCompletionPayload,
+} from "@handrail/edge-gateway-core";
+import type { EdgeTaskAckRequest, EdgeTaskAssignment } from "@handrail/contracts";
 import type { SignedPolicyBundle } from "@handrail/action-contracts";
 
 function readSecretEnv(env: NodeJS.ProcessEnv, name: string, required = true): string | undefined {
@@ -48,6 +54,10 @@ export interface ValidatedEdgeRuntimeConfig {
   policyBundleMaxAgeSeconds: number;
   pollMs: number;
   bundleRefreshMs: number;
+  concurrency: number;
+  maxTargetConcurrency: number;
+  claimWaitMs: number;
+  drainTimeoutMs: number;
 }
 
 export function validateEdgeRuntimeConfig(env: NodeJS.ProcessEnv): ValidatedEdgeRuntimeConfig {
@@ -147,6 +157,10 @@ export function validateEdgeRuntimeConfig(env: NodeJS.ProcessEnv): ValidatedEdge
     policyBundleMaxAgeSeconds: Number(env.HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS ?? 300),
     pollMs: Number(env.HANDRAIL_EDGE_POLL_MS ?? 2000),
     bundleRefreshMs: Number(env.HANDRAIL_EDGE_BUNDLE_REFRESH_MS ?? 60_000),
+    concurrency: Number(env.HANDRAIL_EDGE_CONCURRENCY ?? 8),
+    maxTargetConcurrency: Number(env.HANDRAIL_TARGET_MAX_CONCURRENCY ?? 4),
+    claimWaitMs: Number(env.HANDRAIL_EDGE_CLAIM_WAIT_MS ?? 15_000),
+    drainTimeoutMs: Number(env.HANDRAIL_EDGE_DRAIN_TIMEOUT_MS ?? 20_000),
   };
 }
 
@@ -168,8 +182,11 @@ async function main() {
     preimageKeyBuf,
     localDbPath,
     policyBundleMaxAgeSeconds,
-    pollMs,
     bundleRefreshMs,
+    concurrency,
+    maxTargetConcurrency,
+    claimWaitMs,
+    drainTimeoutMs,
   } = cfg;
 
   let adapter: DatabaseAdapter;
@@ -238,6 +255,9 @@ async function main() {
       if (!res.ok) throw new Error(`HTTP ${res.status} claiming work`);
       return (await res.json()) as EdgeTaskAssignment;
     },
+    async ackTask(leaseId: string, body: EdgeTaskAckRequest) {
+      return httpPost<{ lease_expires_at?: string }>(`/edge/v1/tasks/${encodeURIComponent(leaseId)}/ack`, body);
+    },
     async completeWork(payload: EdgeWorkCompletionPayload) {
       await httpPost("/edge/v1/work/complete", payload);
     },
@@ -251,6 +271,7 @@ async function main() {
       environmentName,
       shadowOnly,
       policyBundleMaxAgeSeconds,
+      maxTargetConcurrency,
       preimageKeyId,
       preimageKeysById: { [preimageKeyId]: preimageKeyBuf },
     },
@@ -259,24 +280,27 @@ async function main() {
     localStore,
   });
 
-  await gateway.refreshBundle();
-  let lastRefresh = Date.now();
+  const pool = new EdgeWorkerPool({
+    gateway,
+    concurrency,
+    claimWaitMs,
+    bundleRefreshIntervalMs: bundleRefreshMs,
+    drainTimeoutMs,
+    onError: (err, workerId) => {
+      console.error(JSON.stringify({ ts: new Date().toISOString(), edgeId, workerId, error: err.message }));
+    },
+  });
 
-  while (true) {
-    try {
-      if (Date.now() - lastRefresh >= bundleRefreshMs) {
-        await gateway.refreshBundle();
-        lastRefresh = Date.now();
-      }
-      const worked = await gateway.pollOnce();
-      if (!worked) {
-        await new Promise((r) => setTimeout(r, pollMs));
-      }
-    } catch (err) {
-      console.error(JSON.stringify({ ts: new Date().toISOString(), edgeId, error: (err as Error).message }));
-      await new Promise((r) => setTimeout(r, pollMs));
-    }
-  }
+  const shutdown = async () => {
+    const res = await pool.stop();
+    localStore.close();
+    console.log(JSON.stringify({ ts: new Date().toISOString(), edgeId, event: "shutdown", ...res }));
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => void shutdown());
+  process.once("SIGINT", () => void shutdown());
+
+  await pool.start();
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
