@@ -36,36 +36,21 @@ COPY packages/edge-gateway ./packages/edge-gateway
 COPY packages/proposal-domain ./packages/proposal-domain
 COPY apps/control-plane-api ./apps/control-plane-api
 
-RUN pnpm --filter @handrail/control-plane-api... build
+RUN pnpm --filter @handrail/control-plane-api... build \
+  && pnpm --filter @handrail/control-plane-api --prod --legacy --offline deploy /prod
 
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/packages/contracts/package.json ./packages/contracts/
-COPY --from=builder --chown=node:node /app/packages/contracts/dist ./packages/contracts/dist
-COPY --from=builder --chown=node:node /app/packages/contracts/node_modules ./packages/contracts/node_modules
-COPY --from=builder --chown=node:node /app/packages/action-contracts/package.json ./packages/action-contracts/
-COPY --from=builder --chown=node:node /app/packages/action-contracts/dist ./packages/action-contracts/dist
-COPY --from=builder --chown=node:node /app/packages/action-contracts/node_modules ./packages/action-contracts/node_modules
-COPY --from=builder --chown=node:node /app/packages/policy/package.json ./packages/policy/
-COPY --from=builder --chown=node:node /app/packages/policy/dist ./packages/policy/dist
-COPY --from=builder --chown=node:node /app/packages/policy/node_modules ./packages/policy/node_modules
-COPY --from=builder --chown=node:node /app/packages/evidence/package.json ./packages/evidence/
-COPY --from=builder --chown=node:node /app/packages/evidence/dist ./packages/evidence/dist
-COPY --from=builder --chown=node:node /app/packages/evidence/node_modules ./packages/evidence/node_modules
-COPY --from=builder --chown=node:node /app/packages/observability/package.json ./packages/observability/
-COPY --from=builder --chown=node:node /app/packages/observability/dist ./packages/observability/dist
-COPY --from=builder --chown=node:node /app/packages/observability/node_modules ./packages/observability/node_modules
-COPY --from=builder --chown=node:node /app/packages/proposal-domain/package.json ./packages/proposal-domain/
-COPY --from=builder --chown=node:node /app/packages/proposal-domain/dist ./packages/proposal-domain/dist
-COPY --from=builder --chown=node:node /app/packages/proposal-domain/node_modules ./packages/proposal-domain/node_modules
-COPY --from=builder --chown=node:node /app/apps/control-plane-api/package.json ./apps/control-plane-api/
-COPY --from=builder --chown=node:node /app/apps/control-plane-api/dist ./apps/control-plane-api/dist
-COPY --from=builder --chown=node:node /app/apps/control-plane-api/node_modules ./apps/control-plane-api/node_modules
+RUN apk upgrade --no-cache \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn*
+
+COPY --from=builder --chown=node:node /prod/package.json ./package.json
+COPY --from=builder --chown=node:node /prod/dist ./dist
+COPY --from=builder --chown=node:node /prod/node_modules ./node_modules
 
 USER node
 EXPOSE 3000
@@ -73,4 +58,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-CMD ["node", "apps/control-plane-api/dist/index.js"]
+CMD ["node", "dist/index.js"]
