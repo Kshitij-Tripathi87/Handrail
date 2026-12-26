@@ -70,8 +70,15 @@ function parseOidcConfig(env: NodeJS.ProcessEnv): OidcConfig | undefined {
     ?.split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  if (env.NODE_ENV === "production" && (!allowedGroups || allowedGroups.length === 0)) {
-    throw new Error("HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS must contain at least one approved observer group in production");
+  const allowOrganizationAdministration = env.HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN === "true";
+  if (
+    env.NODE_ENV === "production" &&
+    !allowOrganizationAdministration &&
+    (!allowedGroups || allowedGroups.length === 0)
+  ) {
+    throw new Error(
+      "HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS must contain at least one approved observer group in production observer mode"
+    );
   }
   return {
     issuer,
@@ -83,7 +90,7 @@ function parseOidcConfig(env: NodeJS.ProcessEnv): OidcConfig | undefined {
     allowedAuditorGroups: allowedGroups && allowedGroups.length > 0 ? allowedGroups : undefined,
     // Membership roles are opt-in for hosted organization administration.
     // This does not enable customer target writes; Gate G7 remains separate.
-    allowOrganizationAdministration: env.HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN === "true",
+    allowOrganizationAdministration,
     allowProductionApprovals: false,
     allowHttpIssuer: env.NODE_ENV !== "production" && env.HANDRAIL_OIDC_ALLOW_HTTP === "true",
   };
