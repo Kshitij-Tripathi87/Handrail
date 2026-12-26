@@ -835,7 +835,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.resumeAgentRun(tenantId, id);
@@ -851,7 +854,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.cancelAgentRun(tenantId, id, body.reason);
