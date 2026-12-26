@@ -142,6 +142,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
   const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
+  // OIDC and session timing share the configured clock; production defaults to wall time.
+  const clockNow = () => opts.oidc?.now?.() ?? Date.now();
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
     logger: opts.logger
@@ -255,7 +257,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!sess?.userId || !sess.tenantId) {
       throw new HandrailError("UNAUTHENTICATED", "No authenticated human session");
     }
-    const nowMs = Date.now();
+    const nowMs = clockNow();
     if (
       !Number.isSafeInteger(sess.issuedAtMs) ||
       !Number.isSafeInteger(sess.expiresAtMs) ||
@@ -431,7 +433,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
-    const tx = createPkceTransaction(Date.now());
+    const tx = createPkceTransaction(clockNow());
     const authUrl = await oidcClient.buildAuthorizationUrl(tx);
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
@@ -474,7 +476,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
     }
 
-    if (Date.now() >= tx.expiresAtMs || tx.state !== q.state) {
+    if (clockNow() >= tx.expiresAtMs || tx.state !== q.state) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
@@ -536,7 +538,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
     const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
     const sessionRole = rolePriority.find((role) => sessionRoles.includes(role)) ?? "auditor";
-    const issuedAtMs = Date.now();
+    const issuedAtMs = clockNow();
     const sessionPayload: HumanSession = {
       userId: sessionUserId,
       tenantId: principal.tenantId,
