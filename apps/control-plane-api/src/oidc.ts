@@ -33,8 +33,10 @@ export interface OidcConfig {
   scopes?: string;
   roleClaim?: string;
   allowedAuditorGroups?: string[];
-  /** Default false: keeps partner pilot read-only (Gate G7 required before enabling). */
+  /** Default false: keeps target execution/approval disabled until a separate G7 authorization. */
   allowProductionApprovals?: boolean;
+  /** Enables tenant membership roles for Control Plane administration; does not enable target writes. */
+  allowOrganizationAdministration?: boolean;
   maxMfaAgeSeconds?: number;
   maxIdTokenAgeSeconds?: number;
   allowedMfaAcrValues?: string[];
@@ -73,6 +75,8 @@ export interface VerifiedOidcPrincipal {
   mfaVerifiedViaIdp: boolean;
   groups: string[];
   email?: string;
+  emailVerified: boolean;
+  mfaVerifiedAtMs?: number;
 }
 
 export function createPkceTransaction(nowMs = Date.now(), ttlMs = 10 * 60 * 1000): OidcPkceTransaction {
@@ -261,6 +265,7 @@ export class OidcClient {
       amr?: unknown;
       acr?: unknown;
       email?: string;
+      email_verified?: boolean;
       [key: string]: unknown;
     };
     try {
@@ -342,12 +347,17 @@ export class OidcClient {
         ? [rawGroups]
         : [];
 
-    if (!this.config.allowedAuditorGroups || this.config.allowedAuditorGroups.length === 0) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC observer group allowlist is not configured");
-    }
-    const allowed = groups.some((g) => this.config.allowedAuditorGroups!.includes(g));
-    if (!allowed) {
-      throw new HandrailError("FORBIDDEN", "OIDC principal is not a member of an authorized Handrail pilot group");
+    // In partner observer mode, require the explicit IdP group allowlist.
+    // Hosted organization mode uses the verified issuer+subject and active
+    // tenant membership/role bindings as its authorization boundary.
+    if (!this.config.allowOrganizationAdministration) {
+      if (!this.config.allowedAuditorGroups || this.config.allowedAuditorGroups.length === 0) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "OIDC observer group allowlist is not configured");
+      }
+      const allowed = groups.some((g) => this.config.allowedAuditorGroups!.includes(g));
+      if (!allowed) {
+        throw new HandrailError("FORBIDDEN", "OIDC principal is not a member of an authorized Handrail pilot group");
+      }
     }
 
     const amrList = Array.isArray(payload.amr)
@@ -373,6 +383,10 @@ export class OidcClient {
       mfaVerifiedViaIdp,
       groups,
       email: typeof payload.email === "string" ? payload.email : undefined,
+      emailVerified: payload.email_verified === true,
+      mfaVerifiedAtMs: mfaVerifiedViaIdp && typeof payload.auth_time === "number"
+        ? payload.auth_time * 1000
+        : undefined,
     };
   }
 }
