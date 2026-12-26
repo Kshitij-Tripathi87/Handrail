@@ -803,4 +803,53 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     }
   });
 
+  it("17. Resolves federated identities through the production store and applies membership revocation/role expiry immediately", async () => {
+    const issuer = "https://idp.store-methods.example/";
+    const subject = "store-methods-" + randomUUID();
+    const identityId = await store.upsertFederatedIdentity({
+      issuer,
+      subject,
+      email: "Store.Methods@Example.Test",
+      emailVerified: true,
+    });
+    expect(await store.findActiveFederatedIdentityId(issuer, subject)).toBe(identityId);
+
+    const userId = randomUUID();
+    const conflictUserId = randomUUID();
+    const createdAt = clock.nowIso();
+    await adminPool.query(
+      "INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at) " +
+      "VALUES ($1, $2, $3, 'reviewer', 'active', FALSE, NULL, $4), " +
+      "($5, $2, $6, 'auditor', 'active', FALSE, NULL, $4)",
+      [userId, tenantA, "oidc:" + subject, createdAt, conflictUserId, "conflict:" + subject]
+    );
+    await adminPool.query(
+      "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source, expires_at) " +
+      "VALUES ($1, $2, 'reviewer', 'provisioning', NULL), " +
+      "($1, $2, 'policy_admin', 'provisioning', $3)",
+      [tenantA, userId, new Date(Date.now() - 60_000).toISOString()]
+    );
+
+    await store.linkFederatedIdentityToUser(tenantA, identityId, userId);
+    const membership = await store.getActiveFederatedIdentityMembership(tenantA, identityId);
+    expect(membership?.user.id).toBe(userId);
+    expect(membership?.roles).toEqual(["reviewer"]);
+
+    await expect(
+      store.linkFederatedIdentityToUser(tenantA, identityId, conflictUserId)
+    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+
+    await adminPool.query(
+      "UPDATE identity_memberships SET status = 'revoked', updated_at = now() WHERE tenant_id = $1 AND identity_id = $2",
+      [tenantA, identityId]
+    );
+    expect(await store.getActiveFederatedIdentityMembership(tenantA, identityId)).toBeNull();
+
+    await adminPool.query(
+      "UPDATE identity_accounts SET status = 'disabled', updated_at = now() WHERE id = $1",
+      [identityId]
+    );
+    expect(await store.findActiveFederatedIdentityId(issuer, subject)).toBeNull();
+  });
+
 });
