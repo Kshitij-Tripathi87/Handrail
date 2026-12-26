@@ -824,10 +824,10 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       [userId, tenantA, "oidc:" + subject, createdAt, conflictUserId, "conflict:" + subject]
     );
     await adminPool.query(
-      "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source, expires_at) " +
-      "VALUES ($1, $2, 'reviewer', 'provisioning', NULL), " +
-      "($1, $2, 'policy_admin', 'provisioning', $3)",
-      [tenantA, userId, new Date("2000-01-01T00:00:00.000Z").toISOString()]
+      "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source, granted_at, expires_at) " +
+      "VALUES ($1, $2, 'reviewer', 'provisioning', now(), NULL), " +
+      "($1, $2, 'policy_admin', 'provisioning', '1999-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z')",
+      [tenantA, userId]
     );
 
     await store.linkFederatedIdentityToUser(tenantA, identityId, userId);
