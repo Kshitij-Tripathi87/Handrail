@@ -20,6 +20,7 @@ import {
 } from "@handrail/observability";
 import {
   ControlPlaneService,
+  hasAuthenticatedHumanRole,
   type AuthenticatedAgent,
   type AuthenticatedHuman,
   type ControlPlaneStore,
@@ -103,8 +104,10 @@ interface HumanSession {
   userId?: string;
   tenantId?: string;
   role?: RbacRole;
+  roles?: RbacRole[];
   mfaVerified?: boolean;
   mfaVerifiedViaIdp?: boolean;
+  mfaVerifiedAtMs?: number;
   authMethod?: "local_dev" | "oidc";
   subject?: string;
   issuedAtMs?: number;
@@ -139,6 +142,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
   const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
+  // OIDC and session timing share the configured clock; production defaults to wall time.
+  const clockNow = () => opts.oidc?.now?.() ?? Date.now();
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
     logger: opts.logger
@@ -245,49 +250,103 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   async function requireHuman(
     req: FastifyRequest,
-    options: { requireWriteAuthority?: boolean } = {}
+    options: { requireWriteAuthority?: boolean; requireControlPlaneAdmin?: boolean } = {}
   ): Promise<AuthenticatedHuman> {
     const isProd = process.env.NODE_ENV === "production";
     const sess = req.cpSession;
     if (!sess?.userId || !sess.tenantId) {
       throw new HandrailError("UNAUTHENTICATED", "No authenticated human session");
     }
+    const nowMs = clockNow();
     if (
       !Number.isSafeInteger(sess.issuedAtMs) ||
       !Number.isSafeInteger(sess.expiresAtMs) ||
-      Date.now() >= (sess.expiresAtMs ?? 0) ||
-      (sess.issuedAtMs ?? Number.MAX_SAFE_INTEGER) > Date.now() + 60_000
+      nowMs >= (sess.expiresAtMs ?? 0) ||
+      (sess.issuedAtMs ?? Number.MAX_SAFE_INTEGER) > nowMs + 60_000
     ) {
       throw new HandrailError("UNAUTHENTICATED", "Human session is expired or invalid");
     }
 
     if (isProd) {
-      if (sess.authMethod !== "oidc" || !oidcClient) {
+      if (sess.authMethod !== "oidc" || !oidcClient || !opts.oidc) {
         throw new HandrailError(
           "POLICY_UNAVAILABLE",
           "Production human access requires federated OIDC authentication"
         );
       }
-      if (options.requireWriteAuthority) {
-        if (!opts.oidc?.allowProductionApprovals || !sess.mfaVerifiedViaIdp) {
-          throw new HandrailError(
-            "POLICY_UNAVAILABLE",
-            "Production write/approval actions are disabled in shadow-only pilot mode until verified IdP MFA and Gate G7 launch approval"
-          );
+
+      const maxMfaAgeMs = (opts.oidc.maxMfaAgeSeconds ?? 900) * 1000;
+      const mfaVerifiedAtMs = sess.mfaVerifiedAtMs;
+      const freshIdpMfa = Boolean(
+        sess.mfaVerifiedViaIdp &&
+        Number.isSafeInteger(mfaVerifiedAtMs) &&
+        (mfaVerifiedAtMs ?? Number.MAX_SAFE_INTEGER) <= nowMs + 60_000 &&
+        nowMs - (mfaVerifiedAtMs ?? 0) <= maxMfaAgeMs
+      );
+
+      if (options.requireWriteAuthority && (!opts.oidc.allowProductionApprovals || !freshIdpMfa)) {
+        throw new HandrailError(
+          "POLICY_UNAVAILABLE",
+          "Customer target writes remain disabled until Gate G7 is approved and a fresh IdP MFA step-up is present"
+        );
+      }
+      if (options.requireControlPlaneAdmin && (!opts.oidc.allowOrganizationAdministration || !freshIdpMfa)) {
+        throw new HandrailError(
+          "FORBIDDEN",
+          "Control Plane administration requires enabled organization membership roles and a fresh IdP MFA step-up"
+        );
+      }
+
+      if (!opts.oidc.allowOrganizationAdministration) {
+        // Backward-compatible single-tenant shadow observer mode: OIDC is
+        // admitted only as auditor and cannot invoke configuration or target writes.
+        const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
+        if (existingUser && existingUser.status !== "active") {
+          throw new HandrailError("UNAUTHENTICATED", "Federated user account has been revoked");
         }
+        const human: AuthenticatedHuman = {
+          id: existingUser?.id ?? sess.userId,
+          tenantId: sess.tenantId,
+          role: "auditor",
+          roles: ["auditor"],
+          mfaVerified: freshIdpMfa,
+        };
+        req.cpHuman = human;
+        return human;
       }
-      const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
-      if (existingUser && existingUser.status !== "active") {
-        throw new HandrailError("UNAUTHENTICATED", "Federated user account has been revoked");
+
+      const findIdentityId = opts.store.findActiveFederatedIdentityId;
+      const getMembership = opts.store.getActiveFederatedIdentityMembership;
+      if (typeof findIdentityId !== "function" || typeof getMembership !== "function") {
+        throw new HandrailError(
+          "POLICY_UNAVAILABLE",
+          "Production federated membership storage is unavailable; apply the production identity migration"
+        );
       }
-      const resolvedRole: RbacRole = opts.oidc?.allowProductionApprovals && existingUser
-        ? (existingUser.role as RbacRole)
-        : "auditor";
+
+      const subject = sess.subject ?? sess.userId;
+      const identityId = await findIdentityId.call(opts.store, opts.oidc.issuer, subject);
+      if (!identityId) {
+        throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
+      }
+
+      const membership = await getMembership.call(opts.store, sess.tenantId, identityId);
+      if (!membership || membership.user.id !== sess.userId) {
+        throw new HandrailError("UNAUTHENTICATED", "Tenant membership is inactive, revoked or changed");
+      }
+      if (membership.roles.length === 0) {
+        throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+      }
+
+      const roles = membership.roles;
+      const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
+      const primaryRole = rolePriority.find((role) => roles.includes(role)) ?? "auditor";
       const human: AuthenticatedHuman = {
-        id: existingUser?.id ?? sess.userId,
+        id: membership.user.id,
         tenantId: sess.tenantId,
-        role: resolvedRole,
-        mfaVerified: Boolean(sess.mfaVerifiedViaIdp),
+        role: primaryRole,
+        roles,
+        mfaVerified: freshIdpMfa,
       };
       req.cpHuman = human;
       return human;
@@ -302,6 +361,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         id: existingUser?.id ?? sess.userId,
         tenantId: sess.tenantId,
         role: (sess.role ?? "auditor") as RbacRole,
+        roles: sess.roles,
         mfaVerified: Boolean(sess.mfaVerifiedViaIdp),
       };
       req.cpHuman = human;
@@ -316,6 +376,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       id: user.id,
       tenantId: user.tenant_id,
       role: user.role as RbacRole,
+      roles: [user.role as RbacRole],
       mfaVerified: user.mfa_verified,
     };
     req.cpHuman = human;
@@ -364,6 +425,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       local_login_enabled: !isProd,
       production_mode: isProd,
       production_approvals_enabled: Boolean(opts.oidc?.allowProductionApprovals),
+      organization_membership_roles_enabled: Boolean(opts.oidc?.allowOrganizationAdministration),
     };
   });
 
@@ -371,7 +433,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
-    const tx = createPkceTransaction(Date.now());
+    const tx = createPkceTransaction(clockNow());
     const authUrl = await oidcClient.buildAuthorizationUrl(tx);
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
@@ -414,7 +476,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
     }
 
-    if (Date.now() >= tx.expiresAtMs || tx.state !== q.state) {
+    if (clockNow() >= tx.expiresAtMs || tx.state !== q.state) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
@@ -426,13 +488,65 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
     }
 
-    const issuedAtMs = Date.now();
+    let sessionUserId = existingUser?.id ?? principal.sub;
+    let sessionRoles: RbacRole[] = [principal.role];
+    if (process.env.NODE_ENV === "production" && opts.oidc?.allowOrganizationAdministration === true) {
+      const upsertIdentity = opts.store.upsertFederatedIdentity;
+      const findIdentityId = opts.store.findActiveFederatedIdentityId;
+      const linkMembership = opts.store.linkFederatedIdentityToUser;
+      const getMembership = opts.store.getActiveFederatedIdentityMembership;
+      if (
+        typeof upsertIdentity !== "function" ||
+        typeof findIdentityId !== "function" ||
+        typeof linkMembership !== "function" ||
+        typeof getMembership !== "function" ||
+        !opts.oidc
+      ) {
+        throw new HandrailError(
+          "POLICY_UNAVAILABLE",
+          "Production identity membership storage is unavailable; apply the production identity migration"
+        );
+      }
+
+      await upsertIdentity.call(opts.store, {
+        issuer: opts.oidc.issuer,
+        subject: principal.sub,
+        email: principal.email,
+        emailVerified: principal.emailVerified,
+      });
+      const identityId = await findIdentityId.call(opts.store, opts.oidc.issuer, principal.sub);
+      if (!identityId) {
+        throw new HandrailError("UNAUTHENTICATED", "Federated identity is disabled or not active");
+      }
+
+      // Preserve pre-provisioned users during migration: only an exact existing
+      // issuer subject under this configured tenant is linked automatically.
+      if (existingUser) {
+        await linkMembership.call(opts.store, principal.tenantId, identityId, existingUser.id);
+      }
+      const membership = await getMembership.call(opts.store, principal.tenantId, identityId);
+      if (!membership || membership.user.status !== "active") {
+        throw new HandrailError("FORBIDDEN", "This federated identity has no active membership in the selected Handrail organization");
+      }
+      if (membership.roles.length === 0) {
+        throw new HandrailError("FORBIDDEN", "This organization membership has no active Handrail role");
+      }
+
+      sessionUserId = membership.user.id;
+      sessionRoles = opts.oidc.allowOrganizationAdministration ? membership.roles : (["auditor"] as RbacRole[]);
+    }
+
+    const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
+    const sessionRole = rolePriority.find((role) => sessionRoles.includes(role)) ?? "auditor";
+    const issuedAtMs = clockNow();
     const sessionPayload: HumanSession = {
-      userId: existingUser?.id ?? principal.sub,
+      userId: sessionUserId,
       tenantId: principal.tenantId,
-      role: principal.role,
+      role: sessionRole,
+      roles: sessionRoles,
       mfaVerified: principal.mfaVerifiedViaIdp,
       mfaVerifiedViaIdp: principal.mfaVerifiedViaIdp,
+      mfaVerifiedAtMs: principal.mfaVerifiedAtMs,
       authMethod: "oidc",
       subject: principal.sub,
       issuedAtMs,
@@ -453,6 +567,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         id: sessionPayload.userId,
         tenant_id: sessionPayload.tenantId,
         role: sessionPayload.role,
+        roles: sessionPayload.roles,
         mfa_verified: sessionPayload.mfaVerifiedViaIdp,
         auth_method: "oidc",
         subject: sessionPayload.subject,
@@ -468,6 +583,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       id: human.id,
       tenant_id: human.tenantId,
       role: human.role,
+      roles: human.roles,
       mfa_verified: human.mfaVerified,
       auth_method: req.cpSession.authMethod ?? "local_dev",
       subject: req.cpSession.subject ?? human.id,
@@ -619,7 +735,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       return opts.service.cancelProposal({ tenantId: agent.tenantId, id: agent.id, role: "agent" }, id);
     }
     await requireCsrf(req, reply);
-    const human = await requireHuman(req, { requireWriteAuthority: true });
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can cancel proposals as an administrator");
+    }
     return opts.service.cancelProposal({ tenantId: human.tenantId, id: human.id, role: "security_admin" }, id);
   });
 
@@ -639,7 +758,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/change-proposals/:id/reject",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       const res = await opts.service.rejectProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_rejected_total");
@@ -665,7 +784,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/change-proposals/:id/reconcile",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       return opts.service.reconcileProposal(human, id, req.body);
     }
@@ -716,7 +835,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.pauseAgentRun(tenantId, id);
@@ -731,7 +853,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.resumeAgentRun(tenantId, id);
@@ -747,7 +872,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.cancelAgentRun(tenantId, id, body.reason);
@@ -784,8 +912,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
-      if (human.role !== "security_admin" && human.role !== "org_owner") {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
         throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
       }
       tenantId = human.tenantId;
@@ -821,7 +949,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/policies/:id/publish",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       return opts.service.publishPolicy(human, id, req.body);
     }
@@ -831,7 +959,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/environments/:id/kill-switch",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       const body = (req.body ?? {}) as { active?: boolean; reason?: string };
       if (typeof body.active !== "boolean") {
@@ -871,7 +999,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/webhooks/subscriptions",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const body = (req.body ?? {}) as { url?: string; secret?: string };
       if (!body.url || !body.secret) {
         throw new HandrailError("INVALID_REQUEST", "url and secret are required");
@@ -905,7 +1033,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   app.post("/v1/agents/:id/revoke", { preHandler: app.csrfProtection }, async (req) => {
-    const human = await requireHuman(req, { requireWriteAuthority: true });
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
     const { id } = req.params as { id: string };
     return opts.service.revokeAgent(human, id);
   });

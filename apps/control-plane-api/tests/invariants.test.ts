@@ -49,6 +49,16 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
     expect(cfg.isProd).toBe(true);
     expect(cfg.oidc?.issuer).toBe("https://idp.partner.example");
     expect(cfg.oidc?.allowProductionApprovals).toBe(false);
+    expect(cfg.oidc?.allowOrganizationAdministration).toBe(false);
+
+    // Hosted organization mode uses database membership rather than a fixed observer group.
+    const hostedCfg = validateControlPlaneStartupConfig({
+      ...validProdEnv,
+      HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN: "true",
+      HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: " ",
+    });
+    expect(hostedCfg.oidc?.allowOrganizationAdministration).toBe(true);
+    expect(hostedCfg.oidc?.allowProductionApprovals).toBe(false);
 
     // Production observer access must never be available without an explicit IdP group allowlist
     expect(() =>

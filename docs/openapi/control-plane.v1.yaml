@@ -165,7 +165,11 @@ paths:
       summary: Discover enabled human authentication modes
       responses:
         "200":
-          description: Auth mode flags (oidc_enabled, local_login_enabled, production_mode)
+          description: >-
+            Returns oidc_enabled, local_login_enabled, production_mode,
+            production_approvals_enabled, and organization_membership_roles_enabled.
+            Organization membership roles are opt-in for hosted Control Plane
+            administration. This flag never enables customer target writes.
   /auth/oidc/start:
     get:
       summary: Initiate OIDC Authorization Code + PKCE (S256) login
@@ -174,7 +178,7 @@ paths:
           description: Redirect to configured OIDC issuer authorization endpoint
   /auth/oidc/callback:
     get:
-      summary: Complete OIDC callback, verify JWKS/iss/aud/nonce/exp, issue bounded auditor session
+      summary: Complete OIDC callback and issue a session bound to the configured tenant identity
       parameters:
         - name: code
           in: query
@@ -193,7 +197,7 @@ paths:
           description: Invalid state, nonce, issuer, audience, expiry, or signature
   /auth/me:
     get:
-      summary: Read authenticated human principal and server-mapped role
+      summary: Read authenticated human principal and current server-resolved tenant membership roles
       security: [{ HumanSessionCookie: [] }]
       responses:
         "200": { description: Authenticated principal }

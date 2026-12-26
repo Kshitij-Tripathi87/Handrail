@@ -81,8 +81,15 @@ export interface AuthenticatedAgent {
 export interface AuthenticatedHuman {
   id: string;
   tenantId: string;
+  /** Primary role retained for legacy audit/UI contracts. */
   role: RbacRole;
+  /** Current tenant-local role bindings. When present, authorization checks use the full set. */
+  roles?: RbacRole[];
   mfaVerified: boolean;
+}
+
+export function hasAuthenticatedHumanRole(human: AuthenticatedHuman, ...allowed: RbacRole[]): boolean {
+  return allowed.some((role) => human.roles?.includes(role) ?? human.role === role);
 }
 
 export class ControlPlaneService {
@@ -565,7 +572,7 @@ export class ControlPlaneService {
   }
 
   async approveProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (human.role !== "reviewer" && human.role !== "org_owner" && human.role !== "security_admin") {
+    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
       throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege");
     }
     if (!human.mfaVerified) {
@@ -658,7 +665,7 @@ export class ControlPlaneService {
   }
 
   async rejectProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (human.role !== "reviewer" && human.role !== "org_owner" && human.role !== "security_admin") {
+    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
       throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege");
     }
     const parsed = RejectProposalRequestSchema.safeParse(rawBody);
@@ -851,7 +858,7 @@ export class ControlPlaneService {
   }
 
   async requestUndo(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (human.role !== "reviewer" && human.role !== "org_owner" && human.role !== "security_admin") {
+    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
       throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege for undo");
     }
     const parsed = UndoProposalRequestSchema.safeParse(rawBody);
@@ -931,7 +938,7 @@ export class ControlPlaneService {
   }
 
   async reconcileProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can resolve reconciliation");
     }
     const parsed = ReconcileProposalRequestSchema.safeParse(rawBody);
@@ -979,7 +986,7 @@ export class ControlPlaneService {
   }
 
   async publishPolicy(human: AuthenticatedHuman, environmentId: string, rawRules: unknown) {
-    if (human.role !== "policy_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "policy_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Policy publication requires policy_admin or org_owner");
     }
     const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
@@ -1025,7 +1032,7 @@ export class ControlPlaneService {
   }
 
   async setKillSwitch(human: AuthenticatedHuman, environmentId: string, active: boolean, reason: string) {
-    if (human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Kill switch requires security_admin or org_owner");
     }
     const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
@@ -1044,7 +1051,7 @@ export class ControlPlaneService {
   }
 
   async revokeAgent(human: AuthenticatedHuman, agentId: string) {
-    if (human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke agent tokens");
     }
     const nowIso = this.now().toISOString();
@@ -1055,14 +1062,14 @@ export class ControlPlaneService {
   }
 
   async listDeadLetterOutbox(human: AuthenticatedHuman, limit = 100) {
-    if (human.role !== "auditor" && human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Dead-letter inspection requires auditor, security_admin, or org_owner");
     }
     return this.store.listDeadLetterOutbox(human.tenantId, limit);
   }
 
   async replayDeadLetterOutbox(human: AuthenticatedHuman, outboxId: string, reason: string) {
-    if (human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Dead-letter replay requires security_admin or org_owner");
     }
     if (!reason || reason.trim().length < 3) {
@@ -1343,7 +1350,7 @@ export class ControlPlaneService {
   }
 
   async exportAudit(human: AuthenticatedHuman, format: "jsonl" | "csv" = "jsonl") {
-    if (human.role !== "auditor" && human.role !== "security_admin" && human.role !== "org_owner") {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
       throw new HandrailError("FORBIDDEN", "Audit export requires auditor, security_admin, or org_owner");
     }
     const events = await this.store.getAllTenantAuditEvents(human.tenantId);
@@ -1410,7 +1417,7 @@ export class ControlPlaneService {
   }
 
   async registerWebhook(human: AuthenticatedHuman, url: string, secret: string) {
-    if (human.role !== "org_owner" && human.role !== "security_admin") {
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin")) {
       throw new HandrailError("FORBIDDEN", "Webhook registration requires admin privilege");
     }
     const validated = validateWebhookUrl(url, Boolean(this.config.allowLoopbackWebhooks));

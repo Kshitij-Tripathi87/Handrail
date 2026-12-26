@@ -2,6 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
   canonicalizeJson,
+  HandrailError,
+  RbacRole,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
@@ -25,6 +27,8 @@ import {
   type CreateProposalAtomicResult,
   type DelegationChainRow,
   type EnvironmentRow,
+  type FederatedIdentityMembershipRow,
+  type FederatedIdentityUpsertInput,
   type OutboxEventRow,
   type PolicyVersionRow,
   type ProposalSnapshotRow,
@@ -382,6 +386,110 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         mfa_verified: Boolean(r.mfa_verified),
         password_hash: r.password_hash ? String(r.password_hash) : null,
         created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
+  }
+
+  async upsertFederatedIdentity(input: FederatedIdentityUpsertInput): Promise<string> {
+    const result = await this.pool.query<{ id: string }>(
+      "SELECT public.handrail_upsert_identity($1, $2, $3, $4) AS id",
+      [input.issuer, input.subject, input.email ?? null, input.emailVerified]
+    );
+    const id = result.rows[0]?.id;
+    if (!id) {
+      throw new HandrailError("INTERNAL_ERROR", "Federated identity upsert returned no identity ID");
+    }
+    return String(id);
+  }
+
+  async findActiveFederatedIdentityId(issuer: string, subject: string): Promise<string | null> {
+    const result = await this.pool.query<{ id: string | null }>(
+      "SELECT public.handrail_lookup_identity_id($1, $2) AS id",
+      [issuer, subject]
+    );
+    return result.rows[0]?.id ? String(result.rows[0].id) : null;
+  }
+
+  async linkFederatedIdentityToUser(tenantId: string, identityId: string, userId: string): Promise<void> {
+    await this.runInTenantTx(tenantId, async (client) => {
+      try {
+        await client.query(
+          "INSERT INTO identity_memberships (tenant_id, identity_id, user_id) " +
+            "VALUES ($1, $2, $3) ON CONFLICT (tenant_id, identity_id) DO NOTHING",
+          [tenantId, identityId, userId]
+        );
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "code" in error && error.code === "23505") {
+          throw new HandrailError("STATE_CONFLICT", "User is already linked to a different federated identity in this tenant");
+        }
+        throw error;
+      }
+      const existing = await client.query<{ user_id: string; status: string }>(
+        "SELECT user_id, status FROM identity_memberships WHERE tenant_id = $1 AND identity_id = $2",
+        [tenantId, identityId]
+      );
+      const row = existing.rows[0];
+      if (!row || String(row.user_id) !== userId || row.status !== "active") {
+        throw new HandrailError("STATE_CONFLICT", "Federated identity is already linked to another or inactive tenant membership");
+      }
+    });
+  }
+
+  async getActiveFederatedIdentityMembership(
+    tenantId: string,
+    identityId: string
+  ): Promise<FederatedIdentityMembershipRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const result = await client.query(
+        `SELECT
+           u.id,
+           u.tenant_id,
+           u.external_subject,
+           u.role,
+           u.status,
+           u.mfa_verified,
+           u.password_hash,
+           u.created_at,
+           COALESCE(
+             array_agg(DISTINCT r.role_key) FILTER (WHERE r.role_key IS NOT NULL),
+             ARRAY[]::text[]
+           ) AS active_roles
+         FROM identity_memberships m
+         JOIN users u
+           ON u.tenant_id = m.tenant_id
+          AND u.id = m.user_id
+         LEFT JOIN user_role_bindings r
+           ON r.tenant_id = m.tenant_id
+          AND r.user_id = m.user_id
+          AND r.revoked_at IS NULL
+          AND (r.expires_at IS NULL OR r.expires_at > now())
+         WHERE m.tenant_id = $1
+           AND m.identity_id = $2
+           AND m.status = 'active'
+           AND u.status = 'active'
+         GROUP BY u.id, m.status`,
+        [tenantId, identityId]
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      const activeRoles: FederatedIdentityMembershipRow["roles"] = [];
+      const rawRoles: unknown[] = Array.isArray(row.active_roles) ? row.active_roles as unknown[] : [];
+      for (const role of rawRoles) {
+        const parsedRole = RbacRole.safeParse(String(role));
+        if (parsedRole.success) activeRoles.push(parsedRole.data);
+      }
+      return {
+        user: {
+          id: String(row.id),
+          tenant_id: String(row.tenant_id),
+          external_subject: String(row.external_subject),
+          role: String(row.role),
+          status: row.status as "active" | "disabled",
+          mfa_verified: Boolean(row.mfa_verified),
+          password_hash: row.password_hash ? String(row.password_hash) : null,
+          created_at: new Date(String(row.created_at)).toISOString(),
+        },
+        roles: activeRoles,
       };
     });
   }
