@@ -7,9 +7,13 @@ import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
 import {
   HandrailError,
+  HUMAN_ROLE_PRIORITY,
   ProposalState,
+  SwitchActiveOrganizationRequestSchema,
   type RbacRole,
 } from "@handrail/contracts";
+import { QuotaReservationManager, SubscriptionManager, UsageLedger } from "@handrail/billing";
+import { EncryptedNotificationQueue, renderInvitationEmail } from "@handrail/notifications";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
   createTraceContext,
@@ -103,6 +107,9 @@ export class OutboxWakeupHub {
 interface HumanSession {
   userId?: string;
   tenantId?: string;
+  identityId?: string;
+  issuer?: string;
+  verifiedEmail?: string;
   role?: RbacRole;
   roles?: RbacRole[];
   mfaVerified?: boolean;
@@ -134,6 +141,11 @@ export interface ControlPlaneAppOptions {
   oidc?: OidcConfig;
   telemetry?: HandrailTelemetry;
   wakeupHub?: OutboxWakeupHub;
+  usageLedger?: UsageLedger;
+  quotaManager?: QuotaReservationManager;
+  subscriptionManager?: SubscriptionManager;
+  notificationQueue?: EncryptedNotificationQueue;
+  invitationAcceptBaseUrl?: string;
   bodyLimitBytes?: number;
   logger?: boolean;
 }
@@ -144,6 +156,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
   // OIDC and session timing share the configured clock; production defaults to wall time.
   const clockNow = () => opts.oidc?.now?.() ?? Date.now();
+  const nowDate = () => new Date(clockNow());
+  const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
+  const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
+  const subscriptionManager = opts.subscriptionManager ?? new SubscriptionManager(nowDate);
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
     logger: opts.logger
@@ -330,7 +346,12 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
       }
 
-      const membership = await getMembership.call(opts.store, sess.tenantId, identityId);
+      const membership = await getMembership.call(
+        opts.store,
+        sess.tenantId,
+        identityId,
+        new Date(nowMs).toISOString()
+      );
       if (!membership || membership.user.id !== sess.userId) {
         throw new HandrailError("UNAUTHENTICATED", "Tenant membership is inactive, revoked or changed");
       }
@@ -339,8 +360,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       }
 
       const roles = membership.roles;
-      const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
-      const primaryRole = rolePriority.find((role) => roles.includes(role)) ?? "auditor";
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((role) => roles.includes(role)) ?? "auditor";
       const human: AuthenticatedHuman = {
         id: membership.user.id,
         tenantId: sess.tenantId,
@@ -381,6 +401,53 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     };
     req.cpHuman = human;
     return human;
+  }
+
+  /**
+   * Resolves an authenticated federated identity session without requiring a selected tenant yet.
+   * Used exclusively by identity discovery, organization switching, and invitation acceptance.
+   */
+  async function requireFederatedIdentity(req: FastifyRequest): Promise<{
+    identityId: string;
+    subject: string;
+    issuer: string;
+    verifiedEmail: string | null;
+    mfaVerifiedViaIdp: boolean;
+    mfaVerifiedAtMs?: number;
+  }> {
+    const sess = req.cpSession;
+    const nowMs = clockNow();
+    if (
+      !sess?.subject ||
+      !Number.isSafeInteger(sess.issuedAtMs) ||
+      !Number.isSafeInteger(sess.expiresAtMs) ||
+      nowMs >= (sess.expiresAtMs ?? 0) ||
+      (sess.issuedAtMs ?? Number.MAX_SAFE_INTEGER) > nowMs + 60_000
+    ) {
+      throw new HandrailError("UNAUTHENTICATED", "No active authenticated identity session");
+    }
+    if (process.env.NODE_ENV === "production" && (sess.authMethod !== "oidc" || !opts.oidc)) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Production identity access requires federated OIDC authentication");
+    }
+    const issuer = opts.oidc?.issuer ?? sess.issuer;
+    if (!issuer || !opts.store.findActiveFederatedIdentityId) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Federated identity storage is not configured");
+    }
+    const identityId = await opts.store.findActiveFederatedIdentityId(issuer, sess.subject);
+    if (!identityId) {
+      throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or disabled");
+    }
+    const verifiedEmail = opts.store.getIdentityVerifiedEmail
+      ? await opts.store.getIdentityVerifiedEmail(identityId)
+      : (sess.verifiedEmail ?? null);
+    return {
+      identityId,
+      subject: sess.subject,
+      issuer,
+      verifiedEmail,
+      mfaVerifiedViaIdp: Boolean(sess.mfaVerifiedViaIdp),
+      mfaVerifiedAtMs: sess.mfaVerifiedAtMs,
+    };
   }
 
   async function requireCsrf(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -488,9 +555,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
     }
 
-    let sessionUserId = existingUser?.id ?? principal.sub;
+    let sessionUserId: string | undefined = existingUser?.id ?? principal.sub;
+    let sessionTenantId: string | undefined = principal.tenantId;
+    let sessionIdentityId: string | undefined;
     let sessionRoles: RbacRole[] = [principal.role];
-    if (process.env.NODE_ENV === "production" && opts.oidc?.allowOrganizationAdministration === true) {
+    if (opts.oidc?.allowOrganizationAdministration === true) {
       const upsertIdentity = opts.store.upsertFederatedIdentity;
       const findIdentityId = opts.store.findActiveFederatedIdentityId;
       const linkMembership = opts.store.linkFederatedIdentityToUser;
@@ -518,32 +587,47 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       if (!identityId) {
         throw new HandrailError("UNAUTHENTICATED", "Federated identity is disabled or not active");
       }
+      sessionIdentityId = identityId;
 
       // Preserve pre-provisioned users during migration: only an exact existing
       // issuer subject under this configured tenant is linked automatically.
       if (existingUser) {
         await linkMembership.call(opts.store, principal.tenantId, identityId, existingUser.id);
       }
-      const membership = await getMembership.call(opts.store, principal.tenantId, identityId);
-      if (!membership || membership.user.status !== "active") {
-        throw new HandrailError("FORBIDDEN", "This federated identity has no active membership in the selected Handrail organization");
+      const nowIso = new Date(clockNow()).toISOString();
+      const membership = await getMembership.call(opts.store, principal.tenantId, identityId, nowIso);
+      if (membership && membership.user.status === "active" && membership.roles.length > 0) {
+        sessionUserId = membership.user.id;
+        sessionTenantId = principal.tenantId;
+        sessionRoles = membership.roles;
+      } else {
+        // Multi-tenant hosted flow: identity may belong to another organization or be accepting an invitation.
+        // Do NOT auto-select a tenant by email domain; leave tenant unbound until explicit selection/acceptance.
+        const orgs = opts.store.listIdentityOrganizations
+          ? await opts.store.listIdentityOrganizations(identityId, nowIso)
+          : [];
+        if (orgs.length === 0 && !principal.emailVerified) {
+          throw new HandrailError(
+            "FORBIDDEN",
+            "This federated identity has no active membership in the selected Handrail organization"
+          );
+        }
+        sessionUserId = undefined;
+        sessionTenantId = undefined;
+        sessionRoles = [];
       }
-      if (membership.roles.length === 0) {
-        throw new HandrailError("FORBIDDEN", "This organization membership has no active Handrail role");
-      }
-
-      sessionUserId = membership.user.id;
-      sessionRoles = opts.oidc.allowOrganizationAdministration ? membership.roles : (["auditor"] as RbacRole[]);
     }
 
-    const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
-    const sessionRole = rolePriority.find((role) => sessionRoles.includes(role)) ?? "auditor";
+    const sessionRole = HUMAN_ROLE_PRIORITY.find((role) => sessionRoles.includes(role)) ?? "auditor";
     const issuedAtMs = clockNow();
     const sessionPayload: HumanSession = {
       userId: sessionUserId,
-      tenantId: principal.tenantId,
-      role: sessionRole,
-      roles: sessionRoles,
+      tenantId: sessionTenantId,
+      identityId: sessionIdentityId,
+      issuer: opts.oidc?.issuer,
+      verifiedEmail: principal.emailVerified ? principal.email : undefined,
+      role: sessionTenantId ? sessionRole : undefined,
+      roles: sessionTenantId ? sessionRoles : undefined,
       mfaVerified: principal.mfaVerifiedViaIdp,
       mfaVerifiedViaIdp: principal.mfaVerifiedViaIdp,
       mfaVerifiedAtMs: principal.mfaVerifiedAtMs,
@@ -564,10 +648,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (req.headers.accept?.includes("application/json")) {
       return {
         authenticated: true,
-        id: sessionPayload.userId,
-        tenant_id: sessionPayload.tenantId,
-        role: sessionPayload.role,
-        roles: sessionPayload.roles,
+        id: sessionPayload.userId ?? null,
+        identity_id: sessionPayload.identityId ?? null,
+        tenant_id: sessionPayload.tenantId ?? null,
+        role: sessionPayload.role ?? null,
+        roles: sessionPayload.roles ?? [],
         mfa_verified: sessionPayload.mfaVerifiedViaIdp,
         auth_method: "oidc",
         subject: sessionPayload.subject,
@@ -668,6 +753,22 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!res.duplicate) {
       telemetry.inc("handrail_proposals_submitted_total");
       wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
+      try {
+        usageLedger.record({
+          tenant_id: res.proposal.tenant_id,
+          idempotency_key: `proposal:${res.proposal.id}`,
+          event_type: "proposal.submitted",
+          kind: "usage",
+          quantity: 1,
+          unit: "count",
+          event_time: res.proposal.created_at,
+          source: "control-plane-api",
+          dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
+          schema_version: 1,
+        });
+      } catch {
+        // Metering must never disrupt or weaken core safety execution paths.
+      }
     }
     return reply.code(res.duplicate ? 200 : 202).send({
       proposal_id: res.proposal.id,
@@ -1036,6 +1137,344 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
     const { id } = req.params as { id: string };
     return opts.service.revokeAgent(human, id);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Hosted Identity Discovery, Organization Lifecycle, Invitations & Member/Role Admin
+  // (Master Implementation Plan §§4, 5, 6, 16)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/identity/organizations", async (req) => {
+    const identity = await requireFederatedIdentity(req);
+    const organizations = await opts.service.listIdentityOrganizations(identity.identityId);
+    return {
+      identity_id: identity.identityId,
+      active_tenant_id: req.cpSession.tenantId ?? null,
+      organizations,
+    };
+  });
+
+  app.post(
+    "/v1/identity/active-organization",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      const parsed = SwitchActiveOrganizationRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Valid tenant_id UUID is required");
+      }
+      if (!opts.store.getActiveFederatedIdentityMembership) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Membership storage is unavailable");
+      }
+      const nowMs = clockNow();
+      const membership = await opts.store.getActiveFederatedIdentityMembership(
+        parsed.data.tenant_id,
+        identity.identityId,
+        new Date(nowMs).toISOString()
+      );
+      if (!membership || membership.roles.length === 0) {
+        throw new HandrailError("NOT_FOUND", "Organization membership not found or inactive");
+      }
+
+      const previousTenantId = req.cpSession.tenantId;
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => membership.roles.includes(r)) ?? "auditor";
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: membership.user.id,
+        tenantId: parsed.data.tenant_id,
+        identityId: identity.identityId,
+        issuer: identity.issuer,
+        role: primaryRole,
+        roles: membership.roles,
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+
+      const switchedHuman: AuthenticatedHuman = {
+        id: membership.user.id,
+        tenantId: parsed.data.tenant_id,
+        role: primaryRole,
+        roles: membership.roles,
+        mfaVerified: identity.mfaVerifiedViaIdp,
+      };
+      await opts.service.recordOrganizationSwitch(switchedHuman, previousTenantId);
+
+      return {
+        active_tenant_id: parsed.data.tenant_id,
+        user_id: membership.user.id,
+        role: primaryRole,
+        roles: membership.roles,
+      };
+    }
+  );
+
+  app.post(
+    "/v1/invitations/accept",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      const res = await opts.service.acceptInvitation(
+        {
+          identityId: identity.identityId,
+          subject: identity.subject,
+          verifiedEmail: identity.verifiedEmail,
+        },
+        req.body
+      );
+
+      // Bind the newly accepted organization into the signed session immediately.
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => res.membership.roles.includes(r)) ?? "auditor";
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: res.membership.user_id,
+        tenantId: res.membership.tenant_id,
+        identityId: identity.identityId,
+        issuer: identity.issuer,
+        role: primaryRole,
+        roles: res.membership.roles,
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+      return res;
+    }
+  );
+
+  app.get("/v1/organizations/:id", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const organization = await opts.service.getOrganization(human, id);
+    return { organization };
+  });
+
+  app.patch(
+    "/v1/organizations/:id",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const organization = await opts.service.updateOrganization(human, id, req.body);
+      return { organization };
+    }
+  );
+
+  app.post(
+    "/v1/organizations/:id/lifecycle",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      return opts.service.transitionOrganizationLifecycle(human, id, req.body);
+    }
+  );
+
+  app.get("/v1/organizations/:id/members", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const limit = q.limit ? Number.parseInt(q.limit, 10) : undefined;
+    return opts.service.listMembers(human, id, q.cursor, Number.isFinite(limit) ? limit : undefined);
+  });
+
+  app.patch(
+    "/v1/organizations/:id/members/:memberId",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      return opts.service.updateMemberStatus(human, id, memberId, req.body);
+    }
+  );
+
+  app.delete(
+    "/v1/organizations/:id/members/:memberId",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      const body = (req.body ?? {}) as { reason?: string };
+      return opts.service.updateMemberStatus(human, id, memberId, {
+        status: "revoked",
+        reason: body.reason || "Membership revoked by administrator",
+      });
+    }
+  );
+
+  app.get("/v1/organizations/:id/members/:memberId/roles", async (req) => {
+    const human = await requireHuman(req);
+    const { id, memberId } = req.params as { id: string; memberId: string };
+    return opts.service.listMemberRoles(human, id, memberId);
+  });
+
+  app.put(
+    "/v1/organizations/:id/members/:memberId/roles",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      return opts.service.setMemberRoles(human, id, memberId, req.body);
+    }
+  );
+
+  app.delete(
+    "/v1/organizations/:id/members/:memberId/roles/:role",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId, role } = req.params as { id: string; memberId: string; role: string };
+      return opts.service.revokeMemberRole(human, id, memberId, role, req.body);
+    }
+  );
+
+  app.post(
+    "/v1/organizations/:id/invitations",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.createInvitation(human, id, req.body);
+      if (opts.notificationQueue && opts.invitationAcceptBaseUrl) {
+        const org = await opts.service.getOrganization(human, id);
+        const msg = renderInvitationEmail(
+          {
+            invitationId: res.invitation.id,
+            organizationName: org.name,
+            recipientEmail: res.invitation.email_normalized,
+            roles: res.invitation.roles,
+            acceptBaseUrl: opts.invitationAcceptBaseUrl,
+            rawToken: res.delivery_token,
+            expiresAtIso: res.invitation.expires_at,
+          },
+          { allowHttpLoopback: process.env.NODE_ENV !== "production" }
+        );
+        opts.notificationQueue.enqueueInvitation({ tenantId: human.tenantId, message: msg });
+      }
+      return reply.code(201).send(res);
+    }
+  );
+
+  app.get("/v1/organizations/:id/invitations", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const limit = q.limit ? Number.parseInt(q.limit, 10) : undefined;
+    return opts.service.listInvitations(human, id, q.cursor, Number.isFinite(limit) ? limit : undefined);
+  });
+
+  app.post(
+    "/v1/organizations/:id/invitations/:inviteId/revoke",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, inviteId } = req.params as { id: string; inviteId: string };
+      return opts.service.revokeInvitation(human, id, inviteId, req.body);
+    }
+  );
+
+  app.get("/v1/organizations/:id/audit", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const cursor = q.cursor !== undefined ? Number.parseInt(q.cursor, 10) : undefined;
+    const limit = q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined;
+    if ((cursor !== undefined && !Number.isFinite(cursor)) || (limit !== undefined && !Number.isFinite(limit))) {
+      throw new HandrailError("INVALID_REQUEST", "cursor and limit must be integers");
+    }
+    return opts.service.listOrganizationAudit(human, id, cursor, limit);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Metering, Quotas, Subscriptions & Verified Billing Webhooks (Master Plan §8)
+  // Commercial state NEVER grants RBAC roles or enables Gate G7 customer writes.
+  // ---------------------------------------------------------------------------
+  app.get("/v1/organizations/:id/usage", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    await opts.service.getOrganization(human, id);
+    const sub = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
+    const plan = subscriptionManager.getPlan(sub.plan_code);
+    const periodKey = new Date(clockNow()).toISOString().slice(0, 7);
+    return {
+      tenant_id: human.tenantId,
+      period_key: periodKey,
+      plan_code: plan.plan_code,
+      plan_version: plan.plan_version,
+      monthly_proposal_quota: plan.monthly_proposal_quota,
+      committed_proposals: quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
+      totals_by_metric: usageLedger.summarizeByTenant(human.tenantId),
+      recent_events: usageLedger.listByTenant(human.tenantId).slice(-50),
+      target_writes_authorized: false,
+    };
+  });
+
+  app.get("/v1/organizations/:id/subscription", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    await opts.service.getOrganization(human, id);
+    const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
+    const plan = subscriptionManager.getPlan(subscription.plan_code);
+    return {
+      subscription,
+      plan,
+      billing_audit: subscriptionManager.listAudit(human.tenantId),
+      g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
+    };
+  });
+
+  await app.register(async (webhookScope) => {
+    webhookScope.removeContentTypeParser("application/json");
+    webhookScope.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+      done(null, body);
+    });
+    webhookScope.post("/v1/billing/webhooks/:provider", async (req) => {
+      const { provider } = req.params as { provider: string };
+      const rawBody = typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {});
+      const headers: Record<string, string | undefined> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        headers[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
+      }
+      const res = subscriptionManager.processWebhook(provider, { rawBody, headers });
+      if (!res.duplicate && opts.store.appendTenantAuditEvent) {
+        try {
+          await opts.store.appendTenantAuditEvent({
+            id: randomUUID(),
+            tenant_id: res.event.tenant_id,
+            aggregate_id: res.event.tenant_id,
+            event_type: `billing.${res.event.event_type}`,
+            actor_id: `billing:${provider}`,
+            actor_role: "system",
+            payload: {
+              provider,
+              provider_event_id: res.event.provider_event_id,
+              subscription_state: res.subscription.state,
+              plan_code: res.subscription.plan_code,
+              target_writes_authorized: false,
+            },
+            occurred_at: new Date(clockNow()).toISOString(),
+          });
+        } catch {
+          // Do not fail webhook acknowledgement if tenant audit append is unavailable in isolated tests.
+        }
+      }
+      return {
+        received: true,
+        duplicate: res.duplicate,
+        subscription_state: res.subscription.state,
+        plan_code: res.subscription.plan_code,
+        read_only_enforced: res.subscription.read_only_enforced,
+        target_writes_authorized: false,
+      };
+    });
   });
 
   // ---------------------------------------------------------------------------

@@ -1,14 +1,21 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
+  assertValidOrganizationTransition,
   canonicalizeJson,
   HandrailError,
+  HUMAN_ROLE_PRIORITY,
+  HumanRbacRole,
   RbacRole,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
   type EdgeTaskType,
+  type InvitationStatus,
+  type MembershipStatus,
+  type OrganizationLifecycleState,
   type ProposalState,
+  type RoleGrantSource,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -29,10 +36,15 @@ import {
   type EnvironmentRow,
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
+  type IdentityOrganizationSummary,
+  type OrganizationInvitationRow,
+  type OrganizationMemberRow,
+  type OrganizationProfileRow,
   type OutboxEventRow,
   type PolicyVersionRow,
   type ProposalSnapshotRow,
   type RateLimitDecision,
+  type RoleBindingRow,
   type SigningKeyRow,
   type TenantQuotaRow,
   type TrajectoryRecordRow,
@@ -2174,5 +2186,943 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
       return res.rowCount ?? 0;
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Identity Discovery, Organization Lifecycle, Invitations & Member/Role Admin
+  // ---------------------------------------------------------------------------
+  async getIdentityVerifiedEmail(identityId: string): Promise<string | null> {
+    const res = await this.pool.query<{ email: string | null }>(
+      `SELECT public.handrail_get_identity_verified_email($1) AS email`,
+      [identityId]
+    );
+    return res.rows[0]?.email ? String(res.rows[0].email) : null;
+  }
+
+  async disableFederatedIdentity(identityId: string): Promise<boolean> {
+    const res = await this.pool.query<{ disabled: boolean }>(
+      `SELECT public.handrail_disable_identity($1) AS disabled`,
+      [identityId]
+    );
+    return Boolean(res.rows[0]?.disabled);
+  }
+
+  async listIdentityOrganizations(identityId: string): Promise<IdentityOrganizationSummary[]> {
+    const res = await this.pool.query(`SELECT * FROM public.handrail_list_identity_memberships($1)`, [identityId]);
+    return res.rows.map((r) => {
+      const roles: HumanRbacRole[] = [];
+      const rawRoles = Array.isArray(r.active_roles) ? (r.active_roles as unknown[]) : [];
+      for (const role of rawRoles) {
+        const parsed = HumanRbacRole.safeParse(String(role));
+        if (parsed.success) roles.push(parsed.data);
+      }
+      return {
+        tenant_id: String(r.tenant_id),
+        organization_id: String(r.organization_id),
+        organization_name: String(r.organization_name),
+        region: String(r.region),
+        lifecycle_status: String(r.lifecycle_status) as OrganizationLifecycleState,
+        user_id: String(r.user_id),
+        membership_status: String(r.membership_status) as MembershipStatus,
+        roles,
+      };
+    });
+  }
+
+  private async getOrganizationProfileTx(client: PoolClient, tenantId: string): Promise<OrganizationProfileRow | null> {
+    const res = await client.query(
+      `SELECT
+         t.id AS tenant_id,
+         t.organization_id,
+         o.name,
+         o.region,
+         t.isolation_mode,
+         t.retention_days,
+         COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
+         ol.idp_issuer,
+         COALESCE(ol.legal_hold, false) AS legal_hold,
+         ol.closed_at,
+         t.created_at,
+         COALESCE(ol.updated_at, t.created_at) AS updated_at
+       FROM tenants t
+       JOIN organizations o ON o.id = t.organization_id
+       LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
+       WHERE t.id = $1`,
+      [tenantId]
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    return {
+      tenant_id: String(r.tenant_id),
+      organization_id: String(r.organization_id),
+      name: String(r.name),
+      region: String(r.region),
+      isolation_mode: String(r.isolation_mode),
+      retention_days: Number(r.retention_days),
+      lifecycle_status: String(r.lifecycle_status) as OrganizationLifecycleState,
+      idp_issuer: r.idp_issuer ? String(r.idp_issuer) : null,
+      legal_hold: Boolean(r.legal_hold),
+      closed_at: r.closed_at ? new Date(String(r.closed_at)).toISOString() : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async getOrganizationProfile(tenantId: string): Promise<OrganizationProfileRow | null> {
+    return this.runInTenantTx(tenantId, (client) => this.getOrganizationProfileTx(client, tenantId));
+  }
+
+  async updateOrganizationProfile(params: {
+    tenantId: string;
+    name?: string;
+    region?: string;
+    retentionDays?: number;
+    idpIssuer?: string | null;
+    legalHold?: boolean;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationProfileRow | null> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const current = await this.getOrganizationProfileTx(client, params.tenantId);
+      if (!current) return null;
+      if (current.lifecycle_status === "closed") {
+        throw new HandrailError("STATE_CONFLICT", "Cannot modify a closed organization");
+      }
+      if (params.name !== undefined || params.region !== undefined) {
+        await client.query(`UPDATE organizations SET name = $1, region = $2 WHERE id = $3`, [
+          params.name ?? current.name,
+          params.region ?? current.region,
+          current.organization_id,
+        ]);
+      }
+      if (params.retentionDays !== undefined) {
+        await client.query(`UPDATE tenants SET retention_days = $1 WHERE id = $2`, [
+          params.retentionDays,
+          params.tenantId,
+        ]);
+      }
+      await client.query(
+        `INSERT INTO organization_lifecycle (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           idp_issuer = EXCLUDED.idp_issuer,
+           legal_hold = EXCLUDED.legal_hold,
+           updated_by_user_id = EXCLUDED.updated_by_user_id,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          params.tenantId,
+          current.organization_id,
+          current.lifecycle_status,
+          params.idpIssuer !== undefined ? params.idpIssuer : current.idp_issuer,
+          params.legalHold !== undefined ? params.legalHold : current.legal_hold,
+          current.closed_at,
+          params.actorId,
+          params.nowIso,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          name: params.name,
+          region: params.region,
+          retention_days: params.retentionDays,
+          idp_issuer_configured: (params.idpIssuer !== undefined ? params.idpIssuer : current.idp_issuer) !== null,
+          legal_hold: params.legalHold !== undefined ? params.legalHold : current.legal_hold,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.getOrganizationProfileTx(client, params.tenantId);
+    });
+  }
+
+  async transitionOrganizationLifecycleAtomic(params: {
+    tenantId: string;
+    nextStatus: OrganizationLifecycleState;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    cancelledProposalIds: string[];
+    revokedAgentIds: string[];
+    revokedInvitationIds: string[];
+  }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const current = await this.getOrganizationProfileTx(client, params.tenantId);
+      if (!current) {
+        throw new HandrailError("NOT_FOUND", "Organization not found");
+      }
+      assertValidOrganizationTransition(current.lifecycle_status, params.nextStatus);
+      if (current.lifecycle_status === "provisioning" && params.nextStatus === "active") {
+        if (!current.name || !current.region || current.retention_days < 1 || !current.idp_issuer) {
+          throw new HandrailError(
+            "POLICY_UNAVAILABLE",
+            "Organization activation requires configured name, region, retention_days, and HTTPS idp_issuer"
+          );
+        }
+      }
+      const orgLegacyStatus = params.nextStatus === "active" ? "active" : "suspended";
+      const tenantLegacyStatus =
+        params.nextStatus === "active" || params.nextStatus === "provisioning" ? "active" : "disabled";
+      await client.query(`UPDATE organizations SET status = $1 WHERE id = $2`, [
+        orgLegacyStatus,
+        current.organization_id,
+      ]);
+      await client.query(`UPDATE tenants SET status = $1 WHERE id = $2`, [tenantLegacyStatus, params.tenantId]);
+
+      const closedAt = params.nextStatus === "closed" ? params.nowIso : current.closed_at;
+      await client.query(
+        `INSERT INTO organization_lifecycle (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           lifecycle_status = EXCLUDED.lifecycle_status,
+           closed_at = EXCLUDED.closed_at,
+           updated_by_user_id = EXCLUDED.updated_by_user_id,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          params.tenantId,
+          current.organization_id,
+          params.nextStatus,
+          current.idp_issuer,
+          current.legal_hold,
+          closedAt,
+          params.actorId,
+          params.nowIso,
+        ]
+      );
+
+      const cancelledProposalIds: string[] = [];
+      const revokedAgentIds: string[] = [];
+      const revokedInvitationIds: string[] = [];
+
+      if (params.nextStatus === "closing" || params.nextStatus === "closed") {
+        const cancelled = await client.query<{ id: string }>(
+          `UPDATE change_proposals
+           SET status = 'FAILED', terminal_reason = 'admin_cancelled', revision = revision + 1, updated_at = $1
+           WHERE tenant_id = $2 AND status IN ('PROPOSED', 'PENDING_REVIEW', 'APPROVED')
+           RETURNING id`,
+          [params.nowIso, params.tenantId]
+        );
+        for (const r of cancelled.rows) cancelledProposalIds.push(String(r.id));
+
+        await client.query(
+          `UPDATE outbox_events
+           SET delivery_state = 'dead_letter', dead_letter_reason = 'organization_closing'
+           WHERE tenant_id = $1 AND delivery_state IN ('pending', 'leased')`,
+          [params.tenantId]
+        );
+        await client.query(
+          `UPDATE environments SET kill_switch_state = true, kill_switch_reason = $1, updated_at = $2 WHERE tenant_id = $3`,
+          [`Organization ${params.nextStatus}: ${params.reason}`, params.nowIso, params.tenantId]
+        );
+        const revAgents = await client.query<{ id: string }>(
+          `UPDATE agent_clients SET revoked_at = $1 WHERE tenant_id = $2 AND revoked_at IS NULL RETURNING id`,
+          [params.nowIso, params.tenantId]
+        );
+        for (const r of revAgents.rows) revokedAgentIds.push(String(r.id));
+        await client.query(
+          `UPDATE delegation_chains SET revoked_at = $1 WHERE tenant_id = $2 AND revoked_at IS NULL`,
+          [params.nowIso, params.tenantId]
+        );
+        const revInvites = await client.query<{ id: string }>(
+          `UPDATE organization_invitations
+           SET status = 'revoked', revoked_by_user_id = $1, revoked_at = $2, updated_at = $2
+           WHERE tenant_id = $3 AND status = 'pending'
+           RETURNING id`,
+          [params.actorId, params.nowIso, params.tenantId]
+        );
+        for (const r of revInvites.rows) revokedInvitationIds.push(String(r.id));
+      }
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.lifecycle_changed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          from: current.lifecycle_status,
+          to: params.nextStatus,
+          reason: params.reason,
+          cancelled_proposal_count: cancelledProposalIds.length,
+          revoked_agent_count: revokedAgentIds.length,
+          revoked_invitation_count: revokedInvitationIds.length,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const profile = (await this.getOrganizationProfileTx(client, params.tenantId))!;
+      return { profile, cancelledProposalIds, revokedAgentIds, revokedInvitationIds };
+    });
+  }
+
+  private mapPgInvitation(r: Record<string, unknown>, nowIso: string): OrganizationInvitationRow {
+    const expiresIso = new Date(String(r.expires_at)).toISOString();
+    let status = String(r.status) as InvitationStatus;
+    if (status === "pending" && expiresIso <= nowIso) status = "expired";
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      email_normalized: String(r.email_normalized),
+      roles: parseJsonField<HumanRbacRole[]>(r.role_keys_json),
+      status,
+      policy_version: r.policy_version !== null && r.policy_version !== undefined ? Number(r.policy_version) : null,
+      invited_by_user_id: String(r.invited_by_user_id),
+      accepted_by_user_id: r.accepted_by_user_id ? String(r.accepted_by_user_id) : null,
+      expires_at: expiresIso,
+      accepted_at: r.accepted_at ? new Date(String(r.accepted_at)).toISOString() : null,
+      revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async createInvitationAtomic(params: {
+    id: string;
+    tenantId: string;
+    emailNormalized: string;
+    roles: HumanRbacRole[];
+    tokenHash: string;
+    policyVersion: number | null;
+    invitedByUserId: string;
+    actorRole: string;
+    expiresAtIso: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      await client.query(
+        `UPDATE organization_invitations SET status = 'expired', updated_at = $1
+         WHERE tenant_id = $2 AND email_normalized = $3 AND status = 'pending' AND expires_at <= $1`,
+        [params.nowIso, params.tenantId, params.emailNormalized]
+      );
+      try {
+        const res = await client.query(
+          `INSERT INTO organization_invitations (
+             id, tenant_id, email_normalized, role_keys_json, token_hash, status, policy_version,
+             invited_by_user_id, expires_at, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4::jsonb,$5,'pending',$6,$7,$8,$9,$9)
+           RETURNING *`,
+          [
+            params.id,
+            params.tenantId,
+            params.emailNormalized,
+            JSON.stringify(params.roles),
+            params.tokenHash,
+            params.policyVersion,
+            params.invitedByUserId,
+            params.expiresAtIso,
+            params.nowIso,
+          ]
+        );
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "invitation.created",
+          actor_id: params.invitedByUserId,
+          actor_role: params.actorRole,
+          payload: {
+            invitation_id: params.id,
+            roles: params.roles,
+            policy_version: params.policyVersion,
+            expires_at: params.expiresAtIso,
+          },
+          occurred_at: params.nowIso,
+        });
+        return this.mapPgInvitation(res.rows[0], params.nowIso);
+      } catch (err) {
+        if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+          throw new HandrailError("STATE_CONFLICT", "An active invitation already exists for this address");
+        }
+        throw err;
+      }
+    });
+  }
+
+  async listInvitations(
+    tenantId: string,
+    cursor?: string,
+    limit = 50,
+    nowIso = new Date().toISOString()
+  ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }> {
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = cursor
+        ? await client.query(
+            `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id > $2 ORDER BY created_at DESC, id ASC LIMIT $3`,
+            [tenantId, cursor, safeLimit + 1]
+          )
+        : await client.query(
+            `SELECT * FROM organization_invitations WHERE tenant_id = $1 ORDER BY created_at DESC, id ASC LIMIT $2`,
+            [tenantId, safeLimit + 1]
+          );
+      const hasMore = res.rows.length > safeLimit;
+      const slice = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
+      return {
+        invitations: slice.map((r) => this.mapPgInvitation(r, nowIso)),
+        nextCursor: hasMore ? String(slice[slice.length - 1].id) : null,
+      };
+    });
+  }
+
+  async acceptInvitationAtomic(params: {
+    tokenHash: string;
+    identityId: string;
+    identitySubject: string;
+    verifiedEmailNormalized: string;
+    nowIso: string;
+  }): Promise<{
+    invitation: OrganizationInvitationRow;
+    membership: IdentityOrganizationSummary;
+  }> {
+    const lookup = await this.pool.query(
+      `SELECT * FROM public.handrail_lookup_invitation_by_hash($1)`,
+      [params.tokenHash]
+    );
+    const meta = lookup.rows[0];
+    if (!meta) {
+      throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+    }
+    const tenantId = String(meta.tenant_id);
+    const invitationId = String(meta.invitation_id);
+
+    return this.runInTenantTx(tenantId, async (client) => {
+      const locked = await client.query(
+        `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, invitationId]
+      );
+      const inv = locked.rows[0];
+      if (!inv) {
+        throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+      }
+      const storedBuf = Buffer.from(String(inv.token_hash), "hex");
+      const providedBuf = Buffer.from(params.tokenHash, "hex");
+      if (storedBuf.length !== providedBuf.length || !timingSafeEqual(storedBuf, providedBuf)) {
+        throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+      }
+      const status = String(inv.status);
+      if (status !== "pending") {
+        throw new HandrailError("STATE_CONFLICT", `Invitation is no longer pending (status: ${status})`);
+      }
+      const expiresIso = new Date(String(inv.expires_at)).toISOString();
+      if (expiresIso <= params.nowIso) {
+        await client.query(`UPDATE organization_invitations SET status = 'expired', updated_at = $1 WHERE id = $2`, [
+          params.nowIso,
+          invitationId,
+        ]);
+        throw new HandrailError("STATE_CONFLICT", "Invitation has expired");
+      }
+      if (String(inv.email_normalized) !== params.verifiedEmailNormalized.trim().toLowerCase()) {
+        throw new HandrailError("FORBIDDEN", "Verified identity email does not match invitation recipient");
+      }
+
+      const profile = await this.getOrganizationProfileTx(client, tenantId);
+      if (!profile || profile.lifecycle_status === "closing" || profile.lifecycle_status === "closed") {
+        throw new HandrailError("STATE_CONFLICT", "Organization is not accepting new memberships");
+      }
+
+      const invitedRoles = parseJsonField<HumanRbacRole[]>(inv.role_keys_json);
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
+
+      const existingM = await client.query<{ id: string; user_id: string }>(
+        `SELECT id, user_id FROM identity_memberships WHERE tenant_id = $1 AND identity_id = $2`,
+        [tenantId, params.identityId]
+      );
+      let userId: string;
+      if (existingM.rows[0]) {
+        userId = String(existingM.rows[0].user_id);
+        await client.query(`UPDATE identity_memberships SET status = 'active', updated_at = $1 WHERE id = $2`, [
+          params.nowIso,
+          existingM.rows[0].id,
+        ]);
+        await client.query(`UPDATE users SET status = 'active' WHERE tenant_id = $1 AND id = $2`, [tenantId, userId]);
+      } else {
+        const existingU = await client.query<{ id: string }>(
+          `SELECT id FROM users WHERE tenant_id = $1 AND external_subject = $2`,
+          [tenantId, params.identitySubject]
+        );
+        if (existingU.rows[0]) {
+          userId = String(existingU.rows[0].id);
+          await client.query(`UPDATE users SET status = 'active' WHERE tenant_id = $1 AND id = $2`, [tenantId, userId]);
+        } else {
+          userId = randomUUID();
+          await client.query(
+            `INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+             VALUES ($1,$2,$3,$4,'active',false,NULL,$5)`,
+            [userId, tenantId, params.identitySubject, primaryRole, params.nowIso]
+          );
+        }
+        await client.query(
+          `INSERT INTO identity_memberships (tenant_id, identity_id, user_id, status, created_at, updated_at)
+           VALUES ($1,$2,$3,'active',$4,$4)`,
+          [tenantId, params.identityId, userId, params.nowIso]
+        );
+      }
+
+      for (const roleKey of invitedRoles) {
+        const parsedRole = HumanRbacRole.parse(roleKey);
+        await client.query(
+          `INSERT INTO user_role_bindings (tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at)
+           VALUES ($1,$2,$3,$4,'invitation',$5,$6)
+           ON CONFLICT (tenant_id, user_id, role_key) WHERE revoked_at IS NULL DO NOTHING`,
+          [tenantId, userId, parsedRole, inv.invited_by_user_id, `Accepted invitation ${invitationId}`, params.nowIso]
+        );
+      }
+
+      const updatedInv = await client.query(
+        `UPDATE organization_invitations
+         SET status = 'accepted', accepted_by_user_id = $1, accepted_at = $2, updated_at = $2
+         WHERE tenant_id = $3 AND id = $4
+         RETURNING *`,
+        [userId, params.nowIso, tenantId, invitationId]
+      );
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: tenantId,
+        aggregate_id: tenantId,
+        event_type: "invitation.accepted",
+        actor_id: userId,
+        actor_role: primaryRole,
+        payload: { invitation_id: invitationId, granted_roles: invitedRoles, grant_source: "invitation" },
+        occurred_at: params.nowIso,
+      });
+
+      const rolesRes = await client.query<{ role_key: string }>(
+        `SELECT DISTINCT role_key FROM user_role_bindings
+         WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)`,
+        [tenantId, userId, params.nowIso]
+      );
+      const activeRoles = rolesRes.rows
+        .map((r) => HumanRbacRole.safeParse(r.role_key))
+        .filter((p): p is { success: true; data: HumanRbacRole } => p.success)
+        .map((p) => p.data);
+
+      return {
+        invitation: this.mapPgInvitation(updatedInv.rows[0], params.nowIso),
+        membership: {
+          tenant_id: tenantId,
+          organization_id: profile.organization_id,
+          organization_name: profile.name,
+          region: profile.region,
+          lifecycle_status: profile.lifecycle_status,
+          user_id: userId,
+          membership_status: "active",
+          roles: activeRoles,
+        },
+      };
+    });
+  }
+
+  async revokeInvitationAtomic(params: {
+    tenantId: string;
+    invitationId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow | null> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [params.tenantId, params.invitationId]
+      );
+      const inv = existing.rows[0];
+      if (!inv) return null;
+      if (String(inv.status) !== "pending") {
+        throw new HandrailError("STATE_CONFLICT", `Invitation cannot be revoked from status '${String(inv.status)}'`);
+      }
+      const updated = await client.query(
+        `UPDATE organization_invitations
+         SET status = 'revoked', revoked_by_user_id = $1, revoked_at = $2, updated_at = $2
+         WHERE tenant_id = $3 AND id = $4
+         RETURNING *`,
+        [params.actorId, params.nowIso, params.tenantId, params.invitationId]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "invitation.revoked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { invitation_id: params.invitationId, reason: params.reason },
+        occurred_at: params.nowIso,
+      });
+      return this.mapPgInvitation(updated.rows[0], params.nowIso);
+    });
+  }
+
+  private async countActivePgOwners(
+    client: PoolClient,
+    tenantId: string,
+    nowIso: string,
+    excludeUserId?: string
+  ): Promise<number> {
+    const res = excludeUserId
+      ? await client.query<{ c: string }>(
+          `SELECT COUNT(DISTINCT r.user_id) AS c
+           FROM user_role_bindings r
+           JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id
+           LEFT JOIN identity_memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+           WHERE r.tenant_id = $1 AND r.role_key = 'org_owner'
+             AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > $2)
+             AND u.status = 'active' AND (m.status IS NULL OR m.status = 'active')
+             AND r.user_id != $3`,
+          [tenantId, nowIso, excludeUserId]
+        )
+      : await client.query<{ c: string }>(
+          `SELECT COUNT(DISTINCT r.user_id) AS c
+           FROM user_role_bindings r
+           JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id
+           LEFT JOIN identity_memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+           WHERE r.tenant_id = $1 AND r.role_key = 'org_owner'
+             AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > $2)
+             AND u.status = 'active' AND (m.status IS NULL OR m.status = 'active')`,
+          [tenantId, nowIso]
+        );
+    return Number(res.rows[0]?.c ?? 0);
+  }
+
+  private async getPgMemberTx(
+    client: PoolClient,
+    tenantId: string,
+    memberId: string,
+    nowIso: string
+  ): Promise<OrganizationMemberRow | null> {
+    const res = await client.query(
+      `SELECT
+         m.id AS membership_id,
+         m.identity_id,
+         u.tenant_id,
+         u.id AS user_id,
+         u.external_subject,
+         COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+         u.status AS user_status,
+         COALESCE(m.created_at, u.created_at) AS created_at,
+         COALESCE(m.updated_at, u.created_at) AS updated_at,
+         COALESCE(array_agg(DISTINCT r.role_key) FILTER (WHERE r.role_key IS NOT NULL), ARRAY[]::text[]) AS active_roles
+       FROM users u
+       LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+       LEFT JOIN user_role_bindings r
+         ON r.tenant_id = u.tenant_id AND r.user_id = u.id
+        AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > $3)
+       WHERE u.tenant_id = $1 AND (m.id::text = $2 OR u.id::text = $2)
+       GROUP BY m.id, m.identity_id, u.tenant_id, u.id, u.external_subject, m.status, u.status, m.created_at, m.updated_at, u.created_at
+       LIMIT 1`,
+      [tenantId, memberId, nowIso]
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    const roles: HumanRbacRole[] = [];
+    for (const rk of Array.isArray(r.active_roles) ? (r.active_roles as unknown[]) : []) {
+      const p = HumanRbacRole.safeParse(String(rk));
+      if (p.success) roles.push(p.data);
+    }
+    return {
+      membership_id: r.membership_id ? String(r.membership_id) : null,
+      identity_id: r.identity_id ? String(r.identity_id) : null,
+      tenant_id: String(r.tenant_id),
+      user_id: String(r.user_id),
+      external_subject: String(r.external_subject),
+      membership_status: String(r.membership_status) as MembershipStatus,
+      user_status: String(r.user_status) as "active" | "disabled",
+      roles,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async listMembers(
+    tenantId: string,
+    cursor?: string,
+    limit = 50,
+    nowIso = new Date().toISOString()
+  ): Promise<{ members: OrganizationMemberRow[]; nextCursor: string | null }> {
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = cursor
+        ? await client.query(
+            `SELECT
+               m.id AS membership_id, m.identity_id, u.tenant_id, u.id AS user_id, u.external_subject,
+               COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+               u.status AS user_status, COALESCE(m.created_at, u.created_at) AS created_at, COALESCE(m.updated_at, u.created_at) AS updated_at,
+               COALESCE(array_agg(DISTINCT r.role_key) FILTER (WHERE r.role_key IS NOT NULL), ARRAY[]::text[]) AS active_roles
+             FROM users u
+             LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+             LEFT JOIN user_role_bindings r ON r.tenant_id = u.tenant_id AND r.user_id = u.id AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > $3)
+             WHERE u.tenant_id = $1 AND u.id > $2
+             GROUP BY m.id, m.identity_id, u.tenant_id, u.id, u.external_subject, m.status, u.status, m.created_at, m.updated_at, u.created_at
+             ORDER BY u.id ASC LIMIT $4`,
+            [tenantId, cursor, nowIso, safeLimit + 1]
+          )
+        : await client.query(
+            `SELECT
+               m.id AS membership_id, m.identity_id, u.tenant_id, u.id AS user_id, u.external_subject,
+               COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+               u.status AS user_status, COALESCE(m.created_at, u.created_at) AS created_at, COALESCE(m.updated_at, u.created_at) AS updated_at,
+               COALESCE(array_agg(DISTINCT r.role_key) FILTER (WHERE r.role_key IS NOT NULL), ARRAY[]::text[]) AS active_roles
+             FROM users u
+             LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+             LEFT JOIN user_role_bindings r ON r.tenant_id = u.tenant_id AND r.user_id = u.id AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > $2)
+             WHERE u.tenant_id = $1
+             GROUP BY m.id, m.identity_id, u.tenant_id, u.id, u.external_subject, m.status, u.status, m.created_at, m.updated_at, u.created_at
+             ORDER BY u.id ASC LIMIT $3`,
+            [tenantId, nowIso, safeLimit + 1]
+          );
+      const hasMore = res.rows.length > safeLimit;
+      const slice = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
+      const members: OrganizationMemberRow[] = slice.map((r) => {
+        const roles: HumanRbacRole[] = [];
+        for (const rk of Array.isArray(r.active_roles) ? (r.active_roles as unknown[]) : []) {
+          const p = HumanRbacRole.safeParse(String(rk));
+          if (p.success) roles.push(p.data);
+        }
+        return {
+          membership_id: r.membership_id ? String(r.membership_id) : null,
+          identity_id: r.identity_id ? String(r.identity_id) : null,
+          tenant_id: String(r.tenant_id),
+          user_id: String(r.user_id),
+          external_subject: String(r.external_subject),
+          membership_status: String(r.membership_status) as MembershipStatus,
+          user_status: String(r.user_status) as "active" | "disabled",
+          roles,
+          created_at: new Date(String(r.created_at)).toISOString(),
+          updated_at: new Date(String(r.updated_at)).toISOString(),
+        };
+      });
+      return { members, nextCursor: hasMore ? members[members.length - 1].user_id : null };
+    });
+  }
+
+  async getMemberById(
+    tenantId: string,
+    memberId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<OrganizationMemberRow | null> {
+    return this.runInTenantTx(tenantId, (client) => this.getPgMemberTx(client, tenantId, memberId, nowIso));
+  }
+
+  async updateMemberStatusAtomic(params: {
+    tenantId: string;
+    memberId: string;
+    status: MembershipStatus;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationMemberRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const member = await this.getPgMemberTx(client, params.tenantId, params.memberId, params.nowIso);
+      if (!member) throw new HandrailError("NOT_FOUND", "Organization member not found");
+      if (params.status !== "active" && member.roles.includes("org_owner")) {
+        const remaining = await this.countActivePgOwners(client, params.tenantId, params.nowIso, member.user_id);
+        if (remaining === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot suspend or revoke the last active org_owner");
+        }
+      }
+      if (member.membership_id) {
+        await client.query(`UPDATE identity_memberships SET status = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4`, [
+          params.status,
+          params.nowIso,
+          params.tenantId,
+          member.membership_id,
+        ]);
+      }
+      await client.query(`UPDATE users SET status = $1 WHERE tenant_id = $2 AND id = $3`, [
+        params.status === "active" ? "active" : "disabled",
+        params.tenantId,
+        member.user_id,
+      ]);
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "member.status_changed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          member_user_id: member.user_id,
+          from_status: member.membership_status,
+          to_status: params.status,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+      return (await this.getPgMemberTx(client, params.tenantId, member.user_id, params.nowIso))!;
+    });
+  }
+
+  async listMemberRoles(tenantId: string, userId: string): Promise<RoleBindingRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM user_role_bindings WHERE tenant_id = $1 AND user_id = $2 ORDER BY granted_at DESC`,
+        [tenantId, userId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        user_id: String(r.user_id),
+        role_key: String(r.role_key) as HumanRbacRole,
+        granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
+        grant_source: String(r.grant_source) as RoleGrantSource,
+        grant_reason: r.grant_reason ? String(r.grant_reason) : null,
+        granted_at: new Date(String(r.granted_at)).toISOString(),
+        expires_at: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
+        revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      }));
+    });
+  }
+
+  async replaceMemberRolesAtomic(params: {
+    tenantId: string;
+    userId: string;
+    roles: HumanRbacRole[];
+    reason: string;
+    expiresAt: string | null;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ member: OrganizationMemberRow; bindings: RoleBindingRow[] }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const member = await this.getPgMemberTx(client, params.tenantId, params.userId, params.nowIso);
+      if (!member) throw new HandrailError("NOT_FOUND", "Organization member not found");
+      const nextSet = new Set(params.roles);
+      if (member.roles.includes("org_owner") && !nextSet.has("org_owner")) {
+        const remaining = await this.countActivePgOwners(client, params.tenantId, params.nowIso, member.user_id);
+        if (remaining === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot remove org_owner from the last active organization owner");
+        }
+      }
+      await client.query(
+        `UPDATE user_role_bindings SET revoked_by_user_id = $1, revoked_at = $2
+         WHERE tenant_id = $3 AND user_id = $4 AND revoked_at IS NULL`,
+        [params.actorId, params.nowIso, params.tenantId, member.user_id]
+      );
+      for (const roleKey of params.roles) {
+        await client.query(
+          `INSERT INTO user_role_bindings (tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at, expires_at)
+           VALUES ($1,$2,$3,$4,'manual',$5,$6,$7)`,
+          [params.tenantId, member.user_id, roleKey, params.actorId, params.reason, params.nowIso, params.expiresAt]
+        );
+      }
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => nextSet.has(r)) ?? "auditor";
+      await client.query(`UPDATE users SET role = $1 WHERE tenant_id = $2 AND id = $3`, [
+        primaryRole,
+        params.tenantId,
+        member.user_id,
+      ]);
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "member.roles_updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          member_user_id: member.user_id,
+          previous_roles: member.roles,
+          new_roles: params.roles,
+          expires_at: params.expiresAt,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+      const updated = (await this.getPgMemberTx(client, params.tenantId, member.user_id, params.nowIso))!;
+      const res = await client.query(
+        `SELECT * FROM user_role_bindings WHERE tenant_id = $1 AND user_id = $2 ORDER BY granted_at DESC`,
+        [params.tenantId, member.user_id]
+      );
+      const bindings: RoleBindingRow[] = res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        user_id: String(r.user_id),
+        role_key: String(r.role_key) as HumanRbacRole,
+        granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
+        grant_source: String(r.grant_source) as RoleGrantSource,
+        grant_reason: r.grant_reason ? String(r.grant_reason) : null,
+        granted_at: new Date(String(r.granted_at)).toISOString(),
+        expires_at: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
+        revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      }));
+      return { member: updated, bindings };
+    });
+  }
+
+  async revokeMemberRoleAtomic(params: {
+    tenantId: string;
+    userId: string;
+    roleKey: HumanRbacRole;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ revoked: boolean; roles: HumanRbacRole[] }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const member = await this.getPgMemberTx(client, params.tenantId, params.userId, params.nowIso);
+      if (!member) throw new HandrailError("NOT_FOUND", "Organization member not found");
+      if (params.roleKey === "org_owner" && member.roles.includes("org_owner")) {
+        const remaining = await this.countActivePgOwners(client, params.tenantId, params.nowIso, member.user_id);
+        if (remaining === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot revoke org_owner from the last active organization owner");
+        }
+      }
+      const res = await client.query(
+        `UPDATE user_role_bindings SET revoked_by_user_id = $1, revoked_at = $2
+         WHERE tenant_id = $3 AND user_id = $4 AND role_key = $5 AND revoked_at IS NULL`,
+        [params.actorId, params.nowIso, params.tenantId, member.user_id, params.roleKey]
+      );
+      const revoked = (res.rowCount ?? 0) > 0;
+      const updated = (await this.getPgMemberTx(client, params.tenantId, member.user_id, params.nowIso))!;
+      if (revoked) {
+        const nextPrimary = HUMAN_ROLE_PRIORITY.find((r) => updated.roles.includes(r)) ?? "auditor";
+        await client.query(`UPDATE users SET role = $1 WHERE tenant_id = $2 AND id = $3`, [
+          nextPrimary,
+          params.tenantId,
+          member.user_id,
+        ]);
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "member.role_revoked",
+          actor_id: params.actorId,
+          actor_role: params.actorRole,
+          payload: {
+            member_user_id: member.user_id,
+            revoked_role: params.roleKey,
+            remaining_roles: updated.roles,
+            reason: params.reason,
+          },
+          occurred_at: params.nowIso,
+        });
+      }
+      return { revoked, roles: updated.roles };
+    });
+  }
+
+  async appendTenantAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+    await this.runInTenantTx(ev.tenant_id, async (client) => {
+      await this.appendAudit(client, ev);
+    });
+  }
+
+  async listOrganizationAuditPage(
+    tenantId: string,
+    cursor?: number,
+    limit = 50
+  ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }> {
+    return this.getAuditEventsPage(tenantId, tenantId, cursor, limit);
   }
 }

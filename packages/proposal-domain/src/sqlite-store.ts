@@ -1,12 +1,20 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  assertValidOrganizationTransition,
   canonicalizeJson,
+  HandrailError,
+  HUMAN_ROLE_PRIORITY,
+  HumanRbacRole,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
   type EdgeTaskType,
+  type InvitationStatus,
+  type MembershipStatus,
+  type OrganizationLifecycleState,
   type ProposalState,
+  type RoleGrantSource,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -25,10 +33,17 @@ import {
   type CreateProposalAtomicResult,
   type DelegationChainRow,
   type EnvironmentRow,
+  type FederatedIdentityMembershipRow,
+  type FederatedIdentityUpsertInput,
+  type IdentityOrganizationSummary,
+  type OrganizationInvitationRow,
+  type OrganizationMemberRow,
+  type OrganizationProfileRow,
   type OutboxEventRow,
   type PolicyVersionRow,
   type ProposalSnapshotRow,
   type RateLimitDecision,
+  type RoleBindingRow,
   type SigningKeyRow,
   type TenantQuotaRow,
   type TrajectoryRecordRow,
@@ -158,12 +173,17 @@ function mapDelegationRow(r: Record<string, unknown>): DelegationChainRow {
 
 export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasV2Schema: boolean;
+  private readonly hasIdentitySchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const tbl = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'evidence_heads'`)
       .get() as { name?: string } | undefined;
     this.hasV2Schema = Boolean(tbl?.name);
+    const idTbl = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'identity_accounts'`)
+      .get() as { name?: string } | undefined;
+    this.hasIdentitySchema = Boolean(idTbl?.name);
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -2064,5 +2084,1184 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       )
       .run(nowIso, tenantId, olderThanIso);
     return Number(res.changes);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global Identity, Memberships, Invitations, Roles & Organization Lifecycle
+  // ---------------------------------------------------------------------------
+  private assertIdentitySchema(): void {
+    if (!this.hasIdentitySchema) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Production identity schema is not applied (apply db/sqlite/003_production_identity_and_lifecycle.sql)"
+      );
+    }
+  }
+
+  private getActiveRolesForUserSync(tenantId: string, userId: string, nowIso: string): HumanRbacRole[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT role_key
+         FROM user_role_bindings
+         WHERE tenant_id = ? AND user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .all(tenantId, userId, nowIso) as Array<{ role_key: string }>;
+    const out: HumanRbacRole[] = [];
+    for (const r of rows) {
+      const parsed = HumanRbacRole.safeParse(r.role_key);
+      if (parsed.success) out.push(parsed.data);
+    }
+    return out;
+  }
+
+  private countActiveOrgOwnersSync(tenantId: string, nowIso: string, excludeUserId?: string): number {
+    const row = excludeUserId
+      ? (this.db
+          .prepare(
+            `SELECT COUNT(DISTINCT r.user_id) AS c
+             FROM user_role_bindings r
+             JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id
+             LEFT JOIN identity_memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+             WHERE r.tenant_id = ? AND r.role_key = 'org_owner'
+               AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?)
+               AND u.status = 'active' AND (m.status IS NULL OR m.status = 'active')
+               AND r.user_id != ?`
+          )
+          .get(tenantId, nowIso, excludeUserId) as { c: number } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT COUNT(DISTINCT r.user_id) AS c
+             FROM user_role_bindings r
+             JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id
+             LEFT JOIN identity_memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+             WHERE r.tenant_id = ? AND r.role_key = 'org_owner'
+               AND r.revoked_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?)
+               AND u.status = 'active' AND (m.status IS NULL OR m.status = 'active')`
+          )
+          .get(tenantId, nowIso) as { c: number } | undefined);
+    return Number(row?.c ?? 0);
+  }
+
+  async upsertFederatedIdentity(input: FederatedIdentityUpsertInput): Promise<string> {
+    this.assertIdentitySchema();
+    const nowIso = new Date().toISOString();
+    const emailNorm =
+      input.emailVerified && input.email ? input.email.trim().toLowerCase() : null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT id, email_normalized, email_verified_at FROM identity_accounts WHERE issuer = ? AND subject = ?`)
+        .get(input.issuer, input.subject) as
+        | { id: string; email_normalized: string | null; email_verified_at: string | null }
+        | undefined;
+      if (existing) {
+        if (emailNorm) {
+          this.db
+            .prepare(
+              `UPDATE identity_accounts SET email_normalized = ?, email_verified_at = ?, updated_at = ? WHERE id = ?`
+            )
+            .run(emailNorm, nowIso, nowIso, existing.id);
+        } else {
+          this.db.prepare(`UPDATE identity_accounts SET updated_at = ? WHERE id = ?`).run(nowIso, existing.id);
+        }
+        return existing.id;
+      }
+      const id = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO identity_accounts (id, issuer, subject, email_normalized, email_verified_at, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
+        )
+        .run(id, input.issuer, input.subject, emailNorm, emailNorm ? nowIso : null, nowIso, nowIso);
+      return id;
+    });
+  }
+
+  async findActiveFederatedIdentityId(issuer: string, subject: string): Promise<string | null> {
+    this.assertIdentitySchema();
+    const row = this.db
+      .prepare(`SELECT id FROM identity_accounts WHERE issuer = ? AND subject = ? AND status = 'active'`)
+      .get(issuer, subject) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  async getIdentityVerifiedEmail(identityId: string): Promise<string | null> {
+    this.assertIdentitySchema();
+    const row = this.db
+      .prepare(
+        `SELECT email_normalized FROM identity_accounts WHERE id = ? AND status = 'active' AND email_verified_at IS NOT NULL`
+      )
+      .get(identityId) as { email_normalized?: string | null } | undefined;
+    return row?.email_normalized ? String(row.email_normalized) : null;
+  }
+
+  async disableFederatedIdentity(identityId: string): Promise<boolean> {
+    this.assertIdentitySchema();
+    const res = this.db
+      .prepare(`UPDATE identity_accounts SET status = 'disabled', updated_at = ? WHERE id = ? AND status = 'active'`)
+      .run(new Date().toISOString(), identityId);
+    return Number(res.changes) > 0;
+  }
+
+  async linkFederatedIdentityToUser(tenantId: string, identityId: string, userId: string): Promise<void> {
+    this.assertIdentitySchema();
+    const nowIso = new Date().toISOString();
+    this.runInTx(() => {
+      const byUser = this.db
+        .prepare(`SELECT identity_id, status FROM identity_memberships WHERE tenant_id = ? AND user_id = ?`)
+        .get(tenantId, userId) as { identity_id: string; status: string } | undefined;
+      if (byUser && byUser.identity_id !== identityId) {
+        throw new HandrailError("STATE_CONFLICT", "User is already linked to a different federated identity in this tenant");
+      }
+      const byIdentity = this.db
+        .prepare(`SELECT user_id, status FROM identity_memberships WHERE tenant_id = ? AND identity_id = ?`)
+        .get(tenantId, identityId) as { user_id: string; status: string } | undefined;
+      if (byIdentity) {
+        if (byIdentity.user_id !== userId || byIdentity.status !== "active") {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "Federated identity is already linked to another or inactive tenant membership"
+          );
+        }
+        return;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO identity_memberships (id, tenant_id, identity_id, user_id, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?)`
+        )
+        .run(randomUUID(), tenantId, identityId, userId, nowIso, nowIso);
+    });
+  }
+
+  async getActiveFederatedIdentityMembership(
+    tenantId: string,
+    identityId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<FederatedIdentityMembershipRow | null> {
+    this.assertIdentitySchema();
+    const row = this.db
+      .prepare(
+        `SELECT u.*
+         FROM identity_accounts i
+         JOIN identity_memberships m ON m.identity_id = i.id
+         JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+         WHERE i.id = ? AND i.status = 'active'
+           AND m.tenant_id = ? AND m.status = 'active'
+           AND u.status = 'active'`
+      )
+      .get(identityId, tenantId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const roles = this.getActiveRolesForUserSync(tenantId, String(row.id), nowIso);
+    return {
+      user: {
+        id: String(row.id),
+        tenant_id: String(row.tenant_id),
+        external_subject: String(row.external_subject),
+        role: String(row.role),
+        status: row.status as "active" | "disabled",
+        mfa_verified: Number(row.mfa_verified) === 1,
+        password_hash: row.password_hash ? String(row.password_hash) : null,
+        created_at: String(row.created_at),
+      },
+      roles,
+    };
+  }
+
+  async listIdentityOrganizations(
+    identityId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<IdentityOrganizationSummary[]> {
+    this.assertIdentitySchema();
+    const rows = this.db
+      .prepare(
+        `SELECT
+           m.tenant_id,
+           t.organization_id,
+           o.name AS organization_name,
+           o.region,
+           COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
+           m.user_id,
+           m.status AS membership_status
+         FROM identity_accounts i
+         JOIN identity_memberships m ON m.identity_id = i.id
+         JOIN tenants t ON t.id = m.tenant_id
+         JOIN organizations o ON o.id = t.organization_id
+         LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
+         JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+         WHERE i.id = ? AND i.status = 'active' AND m.status = 'active' AND u.status = 'active'
+         ORDER BY o.name ASC, m.tenant_id ASC`
+      )
+      .all(identityId) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      tenant_id: String(r.tenant_id),
+      organization_id: String(r.organization_id),
+      organization_name: String(r.organization_name),
+      region: String(r.region),
+      lifecycle_status: r.lifecycle_status as OrganizationLifecycleState,
+      user_id: String(r.user_id),
+      membership_status: r.membership_status as MembershipStatus,
+      roles: this.getActiveRolesForUserSync(String(r.tenant_id), String(r.user_id), nowIso),
+    }));
+  }
+
+  private getOrganizationProfileSync(tenantId: string): OrganizationProfileRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT
+           t.id AS tenant_id,
+           t.organization_id,
+           o.name,
+           o.region,
+           t.isolation_mode,
+           t.retention_days,
+           COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
+           ol.idp_issuer,
+           COALESCE(ol.legal_hold, 0) AS legal_hold,
+           ol.closed_at,
+           t.created_at,
+           COALESCE(ol.updated_at, t.created_at) AS updated_at
+         FROM tenants t
+         JOIN organizations o ON o.id = t.organization_id
+         LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
+         WHERE t.id = ?`
+      )
+      .get(tenantId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      tenant_id: String(row.tenant_id),
+      organization_id: String(row.organization_id),
+      name: String(row.name),
+      region: String(row.region),
+      isolation_mode: String(row.isolation_mode),
+      retention_days: Number(row.retention_days),
+      lifecycle_status: row.lifecycle_status as OrganizationLifecycleState,
+      idp_issuer: row.idp_issuer ? String(row.idp_issuer) : null,
+      legal_hold: Number(row.legal_hold) === 1,
+      closed_at: row.closed_at ? String(row.closed_at) : null,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async getOrganizationProfile(tenantId: string): Promise<OrganizationProfileRow | null> {
+    this.assertIdentitySchema();
+    return this.getOrganizationProfileSync(tenantId);
+  }
+
+  async updateOrganizationProfile(params: {
+    tenantId: string;
+    name?: string;
+    region?: string;
+    retentionDays?: number;
+    idpIssuer?: string | null;
+    legalHold?: boolean;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationProfileRow | null> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const current = this.getOrganizationProfileSync(params.tenantId);
+      if (!current) return null;
+      if (current.lifecycle_status === "closed") {
+        throw new HandrailError("STATE_CONFLICT", "Cannot modify a closed organization");
+      }
+      if (params.name !== undefined || params.region !== undefined) {
+        this.db
+          .prepare(`UPDATE organizations SET name = ?, region = ? WHERE id = ?`)
+          .run(params.name ?? current.name, params.region ?? current.region, current.organization_id);
+      }
+      if (params.retentionDays !== undefined) {
+        this.db
+          .prepare(`UPDATE tenants SET retention_days = ? WHERE id = ?`)
+          .run(params.retentionDays, params.tenantId);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO organization_lifecycle (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id) DO UPDATE SET
+             idp_issuer = excluded.idp_issuer,
+             legal_hold = excluded.legal_hold,
+             updated_by_user_id = excluded.updated_by_user_id,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          params.tenantId,
+          current.organization_id,
+          current.lifecycle_status,
+          params.idpIssuer !== undefined ? params.idpIssuer : current.idp_issuer,
+          (params.legalHold !== undefined ? params.legalHold : current.legal_hold) ? 1 : 0,
+          current.closed_at,
+          params.actorId,
+          params.nowIso
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          name: params.name,
+          region: params.region,
+          retention_days: params.retentionDays,
+          idp_issuer_configured: (params.idpIssuer !== undefined ? params.idpIssuer : current.idp_issuer) !== null,
+          legal_hold: params.legalHold !== undefined ? params.legalHold : current.legal_hold,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.getOrganizationProfileSync(params.tenantId);
+    });
+  }
+
+  async transitionOrganizationLifecycleAtomic(params: {
+    tenantId: string;
+    nextStatus: OrganizationLifecycleState;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    cancelledProposalIds: string[];
+    revokedAgentIds: string[];
+    revokedInvitationIds: string[];
+  }> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const current = this.getOrganizationProfileSync(params.tenantId);
+      if (!current) {
+        throw new HandrailError("NOT_FOUND", "Organization not found");
+      }
+      assertValidOrganizationTransition(current.lifecycle_status, params.nextStatus);
+      if (current.lifecycle_status === "provisioning" && params.nextStatus === "active") {
+        if (!current.name || !current.region || current.retention_days < 1 || !current.idp_issuer) {
+          throw new HandrailError(
+            "POLICY_UNAVAILABLE",
+            "Organization activation requires configured name, region, retention_days, and HTTPS idp_issuer"
+          );
+        }
+      }
+
+      const orgLegacyStatus = params.nextStatus === "active" ? "active" : "suspended";
+      const tenantLegacyStatus =
+        params.nextStatus === "active" || params.nextStatus === "provisioning" ? "active" : "disabled";
+      this.db.prepare(`UPDATE organizations SET status = ? WHERE id = ?`).run(orgLegacyStatus, current.organization_id);
+      this.db.prepare(`UPDATE tenants SET status = ? WHERE id = ?`).run(tenantLegacyStatus, params.tenantId);
+
+      const closedAt = params.nextStatus === "closed" ? params.nowIso : current.closed_at;
+      this.db
+        .prepare(
+          `INSERT INTO organization_lifecycle (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id) DO UPDATE SET
+             lifecycle_status = excluded.lifecycle_status,
+             closed_at = excluded.closed_at,
+             updated_by_user_id = excluded.updated_by_user_id,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          params.tenantId,
+          current.organization_id,
+          params.nextStatus,
+          current.idp_issuer,
+          current.legal_hold ? 1 : 0,
+          closedAt,
+          params.actorId,
+          params.nowIso
+        );
+
+      const cancelledProposalIds: string[] = [];
+      const revokedAgentIds: string[] = [];
+      const revokedInvitationIds: string[] = [];
+
+      if (params.nextStatus === "closing" || params.nextStatus === "closed") {
+        // Freeze & cancel queued proposals, stop Edge outbox, revoke machine credentials and pending invites
+        const openProps = this.db
+          .prepare(
+            `SELECT id FROM change_proposals WHERE tenant_id = ? AND status IN ('PROPOSED', 'PENDING_REVIEW', 'APPROVED')`
+          )
+          .all(params.tenantId) as Array<{ id: string }>;
+        for (const p of openProps) {
+          this.db
+            .prepare(
+              `UPDATE change_proposals SET status = 'FAILED', terminal_reason = 'admin_cancelled', revision = revision + 1, updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(params.nowIso, params.tenantId, p.id);
+          cancelledProposalIds.push(p.id);
+        }
+
+        if (this.hasV2Schema) {
+          this.db
+            .prepare(
+              `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'organization_closing'
+               WHERE tenant_id = ? AND delivery_state IN ('pending', 'leased')`
+            )
+            .run(params.tenantId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE outbox_events SET delivery_state = 'completed'
+               WHERE tenant_id = ? AND delivery_state IN ('pending', 'leased')`
+            )
+            .run(params.tenantId);
+        }
+
+        this.db
+          .prepare(
+            `UPDATE environments SET kill_switch_state = 1, kill_switch_reason = ?, updated_at = ? WHERE tenant_id = ?`
+          )
+          .run(`Organization ${params.nextStatus}: ${params.reason}`, params.nowIso, params.tenantId);
+
+        const activeAgents = this.db
+          .prepare(`SELECT id FROM agent_clients WHERE tenant_id = ? AND revoked_at IS NULL`)
+          .all(params.tenantId) as Array<{ id: string }>;
+        for (const a of activeAgents) {
+          this.db
+            .prepare(`UPDATE agent_clients SET revoked_at = ? WHERE tenant_id = ? AND id = ?`)
+            .run(params.nowIso, params.tenantId, a.id);
+          revokedAgentIds.push(a.id);
+        }
+
+        if (this.hasV2Schema) {
+          this.db
+            .prepare(`UPDATE delegation_chains SET revoked_at = ? WHERE tenant_id = ? AND revoked_at IS NULL`)
+            .run(params.nowIso, params.tenantId);
+        }
+
+        const pendingInvites = this.db
+          .prepare(`SELECT id FROM organization_invitations WHERE tenant_id = ? AND status = 'pending'`)
+          .all(params.tenantId) as Array<{ id: string }>;
+        for (const inv of pendingInvites) {
+          this.db
+            .prepare(
+              `UPDATE organization_invitations SET status = 'revoked', revoked_by_user_id = ?, revoked_at = ?, updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(params.actorId, params.nowIso, params.nowIso, params.tenantId, inv.id);
+          revokedInvitationIds.push(inv.id);
+        }
+      }
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.lifecycle_changed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          from: current.lifecycle_status,
+          to: params.nextStatus,
+          reason: params.reason,
+          cancelled_proposal_count: cancelledProposalIds.length,
+          revoked_agent_count: revokedAgentIds.length,
+          revoked_invitation_count: revokedInvitationIds.length,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.getOrganizationProfileSync(params.tenantId)!;
+      return { profile: updated, cancelledProposalIds, revokedAgentIds, revokedInvitationIds };
+    });
+  }
+
+  private mapInvitationRow(r: Record<string, unknown>, nowIso: string): OrganizationInvitationRow {
+    let status = r.status as InvitationStatus;
+    if (status === "pending" && String(r.expires_at) <= nowIso) {
+      status = "expired";
+    }
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      email_normalized: String(r.email_normalized),
+      roles: JSON.parse(String(r.role_keys_json)) as HumanRbacRole[],
+      status,
+      policy_version: r.policy_version !== null && r.policy_version !== undefined ? Number(r.policy_version) : null,
+      invited_by_user_id: String(r.invited_by_user_id),
+      accepted_by_user_id: r.accepted_by_user_id ? String(r.accepted_by_user_id) : null,
+      expires_at: String(r.expires_at),
+      accepted_at: r.accepted_at ? String(r.accepted_at) : null,
+      revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  async createInvitationAtomic(params: {
+    id: string;
+    tenantId: string;
+    emailNormalized: string;
+    roles: HumanRbacRole[];
+    tokenHash: string;
+    policyVersion: number | null;
+    invitedByUserId: string;
+    actorRole: string;
+    expiresAtIso: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      // Expire any stale pending invitation for this email first so re-inviting works cleanly
+      this.db
+        .prepare(
+          `UPDATE organization_invitations SET status = 'expired', updated_at = ?
+           WHERE tenant_id = ? AND email_normalized = ? AND status = 'pending' AND expires_at <= ?`
+        )
+        .run(params.nowIso, params.tenantId, params.emailNormalized, params.nowIso);
+
+      const existing = this.db
+        .prepare(
+          `SELECT id FROM organization_invitations WHERE tenant_id = ? AND email_normalized = ? AND status = 'pending'`
+        )
+        .get(params.tenantId, params.emailNormalized) as { id?: string } | undefined;
+      if (existing?.id) {
+        throw new HandrailError("STATE_CONFLICT", "An active invitation already exists for this address");
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO organization_invitations (
+             id, tenant_id, email_normalized, role_keys_json, token_hash, status, policy_version,
+             invited_by_user_id, accepted_by_user_id, expires_at, accepted_at, revoked_by_user_id, revoked_at,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?)`
+        )
+        .run(
+          params.id,
+          params.tenantId,
+          params.emailNormalized,
+          JSON.stringify(params.roles),
+          params.tokenHash,
+          params.policyVersion,
+          params.invitedByUserId,
+          params.expiresAtIso,
+          params.nowIso,
+          params.nowIso
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "invitation.created",
+        actor_id: params.invitedByUserId,
+        actor_role: params.actorRole,
+        payload: {
+          invitation_id: params.id,
+          roles: params.roles,
+          policy_version: params.policyVersion,
+          expires_at: params.expiresAtIso,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const row = this.db
+        .prepare(`SELECT * FROM organization_invitations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.id) as Record<string, unknown>;
+      return this.mapInvitationRow(row, params.nowIso);
+    });
+  }
+
+  async listInvitations(
+    tenantId: string,
+    cursor?: string,
+    limit = 50,
+    nowIso = new Date().toISOString()
+  ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }> {
+    this.assertIdentitySchema();
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    const rows = cursor
+      ? (this.db
+          .prepare(
+            `SELECT * FROM organization_invitations
+             WHERE tenant_id = ? AND id > ?
+             ORDER BY created_at DESC, id ASC
+             LIMIT ?`
+          )
+          .all(tenantId, cursor, safeLimit + 1) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM organization_invitations
+             WHERE tenant_id = ?
+             ORDER BY created_at DESC, id ASC
+             LIMIT ?`
+          )
+          .all(tenantId, safeLimit + 1) as Array<Record<string, unknown>>);
+    const hasMore = rows.length > safeLimit;
+    const slice = hasMore ? rows.slice(0, safeLimit) : rows;
+    return {
+      invitations: slice.map((r) => this.mapInvitationRow(r, nowIso)),
+      nextCursor: hasMore ? String(slice[slice.length - 1].id) : null,
+    };
+  }
+
+  async acceptInvitationAtomic(params: {
+    tokenHash: string;
+    identityId: string;
+    identitySubject: string;
+    verifiedEmailNormalized: string;
+    nowIso: string;
+  }): Promise<{
+    invitation: OrganizationInvitationRow;
+    membership: IdentityOrganizationSummary;
+  }> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const inv = this.db
+        .prepare(`SELECT * FROM organization_invitations WHERE token_hash = ?`)
+        .get(params.tokenHash) as Record<string, unknown> | undefined;
+      if (!inv) {
+        throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+      }
+      const storedHashBuf = Buffer.from(String(inv.token_hash), "hex");
+      const providedHashBuf = Buffer.from(params.tokenHash, "hex");
+      if (storedHashBuf.length !== providedHashBuf.length || !timingSafeEqual(storedHashBuf, providedHashBuf)) {
+        throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+      }
+
+      const tenantId = String(inv.tenant_id);
+      const status = String(inv.status);
+      if (status !== "pending") {
+        throw new HandrailError("STATE_CONFLICT", `Invitation is no longer pending (status: ${status})`);
+      }
+      if (String(inv.expires_at) <= params.nowIso) {
+        this.db
+          .prepare(`UPDATE organization_invitations SET status = 'expired', updated_at = ? WHERE id = ?`)
+          .run(params.nowIso, String(inv.id));
+        throw new HandrailError("STATE_CONFLICT", "Invitation has expired");
+      }
+      if (String(inv.email_normalized) !== params.verifiedEmailNormalized.trim().toLowerCase()) {
+        throw new HandrailError("FORBIDDEN", "Verified identity email does not match invitation recipient");
+      }
+
+      const profile = this.getOrganizationProfileSync(tenantId);
+      if (!profile || profile.lifecycle_status === "closing" || profile.lifecycle_status === "closed") {
+        throw new HandrailError("STATE_CONFLICT", "Organization is not accepting new memberships");
+      }
+
+      const invitedRoles = JSON.parse(String(inv.role_keys_json)) as HumanRbacRole[];
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
+
+      // Reuse existing membership/user for this identity in this tenant, or create a new local user principal
+      const existingMembership = this.db
+        .prepare(`SELECT id, user_id, status FROM identity_memberships WHERE tenant_id = ? AND identity_id = ?`)
+        .get(tenantId, params.identityId) as { id: string; user_id: string; status: string } | undefined;
+
+      let userId: string;
+      if (existingMembership) {
+        userId = existingMembership.user_id;
+        this.db
+          .prepare(`UPDATE identity_memberships SET status = 'active', updated_at = ? WHERE id = ?`)
+          .run(params.nowIso, existingMembership.id);
+        this.db.prepare(`UPDATE users SET status = 'active' WHERE tenant_id = ? AND id = ?`).run(tenantId, userId);
+      } else {
+        const existingUser = this.db
+          .prepare(`SELECT id FROM users WHERE tenant_id = ? AND external_subject = ?`)
+          .get(tenantId, params.identitySubject) as { id?: string } | undefined;
+        if (existingUser?.id) {
+          userId = existingUser.id;
+          this.db.prepare(`UPDATE users SET status = 'active' WHERE tenant_id = ? AND id = ?`).run(tenantId, userId);
+        } else {
+          userId = randomUUID();
+          this.db
+            .prepare(
+              `INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+               VALUES (?, ?, ?, ?, 'active', 0, NULL, ?)`
+            )
+            .run(userId, tenantId, params.identitySubject, primaryRole, params.nowIso);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO identity_memberships (id, tenant_id, identity_id, user_id, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', ?, ?)`
+          )
+          .run(randomUUID(), tenantId, params.identityId, userId, params.nowIso, params.nowIso);
+      }
+
+      for (const roleKey of invitedRoles) {
+        const parsedRole = HumanRbacRole.parse(roleKey);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO user_role_bindings (
+               id, tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at, expires_at
+             ) VALUES (?, ?, ?, ?, ?, 'invitation', ?, ?, NULL)`
+          )
+          .run(
+            randomUUID(),
+            tenantId,
+            userId,
+            parsedRole,
+            String(inv.invited_by_user_id),
+            `Accepted invitation ${String(inv.id)}`,
+            params.nowIso
+          );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE organization_invitations
+           SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'pending'`
+        )
+        .run(userId, params.nowIso, params.nowIso, String(inv.id));
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: tenantId,
+        aggregate_id: tenantId,
+        event_type: "invitation.accepted",
+        actor_id: userId,
+        actor_role: primaryRole,
+        payload: {
+          invitation_id: String(inv.id),
+          granted_roles: invitedRoles,
+          grant_source: "invitation",
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updatedInv = this.db
+        .prepare(`SELECT * FROM organization_invitations WHERE id = ?`)
+        .get(String(inv.id)) as Record<string, unknown>;
+      const activeRoles = this.getActiveRolesForUserSync(tenantId, userId, params.nowIso);
+      return {
+        invitation: this.mapInvitationRow(updatedInv, params.nowIso),
+        membership: {
+          tenant_id: tenantId,
+          organization_id: profile.organization_id,
+          organization_name: profile.name,
+          region: profile.region,
+          lifecycle_status: profile.lifecycle_status,
+          user_id: userId,
+          membership_status: "active",
+          roles: activeRoles,
+        },
+      };
+    });
+  }
+
+  async revokeInvitationAtomic(params: {
+    tenantId: string;
+    invitationId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow | null> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const inv = this.db
+        .prepare(`SELECT * FROM organization_invitations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.invitationId) as Record<string, unknown> | undefined;
+      if (!inv) return null;
+      if (String(inv.status) !== "pending") {
+        throw new HandrailError("STATE_CONFLICT", `Invitation cannot be revoked from status '${String(inv.status)}'`);
+      }
+      this.db
+        .prepare(
+          `UPDATE organization_invitations
+           SET status = 'revoked', revoked_by_user_id = ?, revoked_at = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(params.actorId, params.nowIso, params.nowIso, params.tenantId, params.invitationId);
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "invitation.revoked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { invitation_id: params.invitationId, reason: params.reason },
+        occurred_at: params.nowIso,
+      });
+      const updated = this.db
+        .prepare(`SELECT * FROM organization_invitations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.invitationId) as Record<string, unknown>;
+      return this.mapInvitationRow(updated, params.nowIso);
+    });
+  }
+
+  private getMemberSync(tenantId: string, memberId: string, nowIso: string): OrganizationMemberRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT
+           m.id AS membership_id,
+           m.identity_id,
+           u.tenant_id,
+           u.id AS user_id,
+           u.external_subject,
+           COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+           u.status AS user_status,
+           COALESCE(m.created_at, u.created_at) AS created_at,
+           COALESCE(m.updated_at, u.created_at) AS updated_at
+         FROM users u
+         LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+         WHERE u.tenant_id = ? AND (m.id = ? OR u.id = ?)
+         LIMIT 1`
+      )
+      .get(tenantId, memberId, memberId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      membership_id: row.membership_id ? String(row.membership_id) : null,
+      identity_id: row.identity_id ? String(row.identity_id) : null,
+      tenant_id: String(row.tenant_id),
+      user_id: String(row.user_id),
+      external_subject: String(row.external_subject),
+      membership_status: row.membership_status as MembershipStatus,
+      user_status: row.user_status as "active" | "disabled",
+      roles: this.getActiveRolesForUserSync(tenantId, String(row.user_id), nowIso),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async listMembers(
+    tenantId: string,
+    cursor?: string,
+    limit = 50,
+    nowIso = new Date().toISOString()
+  ): Promise<{ members: OrganizationMemberRow[]; nextCursor: string | null }> {
+    this.assertIdentitySchema();
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    const rows = cursor
+      ? (this.db
+          .prepare(
+            `SELECT
+               m.id AS membership_id,
+               m.identity_id,
+               u.tenant_id,
+               u.id AS user_id,
+               u.external_subject,
+               COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+               u.status AS user_status,
+               COALESCE(m.created_at, u.created_at) AS created_at,
+               COALESCE(m.updated_at, u.created_at) AS updated_at
+             FROM users u
+             LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+             WHERE u.tenant_id = ? AND u.id > ?
+             ORDER BY u.id ASC
+             LIMIT ?`
+          )
+          .all(tenantId, cursor, safeLimit + 1) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT
+               m.id AS membership_id,
+               m.identity_id,
+               u.tenant_id,
+               u.id AS user_id,
+               u.external_subject,
+               COALESCE(m.status, CASE WHEN u.status = 'active' THEN 'active' ELSE 'revoked' END) AS membership_status,
+               u.status AS user_status,
+               COALESCE(m.created_at, u.created_at) AS created_at,
+               COALESCE(m.updated_at, u.created_at) AS updated_at
+             FROM users u
+             LEFT JOIN identity_memberships m ON m.tenant_id = u.tenant_id AND m.user_id = u.id
+             WHERE u.tenant_id = ?
+             ORDER BY u.id ASC
+             LIMIT ?`
+          )
+          .all(tenantId, safeLimit + 1) as Array<Record<string, unknown>>);
+    const hasMore = rows.length > safeLimit;
+    const slice = hasMore ? rows.slice(0, safeLimit) : rows;
+    return {
+      members: slice.map((r) => ({
+        membership_id: r.membership_id ? String(r.membership_id) : null,
+        identity_id: r.identity_id ? String(r.identity_id) : null,
+        tenant_id: String(r.tenant_id),
+        user_id: String(r.user_id),
+        external_subject: String(r.external_subject),
+        membership_status: r.membership_status as MembershipStatus,
+        user_status: r.user_status as "active" | "disabled",
+        roles: this.getActiveRolesForUserSync(tenantId, String(r.user_id), nowIso),
+        created_at: String(r.created_at),
+        updated_at: String(r.updated_at),
+      })),
+      nextCursor: hasMore ? String(slice[slice.length - 1].user_id) : null,
+    };
+  }
+
+  async getMemberById(
+    tenantId: string,
+    memberId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<OrganizationMemberRow | null> {
+    this.assertIdentitySchema();
+    return this.getMemberSync(tenantId, memberId, nowIso);
+  }
+
+  async updateMemberStatusAtomic(params: {
+    tenantId: string;
+    memberId: string;
+    status: MembershipStatus;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationMemberRow> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const member = this.getMemberSync(params.tenantId, params.memberId, params.nowIso);
+      if (!member) {
+        throw new HandrailError("NOT_FOUND", "Organization member not found");
+      }
+      if (params.status !== "active" && member.roles.includes("org_owner")) {
+        const remainingOwners = this.countActiveOrgOwnersSync(params.tenantId, params.nowIso, member.user_id);
+        if (remainingOwners === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot suspend or revoke the last active org_owner");
+        }
+      }
+      if (member.membership_id) {
+        this.db
+          .prepare(`UPDATE identity_memberships SET status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`)
+          .run(params.status, params.nowIso, params.tenantId, member.membership_id);
+      }
+      const nextUserStatus = params.status === "active" ? "active" : "disabled";
+      this.db
+        .prepare(`UPDATE users SET status = ? WHERE tenant_id = ? AND id = ?`)
+        .run(nextUserStatus, params.tenantId, member.user_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "member.status_changed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          member_user_id: member.user_id,
+          from_status: member.membership_status,
+          to_status: params.status,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.getMemberSync(params.tenantId, member.user_id, params.nowIso)!;
+    });
+  }
+
+  async listMemberRoles(tenantId: string, userId: string): Promise<RoleBindingRow[]> {
+    this.assertIdentitySchema();
+    const rows = this.db
+      .prepare(`SELECT * FROM user_role_bindings WHERE tenant_id = ? AND user_id = ? ORDER BY granted_at DESC`)
+      .all(tenantId, userId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      user_id: String(r.user_id),
+      role_key: r.role_key as HumanRbacRole,
+      granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
+      grant_source: r.grant_source as RoleGrantSource,
+      grant_reason: r.grant_reason ? String(r.grant_reason) : null,
+      granted_at: String(r.granted_at),
+      expires_at: r.expires_at ? String(r.expires_at) : null,
+      revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+    }));
+  }
+
+  async replaceMemberRolesAtomic(params: {
+    tenantId: string;
+    userId: string;
+    roles: HumanRbacRole[];
+    reason: string;
+    expiresAt: string | null;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ member: OrganizationMemberRow; bindings: RoleBindingRow[] }> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const member = this.getMemberSync(params.tenantId, params.userId, params.nowIso);
+      if (!member) {
+        throw new HandrailError("NOT_FOUND", "Organization member not found");
+      }
+      const nextSet = new Set(params.roles);
+      if (member.roles.includes("org_owner") && !nextSet.has("org_owner")) {
+        const remainingOwners = this.countActiveOrgOwnersSync(params.tenantId, params.nowIso, member.user_id);
+        if (remainingOwners === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot remove org_owner from the last active organization owner");
+        }
+      }
+
+      // Revoke active bindings not in the replacement set or needing updated expiry
+      this.db
+        .prepare(
+          `UPDATE user_role_bindings
+           SET revoked_by_user_id = ?, revoked_at = ?
+           WHERE tenant_id = ? AND user_id = ? AND revoked_at IS NULL`
+        )
+        .run(params.actorId, params.nowIso, params.tenantId, member.user_id);
+
+      for (const roleKey of params.roles) {
+        this.db
+          .prepare(
+            `INSERT INTO user_role_bindings (
+               id, tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at, expires_at
+             ) VALUES (?, ?, ?, ?, ?, 'manual', ?, ?, ?)`
+          )
+          .run(
+            randomUUID(),
+            params.tenantId,
+            member.user_id,
+            roleKey,
+            params.actorId,
+            params.reason,
+            params.nowIso,
+            params.expiresAt
+          );
+      }
+
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => nextSet.has(r)) ?? "auditor";
+      this.db
+        .prepare(`UPDATE users SET role = ? WHERE tenant_id = ? AND id = ?`)
+        .run(primaryRole, params.tenantId, member.user_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "member.roles_updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          member_user_id: member.user_id,
+          previous_roles: member.roles,
+          new_roles: params.roles,
+          expires_at: params.expiresAt,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updatedMember = this.getMemberSync(params.tenantId, member.user_id, params.nowIso)!;
+      const rows = this.db
+        .prepare(`SELECT * FROM user_role_bindings WHERE tenant_id = ? AND user_id = ? ORDER BY granted_at DESC`)
+        .all(params.tenantId, member.user_id) as Array<Record<string, unknown>>;
+      const bindings: RoleBindingRow[] = rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        user_id: String(r.user_id),
+        role_key: r.role_key as HumanRbacRole,
+        granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
+        grant_source: r.grant_source as RoleGrantSource,
+        grant_reason: r.grant_reason ? String(r.grant_reason) : null,
+        granted_at: String(r.granted_at),
+        expires_at: r.expires_at ? String(r.expires_at) : null,
+        revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
+        revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      }));
+      return { member: updatedMember, bindings };
+    });
+  }
+
+  async revokeMemberRoleAtomic(params: {
+    tenantId: string;
+    userId: string;
+    roleKey: HumanRbacRole;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ revoked: boolean; roles: HumanRbacRole[] }> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const member = this.getMemberSync(params.tenantId, params.userId, params.nowIso);
+      if (!member) {
+        throw new HandrailError("NOT_FOUND", "Organization member not found");
+      }
+      if (params.roleKey === "org_owner" && member.roles.includes("org_owner")) {
+        const remainingOwners = this.countActiveOrgOwnersSync(params.tenantId, params.nowIso, member.user_id);
+        if (remainingOwners === 0) {
+          throw new HandrailError("STATE_CONFLICT", "Cannot revoke org_owner from the last active organization owner");
+        }
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE user_role_bindings
+           SET revoked_by_user_id = ?, revoked_at = ?
+           WHERE tenant_id = ? AND user_id = ? AND role_key = ? AND revoked_at IS NULL`
+        )
+        .run(params.actorId, params.nowIso, params.tenantId, member.user_id, params.roleKey);
+      const revoked = Number(res.changes) > 0;
+      const remainingRoles = this.getActiveRolesForUserSync(params.tenantId, member.user_id, params.nowIso);
+      if (revoked) {
+        const nextPrimary = HUMAN_ROLE_PRIORITY.find((r) => remainingRoles.includes(r)) ?? "auditor";
+        this.db
+          .prepare(`UPDATE users SET role = ? WHERE tenant_id = ? AND id = ?`)
+          .run(nextPrimary, params.tenantId, member.user_id);
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "member.role_revoked",
+          actor_id: params.actorId,
+          actor_role: params.actorRole,
+          payload: {
+            member_user_id: member.user_id,
+            revoked_role: params.roleKey,
+            remaining_roles: remainingRoles,
+            reason: params.reason,
+          },
+          occurred_at: params.nowIso,
+        });
+      }
+      return { revoked, roles: remainingRoles };
+    });
+  }
+
+  async appendTenantAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+    this.runInTx(() => {
+      this.appendAuditSync(ev);
+    });
+  }
+
+  async listOrganizationAuditPage(
+    tenantId: string,
+    cursor?: number,
+    limit = 50
+  ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }> {
+    const safeLimit = Math.min(200, Math.max(1, limit));
+    const rows =
+      cursor !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM audit_events
+               WHERE tenant_id = ? AND aggregate_id = ? AND sequence > ?
+               ORDER BY sequence ASC LIMIT ?`
+            )
+            .all(tenantId, tenantId, cursor, safeLimit + 1) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(
+              `SELECT * FROM audit_events
+               WHERE tenant_id = ? AND aggregate_id = ?
+               ORDER BY sequence ASC LIMIT ?`
+            )
+            .all(tenantId, tenantId, safeLimit + 1) as Array<Record<string, unknown>>);
+    const hasMore = rows.length > safeLimit;
+    const slice = hasMore ? rows.slice(0, safeLimit) : rows;
+    const events: AuditEventRow[] = slice.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      sequence: Number(r.sequence),
+      event_type: String(r.event_type),
+      actor_id: String(r.actor_id),
+      actor_role: String(r.actor_role),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+      prev_hash: r.prev_hash ? String(r.prev_hash) : null,
+      digest: String(r.digest),
+      occurred_at: String(r.occurred_at),
+    }));
+    return {
+      events,
+      nextCursor: hasMore ? events[events.length - 1].sequence : null,
+    };
   }
 }

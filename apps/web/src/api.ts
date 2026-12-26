@@ -28,9 +28,96 @@ export interface SessionInfo {
   id: string;
   tenant_id: string;
   role: string;
+  roles?: string[];
   mfa_verified: boolean;
   auth_method?: "local_dev" | "oidc";
   subject: string;
+}
+
+export interface IdentityOrganizationInfo {
+  tenant_id: string;
+  organization_id: string;
+  organization_name: string;
+  region: string;
+  lifecycle_status: "provisioning" | "active" | "suspended" | "closing" | "closed";
+  user_id: string;
+  membership_status: "active" | "suspended" | "revoked";
+  roles: string[];
+}
+
+export interface OrganizationProfileInfo {
+  tenant_id: string;
+  organization_id: string;
+  name: string;
+  region: string;
+  isolation_mode: string;
+  retention_days: number;
+  lifecycle_status: "provisioning" | "active" | "suspended" | "closing" | "closed";
+  idp_issuer: string | null;
+  legal_hold: boolean;
+  closed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationMemberInfo {
+  membership_id: string | null;
+  identity_id: string | null;
+  tenant_id: string;
+  user_id: string;
+  external_subject: string;
+  membership_status: "active" | "suspended" | "revoked";
+  user_status: "active" | "disabled";
+  roles: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationInvitationInfo {
+  id: string;
+  tenant_id: string;
+  email_normalized: string;
+  roles: string[];
+  status: "pending" | "accepted" | "revoked" | "expired";
+  policy_version: number | null;
+  invited_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface OrganizationUsageInfo {
+  tenant_id: string;
+  period_key: string;
+  plan_code: string;
+  plan_version: number;
+  monthly_proposal_quota: number;
+  committed_proposals: number;
+  totals_by_metric: Record<string, number>;
+  target_writes_authorized: false;
+}
+
+export interface OrganizationSubscriptionInfo {
+  subscription: {
+    id: string;
+    plan_code: string;
+    plan_version: number;
+    state: string;
+    provider: string;
+    grace_until: string | null;
+    read_only_enforced: boolean;
+    target_writes_authorized: false;
+  };
+  plan: {
+    plan_code: string;
+    display_name: string;
+    monthly_proposal_quota: number;
+    max_active_edges: number;
+    max_active_seats: number;
+    evidence_retention_days: number;
+    target_writes_authorized: false;
+  };
+  g7_customer_writes_enabled: boolean;
 }
 
 export interface ProposalSummary {
@@ -120,7 +207,7 @@ async function fetchCsrfToken(): Promise<string> {
 }
 
 async function requestJson<T>(
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
   url: string,
   body?: unknown,
   requireCsrf = false,
@@ -223,4 +310,85 @@ export const consoleApi = {
     requestJson<{ id: string; url: string }>("POST", "/v1/webhooks/subscriptions", { url, secret }, true),
   exportAudit: (format: "jsonl" | "csv") =>
     requestJson<string>("GET", `/v1/audit/exports?format=${format}`, undefined, false, true),
+  listIdentityOrganizations: () =>
+    requestJson<{
+      identity_id: string;
+      active_tenant_id: string | null;
+      organizations: IdentityOrganizationInfo[];
+    }>("GET", "/v1/identity/organizations"),
+  switchActiveOrganization: (tenantId: string) =>
+    requestJson<{ active_tenant_id: string; user_id: string; role: string; roles: string[] }>(
+      "POST",
+      "/v1/identity/active-organization",
+      { tenant_id: tenantId },
+      true
+    ),
+  getOrganization: (orgId: string) =>
+    requestJson<{ organization: OrganizationProfileInfo }>("GET", `/v1/organizations/${encodeURIComponent(orgId)}`),
+  updateOrganization: (
+    orgId: string,
+    patch: { name?: string; region?: string; retention_days?: number; idp_issuer?: string | null; legal_hold?: boolean }
+  ) =>
+    requestJson<{ organization: OrganizationProfileInfo }>(
+      "PATCH",
+      `/v1/organizations/${encodeURIComponent(orgId)}`,
+      patch,
+      true
+    ),
+  transitionOrganizationLifecycle: (orgId: string, nextStatus: string, reason: string) =>
+    requestJson<{ organization?: OrganizationProfileInfo; profile?: OrganizationProfileInfo }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/lifecycle`,
+      { next_status: nextStatus, reason },
+      true
+    ),
+  listMembers: (orgId: string) =>
+    requestJson<{ members: OrganizationMemberInfo[]; nextCursor: string | null }>(
+      "GET",
+      `/v1/organizations/${encodeURIComponent(orgId)}/members`
+    ),
+  updateMemberStatus: (orgId: string, memberId: string, status: "active" | "suspended" | "revoked", reason: string) =>
+    requestJson<{ member: OrganizationMemberInfo }>(
+      "PATCH",
+      `/v1/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}`,
+      { status, reason },
+      true
+    ),
+  setMemberRoles: (orgId: string, memberId: string, roles: string[], reason: string) =>
+    requestJson<{ member: OrganizationMemberInfo }>(
+      "PUT",
+      `/v1/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}/roles`,
+      { roles, reason },
+      true
+    ),
+  listInvitations: (orgId: string) =>
+    requestJson<{ invitations: OrganizationInvitationInfo[]; nextCursor: string | null }>(
+      "GET",
+      `/v1/organizations/${encodeURIComponent(orgId)}/invitations`
+    ),
+  createInvitation: (orgId: string, email: string, roles: string[], ttlHours = 72) =>
+    requestJson<{ invitation: OrganizationInvitationInfo; delivery_token: string; notice: string }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/invitations`,
+      { email, roles, ttl_hours: ttlHours },
+      true
+    ),
+  revokeInvitation: (orgId: string, inviteId: string, reason = "Revoked in console") =>
+    requestJson<{ invitation: OrganizationInvitationInfo }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(inviteId)}/revoke`,
+      { reason },
+      true
+    ),
+  acceptInvitation: (token: string) =>
+    requestJson<{ invitation: OrganizationInvitationInfo; membership: IdentityOrganizationInfo }>(
+      "POST",
+      "/v1/invitations/accept",
+      { token },
+      true
+    ),
+  getOrganizationUsage: (orgId: string) =>
+    requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),
+  getOrganizationSubscription: (orgId: string) =>
+    requestJson<OrganizationSubscriptionInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/subscription`),
 };

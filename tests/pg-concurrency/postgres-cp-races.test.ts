@@ -96,6 +96,10 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     // existing Control Plane + backend scale migrations.
     const mig004 = readFileSync(resolve(ROOT, "db/migrations/004_production_identity_membership.sql"), "utf8");
     await adminPool.query(mig004);
+    const mig005 = readFileSync(resolve(ROOT, "db/migrations/005_organization_lifecycle_and_discovery.sql"), "utf8");
+    await adminPool.query(mig005);
+    const mig006 = readFileSync(resolve(ROOT, "db/migrations/006_billing_metering_and_subscriptions.sql"), "utf8");
+    await adminPool.query(mig006);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -850,6 +854,121 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       [identityId]
     );
     expect(await store.findActiveFederatedIdentityId(issuer, subject)).toBeNull();
+  });
+
+  it("18. Enforces PostgreSQL 16 migrations 005/006 FORCE RLS, multi-tenant discovery, atomic invitation race winner, and lifecycle close under handrail_cp_runtime", async () => {
+    const issuer = "https://idp.hosted-pg.example/";
+    const ownerSub = "pg-owner-" + randomUUID();
+    const inviteeSub = "pg-invitee-" + randomUUID();
+    const inviteeEmail = "invitee.pg@example.test";
+    const nowIso = clock.nowIso();
+
+    const ownerId = await store.upsertFederatedIdentity({
+      issuer,
+      subject: ownerSub,
+      email: "owner.pg@example.test",
+      emailVerified: true,
+    });
+    const inviteeId = await store.upsertFederatedIdentity({
+      issuer,
+      subject: inviteeSub,
+      email: inviteeEmail,
+      emailVerified: true,
+    });
+    expect(await store.getIdentityVerifiedEmail(inviteeId)).toBe(inviteeEmail);
+
+    const ownerUserId = randomUUID();
+    await adminPool.query(
+      "INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at) " +
+      "VALUES ($1, $2, $3, 'org_owner', 'active', TRUE, NULL, $4)",
+      [ownerUserId, tenantA, "oidc:" + ownerSub, nowIso]
+    );
+    await adminPool.query(
+      "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source, granted_at) " +
+      "VALUES ($1, $2, 'org_owner', 'provisioning', $3)",
+      [tenantA, ownerUserId, nowIso]
+    );
+    await store.linkFederatedIdentityToUser(tenantA, ownerId, ownerUserId);
+
+    // Profile read & update under runtime role
+    const updatedProfile = await store.updateOrganizationProfile({
+      tenantId: tenantA,
+      name: "PgRaceOrg Hosted",
+      region: "us-east-1",
+      retentionDays: 90,
+      idpIssuer: issuer,
+      actorId: ownerUserId,
+      actorRole: "org_owner",
+      nowIso,
+    });
+    expect(updatedProfile?.name).toBe("PgRaceOrg Hosted");
+    expect(updatedProfile?.retention_days).toBe(90);
+
+    // One-time invitation race: 5 concurrent accept attempts -> strictly 1 succeeds, 4 fail with STATE_CONFLICT
+    const rawToken = "hr_inv_" + randomBytes(32).toString("hex");
+    const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+    await store.createInvitationAtomic({
+      id: randomUUID(),
+      tenantId: tenantA,
+      emailNormalized: inviteeEmail,
+      roles: ["reviewer", "auditor"],
+      tokenHash,
+      policyVersion: 1,
+      invitedByUserId: ownerUserId,
+      actorRole: "org_owner",
+      expiresAtIso: new Date(clock.nowMs() + 3600_000).toISOString(),
+      nowIso,
+    });
+
+    const raceAccepts = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        store.acceptInvitationAtomic({
+          tokenHash,
+          identityId: inviteeId,
+          identitySubject: inviteeSub,
+          verifiedEmailNormalized: inviteeEmail,
+          nowIso,
+        })
+      )
+    );
+    const acceptWinners = raceAccepts.filter((r) => r.status === "fulfilled");
+    const acceptConflicts = raceAccepts.filter(
+      (r) => r.status === "rejected" && r.reason instanceof HandrailError && r.reason.code === "STATE_CONFLICT"
+    );
+    expect(acceptWinners).toHaveLength(1);
+    expect(acceptConflicts).toHaveLength(4);
+
+    // Multi-tenant discovery via SECURITY DEFINER helper lists tenantA membership without exposing identity_accounts directly
+    const discovered = await store.listIdentityOrganizations(inviteeId);
+    expect(discovered.some((m) => m.tenant_id === tenantA && m.roles.includes("reviewer"))).toBe(true);
+    await expect(runtimePool.query("SELECT * FROM public.identity_accounts")).rejects.toMatchObject({
+      code: "42501",
+    });
+
+    // Global disable via SECURITY DEFINER helper revokes identity immediately
+    expect(await store.disableFederatedIdentity(inviteeId)).toBe(true);
+    expect(await store.findActiveFederatedIdentityId(issuer, inviteeSub)).toBeNull();
+    expect(await store.listIdentityOrganizations(inviteeId)).toHaveLength(0);
+
+    // Verify all 005 & 006 tenant tables have ENABLE + FORCE RLS enabled
+    const rls0056 = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity " +
+      "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+      "WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])",
+      [[
+        "organization_lifecycle",
+        "usage_ledger_events",
+        "quota_reservations",
+        "tenant_subscriptions",
+        "billing_invoices",
+        "billing_webhook_dedupe",
+      ]]
+    );
+    expect(rls0056.rows).toHaveLength(6);
+    for (const table of rls0056.rows) {
+      expect(table.relrowsecurity, table.relname).toBe(true);
+      expect(table.relforcerowsecurity, table.relname).toBe(true);
+    }
   });
 
 });

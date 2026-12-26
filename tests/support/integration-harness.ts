@@ -257,6 +257,7 @@ export async function createFullPilotHarness(
     insertUser.run(randomUUID(), tenantBId, "tenant_b_reviewer", "reviewer", 1, passwordHash, nowIso);
   };
   insertSeed();
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/003_production_identity_and_lifecycle.sql"), "utf8"));
 
   const mainTok = generateAgentToken("ag1");
   const readOnlyTok = generateAgentToken("ag2");

@@ -12,12 +12,15 @@ COPY apps/web/package.json ./apps/web/
 COPY apps/workers/package.json ./apps/workers/
 COPY examples/demo-agent/package.json ./examples/demo-agent/
 COPY packages/action-contracts/package.json ./packages/action-contracts/
+COPY packages/billing/package.json ./packages/billing/
+COPY packages/billing-contracts/package.json ./packages/billing-contracts/
 COPY packages/connectors/package.json ./packages/connectors/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/db-adapters/package.json ./packages/db-adapters/
 COPY packages/edge-gateway/package.json ./packages/edge-gateway/
 COPY packages/evidence/package.json ./packages/evidence/
 COPY packages/mcp-server/package.json ./packages/mcp-server/
+COPY packages/notifications/package.json ./packages/notifications/
 COPY packages/observability/package.json ./packages/observability/
 COPY packages/policy/package.json ./packages/policy/
 COPY packages/proposal-domain/package.json ./packages/proposal-domain/
@@ -31,6 +34,9 @@ RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY packages/contracts ./packages/contracts
 COPY packages/action-contracts ./packages/action-contracts
+COPY packages/billing-contracts ./packages/billing-contracts
+COPY packages/billing ./packages/billing
+COPY packages/notifications ./packages/notifications
 COPY packages/policy ./packages/policy
 COPY packages/evidence ./packages/evidence
 COPY packages/observability ./packages/observability

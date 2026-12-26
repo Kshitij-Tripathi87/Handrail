@@ -234,4 +234,129 @@ describe("@handrail/web Review Console", () => {
     expect(screen.queryByRole("button", { name: /Request Undo/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Approve Proposal/i })).toBeNull();
   });
+
+  it("renders Organization console with members, usage, subscription, and read-only Gate G7 boundary", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: "u-owner",
+            tenant_id: "t1",
+            role: "org_owner",
+            roles: ["org_owner"],
+            mfa_verified: true,
+            auth_method: "oidc",
+            subject: "owner@acme.test",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/organizations/t1") {
+        return new Response(
+          JSON.stringify({
+            organization: {
+              tenant_id: "t1",
+              organization_id: "o1",
+              name: "Acme Pilot Org",
+              region: "us-east-1",
+              isolation_mode: "shared_rls",
+              retention_days: 90,
+              lifecycle_status: "active",
+              idp_issuer: "https://idp.acme.test",
+              legal_hold: false,
+              closed_at: null,
+              created_at: "2026-12-26T00:00:00Z",
+              updated_at: "2026-12-26T00:00:00Z",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/organizations/t1/members") {
+        return new Response(
+          JSON.stringify({
+            members: [
+              {
+                membership_id: "m1",
+                identity_id: "id1",
+                tenant_id: "t1",
+                user_id: "u-owner",
+                external_subject: "owner@acme.test",
+                membership_status: "active",
+                user_status: "active",
+                roles: ["org_owner"],
+                created_at: "2026-12-26T00:00:00Z",
+                updated_at: "2026-12-26T00:00:00Z",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/organizations/t1/invitations") {
+        return new Response(JSON.stringify({ invitations: [], nextCursor: null }), { status: 200 });
+      }
+      if (url === "/v1/organizations/t1/usage") {
+        return new Response(
+          JSON.stringify({
+            tenant_id: "t1",
+            period_key: "2026-12",
+            plan_code: "hosted_enterprise_v1",
+            plan_version: 1,
+            monthly_proposal_quota: 1000000,
+            committed_proposals: 12,
+            totals_by_metric: { "proposal.submitted": 12 },
+            target_writes_authorized: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/organizations/t1/subscription") {
+        return new Response(
+          JSON.stringify({
+            subscription: {
+              id: "sub-1",
+              plan_code: "hosted_enterprise_v1",
+              plan_version: 1,
+              state: "active",
+              provider: "mock",
+              grace_until: null,
+              read_only_enforced: false,
+              target_writes_authorized: false,
+            },
+            plan: {
+              plan_code: "hosted_enterprise_v1",
+              display_name: "Hosted Control Plane — Enterprise",
+              monthly_proposal_quota: 1000000,
+              max_active_edges: 25,
+              max_active_seats: 500,
+              evidence_retention_days: 365,
+              target_writes_authorized: false,
+            },
+            g7_customer_writes_enabled: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/identity/organizations") {
+        return new Response(JSON.stringify({ identity_id: "id1", active_tenant_id: "t1", organizations: [] }), {
+          status: 200,
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/organization"]} />);
+    await waitFor(() => {
+      expect(screen.getByText("Acme Pilot Org")).toBeTruthy();
+      expect(screen.getByText(/DISABLED \(Shadow-Only Boundary\)/i)).toBeTruthy();
+      expect(screen.getByText(/Hosted Control Plane — Enterprise/i)).toBeTruthy();
+      expect(screen.getByText("owner@acme.test")).toBeTruthy();
+    });
+    // Gate G7 must be read-only — never a write-enable toggle
+    expect(screen.queryByRole("button", { name: /Enable.*Write/i })).toBeNull();
+  });
 });

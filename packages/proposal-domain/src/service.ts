@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  AcceptInvitationRequestSchema,
   AgentRunLimitsSchema,
   ApproveProposalRequestSchema,
   assertValidAgentRunTransition,
@@ -8,11 +9,19 @@ import {
   CreateAgentRunRequestSchema,
   CreateChangeProposalRequestSchema,
   CreateDelegationRequestSchema,
+  CreateInvitationRequestSchema,
   EdgeTaskAckRequestSchema,
   HandrailError,
+  HumanRbacRole,
   ReconcileProposalRequestSchema,
   RejectProposalRequestSchema,
+  RevokeInvitationRequestSchema,
+  RevokeMemberRoleRequestSchema,
+  SetMemberRolesRequestSchema,
+  TransitionOrganizationLifecycleRequestSchema,
   UndoProposalRequestSchema,
+  UpdateMemberStatusRequestSchema,
+  UpdateOrganizationRequestSchema,
   type AgentRunState,
   type AgentRunTrigger,
   type AgentRunUsage,
@@ -2140,5 +2149,341 @@ export class ControlPlaneService {
       nowIso: this.now().toISOString(),
       reconcileRetryDelayMs: 5000,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Identity Discovery, Organization Lifecycle, Invitations & Member/Role Admin
+  // ---------------------------------------------------------------------------
+  private async assertTenantOrgMatch(human: AuthenticatedHuman, orgOrTenantId: string) {
+    if (!this.store.getOrganizationProfile) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Organization storage is unavailable");
+    }
+    const profile = await this.store.getOrganizationProfile(human.tenantId);
+    if (!profile || (orgOrTenantId !== profile.tenant_id && orgOrTenantId !== profile.organization_id)) {
+      // Cross-tenant probing returns 404 NOT_FOUND with zero existence leak (Master Plan §16).
+      throw new HandrailError("NOT_FOUND", "Organization not found");
+    }
+    return profile;
+  }
+
+  private assertOrgAdminWithFreshMfa(human: AuthenticatedHuman, actionLabel: string): void {
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin")) {
+      throw new HandrailError("FORBIDDEN", `Only org_owner or security_admin can ${actionLabel}`);
+    }
+    if (!human.mfaVerified) {
+      throw new HandrailError("FORBIDDEN", `Fresh MFA verification is required to ${actionLabel}`);
+    }
+  }
+
+  async listIdentityOrganizations(identityId: string) {
+    if (!this.store.listIdentityOrganizations) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Identity discovery storage is unavailable");
+    }
+    return this.store.listIdentityOrganizations(identityId, this.now().toISOString());
+  }
+
+  async recordOrganizationSwitch(human: AuthenticatedHuman, previousTenantId?: string): Promise<void> {
+    if (!this.store.appendTenantAuditEvent) return;
+    await this.store.appendTenantAuditEvent({
+      id: randomUUID(),
+      tenant_id: human.tenantId,
+      aggregate_id: human.tenantId,
+      event_type: "identity.organization_switched",
+      actor_id: human.id,
+      actor_role: human.role,
+      payload: {
+        previous_tenant_id: previousTenantId ?? null,
+        active_tenant_id: human.tenantId,
+        resolved_roles: human.roles ?? [human.role],
+      },
+      occurred_at: this.now().toISOString(),
+    });
+  }
+
+  async getOrganization(human: AuthenticatedHuman, orgOrTenantId: string) {
+    return this.assertTenantOrgMatch(human, orgOrTenantId);
+  }
+
+  async updateOrganization(human: AuthenticatedHuman, orgOrTenantId: string, rawBody: unknown) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "update organization settings");
+    const parsed = UpdateOrganizationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid organization update");
+    }
+    if (!this.store.updateOrganizationProfile) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Organization storage is unavailable");
+    }
+    const updated = await this.store.updateOrganizationProfile({
+      tenantId: human.tenantId,
+      name: parsed.data.name,
+      region: parsed.data.region,
+      retentionDays: parsed.data.retention_days,
+      idpIssuer: parsed.data.idp_issuer,
+      legalHold: parsed.data.legal_hold,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Organization not found");
+    return updated;
+  }
+
+  async transitionOrganizationLifecycle(human: AuthenticatedHuman, orgOrTenantId: string, rawBody: unknown) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "transition organization lifecycle");
+    const parsed = TransitionOrganizationLifecycleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid lifecycle transition");
+    }
+    if (!this.store.transitionOrganizationLifecycleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Organization lifecycle storage is unavailable");
+    }
+    return this.store.transitionOrganizationLifecycleAtomic({
+      tenantId: human.tenantId,
+      nextStatus: parsed.data.next_status,
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+  }
+
+  async createInvitation(human: AuthenticatedHuman, orgOrTenantId: string, rawBody: unknown) {
+    const profile = await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "invite organization members");
+    if (profile.lifecycle_status === "suspended" || profile.lifecycle_status === "closing" || profile.lifecycle_status === "closed") {
+      throw new HandrailError("STATE_CONFLICT", `Cannot create invitations while organization is '${profile.lifecycle_status}'`);
+    }
+    const parsed = CreateInvitationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid invitation request");
+    }
+    if (parsed.data.roles.includes("org_owner") && !hasAuthenticatedHumanRole(human, "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only an existing org_owner may invite another org_owner");
+    }
+
+    // Rate-limit invitation issuance per tenant to prevent abuse/enumeration (Master Plan §5)
+    const rl = await this.store.consumeRateLimit({
+      tenantId: human.tenantId,
+      bucketKey: `invite:${human.tenantId}`,
+      capacity: 20,
+      refillPerSecond: 20 / 3600,
+      cost: 1,
+      nowMs: this.now().getTime(),
+    });
+    if (!rl.allowed) {
+      throw new HandrailError("RATE_LIMITED", "Invitation rate limit exceeded", { retry_after_ms: rl.retryAfterMs });
+    }
+
+    if (!this.store.createInvitationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Invitation storage is unavailable");
+    }
+
+    // 256-bit cryptographic random token; only SHA-256 digest is persisted.
+    const rawToken = `hr_inv_${randomBytes(32).toString("hex")}`;
+    const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+    const nowDate = this.now();
+    const expiresAtIso = new Date(nowDate.getTime() + parsed.data.ttl_hours * 3600 * 1000).toISOString();
+
+    const invitation = await this.store.createInvitationAtomic({
+      id: randomUUID(),
+      tenantId: human.tenantId,
+      emailNormalized: parsed.data.email.trim().toLowerCase(),
+      roles: parsed.data.roles,
+      tokenHash,
+      policyVersion: parsed.data.policy_version ?? null,
+      invitedByUserId: human.id,
+      actorRole: human.role,
+      expiresAtIso,
+      nowIso: nowDate.toISOString(),
+    });
+
+    // Generic response does not disclose whether the invited email already has an identity account.
+    return {
+      invitation,
+      delivery_token: rawToken,
+      notice: "Invitation issued. Deliver the one-time token over an encrypted channel; it cannot be retrieved again.",
+    };
+  }
+
+  async listInvitations(human: AuthenticatedHuman, orgOrTenantId: string, cursor?: string, limit?: number) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
+      throw new HandrailError("FORBIDDEN", "Insufficient role to list organization invitations");
+    }
+    if (!this.store.listInvitations) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Invitation storage is unavailable");
+    }
+    return this.store.listInvitations(human.tenantId, cursor, limit, this.now().toISOString());
+  }
+
+  async acceptInvitation(
+    identity: { identityId: string; subject: string; verifiedEmail?: string | null },
+    rawBody: unknown
+  ) {
+    const parsed = AcceptInvitationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid invitation token");
+    }
+    if (!this.store.acceptInvitationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Invitation acceptance storage is unavailable");
+    }
+    const verifiedEmail =
+      identity.verifiedEmail ??
+      (this.store.getIdentityVerifiedEmail ? await this.store.getIdentityVerifiedEmail(identity.identityId) : null);
+    if (!verifiedEmail) {
+      throw new HandrailError("FORBIDDEN", "A verified identity email is required to accept an organization invitation");
+    }
+    const tokenHash = createHash("sha256").update(parsed.data.token.trim(), "utf8").digest("hex");
+    return this.store.acceptInvitationAtomic({
+      tokenHash,
+      identityId: identity.identityId,
+      identitySubject: identity.subject,
+      verifiedEmailNormalized: verifiedEmail.trim().toLowerCase(),
+      nowIso: this.now().toISOString(),
+    });
+  }
+
+  async revokeInvitation(human: AuthenticatedHuman, orgOrTenantId: string, invitationId: string, rawBody: unknown) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "revoke organization invitations");
+    const parsed = RevokeInvitationRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid revoke request");
+    }
+    if (!this.store.revokeInvitationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Invitation storage is unavailable");
+    }
+    const revoked = await this.store.revokeInvitationAtomic({
+      tenantId: human.tenantId,
+      invitationId,
+      actorId: human.id,
+      actorRole: human.role,
+      reason: parsed.data.reason,
+      nowIso: this.now().toISOString(),
+    });
+    if (!revoked) throw new HandrailError("NOT_FOUND", "Invitation not found");
+    return { invitation: revoked };
+  }
+
+  async listMembers(human: AuthenticatedHuman, orgOrTenantId: string, cursor?: string, limit?: number) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    if (!this.store.listMembers) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Member storage is unavailable");
+    }
+    return this.store.listMembers(human.tenantId, cursor, limit, this.now().toISOString());
+  }
+
+  async updateMemberStatus(human: AuthenticatedHuman, orgOrTenantId: string, memberId: string, rawBody: unknown) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "update member status");
+    const parsed = UpdateMemberStatusRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid member status update");
+    }
+    if (!this.store.updateMemberStatusAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Member storage is unavailable");
+    }
+    const member = await this.store.updateMemberStatusAtomic({
+      tenantId: human.tenantId,
+      memberId,
+      status: parsed.data.status,
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    return { member };
+  }
+
+  async listMemberRoles(human: AuthenticatedHuman, orgOrTenantId: string, memberId: string) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    if (!this.store.getMemberById || !this.store.listMemberRoles) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Role storage is unavailable");
+    }
+    const member = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+    if (!member) throw new HandrailError("NOT_FOUND", "Organization member not found");
+    const bindings = await this.store.listMemberRoles(human.tenantId, member.user_id);
+    return { member, bindings };
+  }
+
+  async setMemberRoles(human: AuthenticatedHuman, orgOrTenantId: string, memberId: string, rawBody: unknown) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "manage member roles");
+    const parsed = SetMemberRolesRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid role assignment");
+    }
+    if (!this.store.getMemberById || !this.store.replaceMemberRolesAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Role storage is unavailable");
+    }
+    const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+    if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
+
+    const touchesOwner =
+      parsed.data.roles.includes("org_owner") || target.roles.includes("org_owner");
+    if (touchesOwner && !hasAuthenticatedHumanRole(human, "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only an org_owner can grant or remove the org_owner role");
+    }
+
+    return this.store.replaceMemberRolesAtomic({
+      tenantId: human.tenantId,
+      userId: target.user_id,
+      roles: parsed.data.roles,
+      reason: parsed.data.reason,
+      expiresAt: parsed.data.expires_at ?? null,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+  }
+
+  async revokeMemberRole(
+    human: AuthenticatedHuman,
+    orgOrTenantId: string,
+    memberId: string,
+    rawRoleKey: string,
+    rawBody: unknown
+  ) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertOrgAdminWithFreshMfa(human, "revoke member roles");
+    const parsedRole = HumanRbacRole.safeParse(rawRoleKey);
+    if (!parsedRole.success) {
+      throw new HandrailError("INVALID_REQUEST", `Role '${rawRoleKey}' is not a valid human role`);
+    }
+    if (parsedRole.data === "org_owner" && !hasAuthenticatedHumanRole(human, "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only an org_owner can revoke the org_owner role");
+    }
+    const parsedBody = RevokeMemberRoleRequestSchema.safeParse(rawBody ?? {});
+    if (!parsedBody.success) {
+      throw new HandrailError("INVALID_REQUEST", parsedBody.error.issues[0]?.message ?? "Invalid revoke body");
+    }
+    if (!this.store.getMemberById || !this.store.revokeMemberRoleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Role storage is unavailable");
+    }
+    const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+    if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
+
+    return this.store.revokeMemberRoleAtomic({
+      tenantId: human.tenantId,
+      userId: target.user_id,
+      roleKey: parsedRole.data,
+      reason: parsedBody.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+  }
+
+  async listOrganizationAudit(human: AuthenticatedHuman, orgOrTenantId: string, cursor?: number, limit?: number) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Insufficient role to view organization audit trail");
+    }
+    if (!this.store.listOrganizationAuditPage) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Audit storage is unavailable");
+    }
+    return this.store.listOrganizationAuditPage(human.tenantId, cursor, limit);
   }
 }

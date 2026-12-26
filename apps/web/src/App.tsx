@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Bot,
+  Building2,
   CheckCircle2,
   Database,
   FileText,
@@ -15,6 +16,7 @@ import {
   ShieldCheck,
   Undo2,
 } from "lucide-react";
+import { OrganizationPage } from "./OrganizationConsole";
 import type { ProposalState } from "@handrail/contracts";
 import {
   consoleApi,
@@ -1259,6 +1261,7 @@ const NAV_ITEMS = [
   { to: "/policies", label: "Policies", icon: Shield },
   { to: "/systems", label: "Systems", icon: Database },
   { to: "/agents", label: "Agents", icon: Bot },
+  { to: "/organization", label: "Organization", icon: Building2 },
   { to: "/evaluations", label: "Evaluations", icon: FlaskConical },
   { to: "/evidence", label: "Evidence", icon: FileText },
   { to: "/settings", label: "Settings", icon: KeyRound },
@@ -1322,6 +1325,10 @@ function ConsoleShell({ session, authChecked, onSessionChange }: AuthGateProps) 
             <Route path="/policies" element={<PoliciesPage session={session} />} />
             <Route path="/systems" element={<SystemsPage session={session} />} />
             <Route path="/agents" element={<AgentsPage session={session} />} />
+            <Route
+              path="/organization"
+              element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
+            />
             <Route path="/evaluations" element={<EvaluationsPage />} />
             <Route path="/evidence" element={<EvidencePage session={session} />} />
             <Route path="/settings" element={<SettingsPage session={session} onSessionChange={onSessionChange} />} />

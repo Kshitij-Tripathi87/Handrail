@@ -22,6 +22,8 @@ services:
       - ../../db/migrations/003_backend_scale_rls_and_harness.sql:/docker-entrypoint-initdb.d/003_backend_scale_rls_and_harness.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/003_handrail_cp_runtime.sql:ro
       - ../../db/migrations/004_production_identity_membership.sql:/docker-entrypoint-initdb.d/004_production_identity_membership.sql:ro
+      - ../../db/migrations/005_organization_lifecycle_and_discovery.sql:/docker-entrypoint-initdb.d/005_organization_lifecycle_and_discovery.sql:ro
+      - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
       interval: 10s
