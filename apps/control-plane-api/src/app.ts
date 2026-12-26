@@ -295,6 +295,24 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         );
       }
 
+      if (!opts.oidc.allowOrganizationAdministration) {
+        // Backward-compatible single-tenant shadow observer mode: OIDC is
+        // admitted only as auditor and cannot invoke configuration or target writes.
+        const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
+        if (existingUser && existingUser.status !== "active") {
+          throw new HandrailError("UNAUTHENTICATED", "Federated user account has been revoked");
+        }
+        const human: AuthenticatedHuman = {
+          id: existingUser?.id ?? sess.userId,
+          tenantId: sess.tenantId,
+          role: "auditor",
+          roles: ["auditor"],
+          mfaVerified: freshIdpMfa,
+        };
+        req.cpHuman = human;
+        return human;
+      }
+
       const findIdentityId = opts.store.findActiveFederatedIdentityId;
       const getMembership = opts.store.getActiveFederatedIdentityMembership;
       if (typeof findIdentityId !== "function" || typeof getMembership !== "function") {
@@ -318,9 +336,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
       }
 
-      // Keep shadow-pilot OIDC observer sessions auditor-only. Hosted organizations
-      // can opt in to DB-backed roles, but this flag never enables target writes.
-      const roles = opts.oidc.allowOrganizationAdministration ? membership.roles : (["auditor"] as RbacRole[]);
+      const roles = membership.roles;
       const rolePriority: RbacRole[] = ["security_admin", "org_owner", "policy_admin", "reviewer", "auditor"];
       const primaryRole = rolePriority.find((role) => roles.includes(role)) ?? "auditor";
       const human: AuthenticatedHuman = {
@@ -472,7 +488,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
     let sessionUserId = existingUser?.id ?? principal.sub;
     let sessionRoles: RbacRole[] = [principal.role];
-    if (process.env.NODE_ENV === "production") {
+    if (process.env.NODE_ENV === "production" && opts.oidc?.allowOrganizationAdministration === true) {
       const upsertIdentity = opts.store.upsertFederatedIdentity;
       const findIdentityId = opts.store.findActiveFederatedIdentityId;
       const linkMembership = opts.store.linkFederatedIdentityToUser;
