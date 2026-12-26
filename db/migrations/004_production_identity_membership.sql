@@ -98,8 +98,17 @@ CREATE TABLE IF NOT EXISTS public.organization_invitations (
   FOREIGN KEY (tenant_id, invited_by_user_id) REFERENCES public.users(tenant_id, id) ON DELETE RESTRICT,
   FOREIGN KEY (tenant_id, accepted_by_user_id) REFERENCES public.users(tenant_id, id) ON DELETE RESTRICT,
   FOREIGN KEY (tenant_id, revoked_by_user_id) REFERENCES public.users(tenant_id, id) ON DELETE RESTRICT,
-  CHECK ((status = 'accepted') = (accepted_at IS NOT NULL AND accepted_by_user_id IS NOT NULL)),
-  CHECK ((status = 'revoked') = (revoked_at IS NOT NULL AND revoked_by_user_id IS NOT NULL))
+  CHECK (
+    (status = 'accepted' AND accepted_at IS NOT NULL AND accepted_by_user_id IS NOT NULL)
+    OR
+    (status <> 'accepted' AND accepted_at IS NULL AND accepted_by_user_id IS NULL)
+  ),
+  CHECK (
+    (status = 'revoked' AND revoked_at IS NOT NULL AND revoked_by_user_id IS NOT NULL)
+    OR
+    (status <> 'revoked' AND revoked_at IS NULL AND revoked_by_user_id IS NULL)
+  ),
+  CHECK (expires_at > created_at)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_pending_invitation_tenant_email
   ON public.organization_invitations (tenant_id, email_normalized)
