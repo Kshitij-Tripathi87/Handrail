@@ -6,13 +6,13 @@
 
 services:
   cp-postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: handrail_cp
       POSTGRES_PASSWORD: handrail_cp_dev_only
       POSTGRES_DB: handrail_control_plane
     volumes:
-      - ../../db/migrations:/docker-entrypoint-initdb.d:ro
+      - ../../db/migrations/002_handbook_v1_schema.sql:/docker-entrypoint-initdb.d/002_handbook_v1_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s
@@ -22,7 +22,7 @@ services:
       - control-plane-net
 
   target-postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: handrail_target
       POSTGRES_PASSWORD: handrail_target_dev_only
@@ -38,7 +38,7 @@ services:
       - customer-private-net
 
   target-mysql:
-    image: mysql:8.4
+    image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
     profiles: ["mysql-fixture"]
     environment:
       MYSQL_USER: handrail_target
@@ -108,7 +108,7 @@ services:
       HANDRAIL_DB_ENGINE: postgres
       HANDRAIL_DB_URL: postgres://handrail_target:handrail_target_dev_only@target-postgres:5432/crm_target
       HANDRAIL_EDGE_LOCAL_DB: /var/lib/handrail-edge/edge-local.sqlite
-      HANDRAIL_PREIMAGE_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      HANDRAIL_PREIMAGE_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef # gitleaks:allow
     volumes:
       - demo_edge_local:/var/lib/handrail-edge
     networks:

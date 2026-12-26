@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, generateKeyPairSync, randomUUID, sign as cryptoSign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML, parseYamlDocument } from "@handrail/action-contracts";
@@ -363,8 +363,8 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     const prodApp = await buildControlPlaneApp({
       store: h.store,
       service: h.service,
-      cookieSecret: "prod-cookie-secret-99887766554433221100",
-      csrfSecret: "prod-csrf-secret-11223344556677889900",
+      cookieSecret: randomBytes(24).toString("hex"),
+      csrfSecret: randomBytes(24).toString("hex"),
       oidc: oidcConfig,
     });
 

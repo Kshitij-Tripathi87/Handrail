@@ -46,5 +46,6 @@ pnpm -r test
 - [Requirements Traceability](docs/requirements-traceability.md) — `HR-01`–`HR-42`, `T01`–`T22`, `PILOT-SHADOW-001`–`009`, and `ADR-001`–`ADR-008`
 - [OpenAPI 3.1 Contract](docs/openapi/control-plane.v1.yaml) — `/v1/change-proposals`, OIDC auth, and `/edge/v1/*` endpoints
 - [ADR-008](docs/adr/ADR-008.md) — Shadow-only lock, `customer.set_support_tier@1`, `NO_OP` disposition, and PII minimization
-- [Runbooks 01–11](docs/runbooks/11-partner-shadow-onboarding-and-go-no-go.md) — operations, OIDC, read-only DB grant verification, backup/restore, and Go/No-Go
+- [Runbook 11](docs/runbooks/11-partner-shadow-onboarding-and-go-no-go.md) — partner onboarding and shadow operations
+- [Runbook 12](docs/runbooks/12-release-qualification-and-evidence.md) — security controls, browser/scanner/SBOM/load qualification and release evidence
 - [Governance Contract (`AGENTS.md`)](AGENTS.md) & [Project Context (`CONTEXT.md`)](CONTEXT.md)

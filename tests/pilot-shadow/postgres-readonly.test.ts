@@ -36,7 +36,7 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roleName}') THEN
               CREATE ROLE ${roleName} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '${rolePass}';
             ELSE
-              ALTER ROLE ${roleName} WITH PASSWORD '${rolePass}';
+              ALTER ROLE ${roleName} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '${rolePass}';
             END IF;
           END $$;
         `);

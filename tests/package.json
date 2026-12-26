@@ -13,7 +13,9 @@
     "test:security": "vitest run security",
     "test:evals": "vitest run agent-evals",
     "test:pilot": "vitest run pilot-shadow/pilot-shadow.test.ts",
-    "test:pg-readonly": "vitest run pilot-shadow/postgres-readonly.test.ts"
+    "test:pg-readonly": "vitest run pilot-shadow/postgres-readonly.test.ts",
+    "test:browser": "vitest run e2e/console.browser.test.ts",
+    "test:load": "vitest run performance/shadow-api-load.test.ts"
   },
   "dependencies": {
     "@handrail/action-contracts": "workspace:*",
