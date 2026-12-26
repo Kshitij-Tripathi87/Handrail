@@ -1,0 +1,172 @@
+import { z } from "zod";
+import { HandrailError } from "./errors.js";
+
+/**
+ * Canonical Organization Lifecycle, Membership, Role Administration & Invitation Contracts.
+ * Master Implementation Plan §§4, 5, 6, 16.
+ *
+ * Security invariants:
+ * - Human RBAC roles are strictly separated from machine/system identities.
+ * - Organization lifecycle transitions are explicit, audited, and fail-closed.
+ * - Cross-tenant probing returns NOT_FOUND; never leaks account or tenant existence.
+ */
+
+export const HumanRbacRole = z.enum([
+  "org_owner",
+  "security_admin",
+  "policy_admin",
+  "reviewer",
+  "auditor",
+]);
+export type HumanRbacRole = z.infer<typeof HumanRbacRole>;
+
+export const HUMAN_RBAC_ROLES = new Set<string>(HumanRbacRole.options);
+
+export const HUMAN_ROLE_PRIORITY: readonly HumanRbacRole[] = [
+  "security_admin",
+  "org_owner",
+  "policy_admin",
+  "reviewer",
+  "auditor",
+];
+
+export const OrganizationLifecycleState = z.enum([
+  "provisioning",
+  "active",
+  "suspended",
+  "closing",
+  "closed",
+]);
+export type OrganizationLifecycleState = z.infer<typeof OrganizationLifecycleState>;
+
+const ALLOWED_ORG_TRANSITIONS: Record<OrganizationLifecycleState, ReadonlySet<OrganizationLifecycleState>> = {
+  provisioning: new Set<OrganizationLifecycleState>(["active", "closing"]),
+  active: new Set<OrganizationLifecycleState>(["suspended", "closing"]),
+  suspended: new Set<OrganizationLifecycleState>(["active", "closing"]),
+  closing: new Set<OrganizationLifecycleState>(["closed"]),
+  closed: new Set<OrganizationLifecycleState>(),
+};
+
+export function isValidOrganizationTransition(
+  from: OrganizationLifecycleState,
+  to: OrganizationLifecycleState
+): boolean {
+  return ALLOWED_ORG_TRANSITIONS[from].has(to);
+}
+
+export function assertValidOrganizationTransition(
+  from: OrganizationLifecycleState,
+  to: OrganizationLifecycleState
+): void {
+  if (!isValidOrganizationTransition(from, to)) {
+    throw new HandrailError(
+      "STATE_CONFLICT",
+      `Illegal organization lifecycle transition from '${from}' to '${to}'`
+    );
+  }
+}
+
+export const MembershipStatus = z.enum(["active", "suspended", "revoked"]);
+export type MembershipStatus = z.infer<typeof MembershipStatus>;
+
+export const InvitationStatus = z.enum(["pending", "accepted", "revoked", "expired"]);
+export type InvitationStatus = z.infer<typeof InvitationStatus>;
+
+export const RoleGrantSource = z.enum(["manual", "invitation", "migration", "provisioning"]);
+export type RoleGrantSource = z.infer<typeof RoleGrantSource>;
+
+// ---------------------------------------------------------------------------
+// Strict Request Schemas
+// ---------------------------------------------------------------------------
+
+export const SwitchActiveOrganizationRequestSchema = z
+  .object({
+    tenant_id: z.string().uuid(),
+  })
+  .strict();
+export type SwitchActiveOrganizationRequest = z.infer<typeof SwitchActiveOrganizationRequestSchema>;
+
+export const UpdateOrganizationRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200).optional(),
+    region: z.string().trim().min(2).max(64).optional(),
+    retention_days: z.number().int().min(1).max(3650).optional(),
+    idp_issuer: z
+      .string()
+      .trim()
+      .url()
+      .max(2048)
+      .refine((v) => v.startsWith("https://"), "IdP issuer must use HTTPS")
+      .nullable()
+      .optional(),
+    legal_hold: z.boolean().optional(),
+  })
+  .strict();
+export type UpdateOrganizationRequest = z.infer<typeof UpdateOrganizationRequestSchema>;
+
+export const TransitionOrganizationLifecycleRequestSchema = z
+  .object({
+    next_status: OrganizationLifecycleState,
+    reason: z.string().trim().min(1).max(1000),
+  })
+  .strict();
+export type TransitionOrganizationLifecycleRequest = z.infer<
+  typeof TransitionOrganizationLifecycleRequestSchema
+>;
+
+export const CreateInvitationRequestSchema = z
+  .object({
+    email: z.string().trim().email().max(320),
+    roles: z
+      .array(HumanRbacRole)
+      .min(1)
+      .max(5)
+      .refine((arr) => new Set(arr).size === arr.length, "Duplicate roles are not allowed"),
+    ttl_hours: z.number().int().min(1).max(168).optional().default(72),
+    policy_version: z.number().int().positive().optional(),
+  })
+  .strict();
+export type CreateInvitationRequest = z.infer<typeof CreateInvitationRequestSchema>;
+
+export const AcceptInvitationRequestSchema = z
+  .object({
+    token: z.string().trim().min(32).max(256),
+  })
+  .strict();
+export type AcceptInvitationRequest = z.infer<typeof AcceptInvitationRequestSchema>;
+
+export const RevokeInvitationRequestSchema = z
+  .object({
+    reason: z.string().trim().max(1000).optional().default(""),
+  })
+  .strict();
+export type RevokeInvitationRequest = z.infer<typeof RevokeInvitationRequestSchema>;
+
+export const UpdateMemberStatusRequestSchema = z
+  .object({
+    status: MembershipStatus,
+    reason: z.string().trim().min(1).max(1000),
+    revoke_owned_credentials: z.boolean().optional().default(false),
+  })
+  .strict();
+export type UpdateMemberStatusRequest = z.infer<typeof UpdateMemberStatusRequestSchema>;
+
+export const SetMemberRolesRequestSchema = z
+  .object({
+    roles: z
+      .array(HumanRbacRole)
+      .min(1)
+      .max(5)
+      .refine((arr) => new Set(arr).size === arr.length, "Duplicate roles are not allowed"),
+    reason: z.string().trim().min(1).max(1000),
+    expires_at: z.string().datetime().nullable().optional(),
+  })
+  .strict();
+export type SetMemberRolesRequest = z.infer<typeof SetMemberRolesRequestSchema>;
+
+export const RevokeMemberRoleRequestSchema = z
+  .object({
+    reason: z.string().trim().min(1).max(1000).optional().default("Role revoked by administrator"),
+  })
+  .strict();
+export type RevokeMemberRoleRequest = z.infer<typeof RevokeMemberRoleRequestSchema>;

@@ -7,7 +7,12 @@ import {
   type DecisionSource,
   type EdgeTaskType,
   type ExecutionAttemptStatus,
+  type HumanRbacRole,
+  type InvitationStatus,
+  type MembershipStatus,
+  type OrganizationLifecycleState,
   type ProposalState,
+  type RoleGrantSource,
   type TerminalReason,
   type VerificationStatus,
   type RbacRole,
@@ -47,6 +52,76 @@ export interface FederatedIdentityUpsertInput {
   subject: string;
   email?: string;
   emailVerified: boolean;
+}
+
+export interface IdentityOrganizationSummary {
+  tenant_id: string;
+  organization_id: string;
+  organization_name: string;
+  region: string;
+  lifecycle_status: OrganizationLifecycleState;
+  user_id: string;
+  membership_status: MembershipStatus;
+  roles: HumanRbacRole[];
+}
+
+export interface OrganizationProfileRow {
+  tenant_id: string;
+  organization_id: string;
+  name: string;
+  region: string;
+  isolation_mode: string;
+  retention_days: number;
+  lifecycle_status: OrganizationLifecycleState;
+  idp_issuer: string | null;
+  legal_hold: boolean;
+  closed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoleBindingRow {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  role_key: HumanRbacRole;
+  granted_by_user_id: string | null;
+  grant_source: RoleGrantSource;
+  grant_reason: string | null;
+  granted_at: string;
+  expires_at: string | null;
+  revoked_by_user_id: string | null;
+  revoked_at: string | null;
+}
+
+export interface OrganizationMemberRow {
+  membership_id: string | null;
+  identity_id: string | null;
+  tenant_id: string;
+  user_id: string;
+  external_subject: string;
+  membership_status: MembershipStatus;
+  user_status: "active" | "disabled";
+  roles: HumanRbacRole[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationInvitationRow {
+  id: string;
+  tenant_id: string;
+  email_normalized: string;
+  roles: HumanRbacRole[];
+  status: InvitationStatus;
+  policy_version: number | null;
+  invited_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: string;
+  accepted_at: string | null;
+  revoked_by_user_id: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface AgentClientRow {
@@ -419,11 +494,122 @@ export interface ControlPlaneStore {
   /** Global identity functions are deliberately narrow; direct identity_accounts SELECT is forbidden. */
   upsertFederatedIdentity?(input: FederatedIdentityUpsertInput): Promise<string>;
   findActiveFederatedIdentityId?(issuer: string, subject: string): Promise<string | null>;
+  getIdentityVerifiedEmail?(identityId: string): Promise<string | null>;
+  disableFederatedIdentity?(identityId: string): Promise<boolean>;
   linkFederatedIdentityToUser?(tenantId: string, identityId: string, userId: string): Promise<void>;
   getActiveFederatedIdentityMembership?(
     tenantId: string,
-    identityId: string
+    identityId: string,
+    nowIso?: string
   ): Promise<FederatedIdentityMembershipRow | null>;
+  listIdentityOrganizations?(identityId: string, nowIso?: string): Promise<IdentityOrganizationSummary[]>;
+
+  // Organization lifecycle, invitations, members & role administration (Master Plan §§4-6)
+  getOrganizationProfile?(tenantId: string): Promise<OrganizationProfileRow | null>;
+  updateOrganizationProfile?(params: {
+    tenantId: string;
+    name?: string;
+    region?: string;
+    retentionDays?: number;
+    idpIssuer?: string | null;
+    legalHold?: boolean;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationProfileRow | null>;
+  transitionOrganizationLifecycleAtomic?(params: {
+    tenantId: string;
+    nextStatus: OrganizationLifecycleState;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    cancelledProposalIds: string[];
+    revokedAgentIds: string[];
+    revokedInvitationIds: string[];
+  }>;
+
+  createInvitationAtomic?(params: {
+    id: string;
+    tenantId: string;
+    emailNormalized: string;
+    roles: HumanRbacRole[];
+    tokenHash: string;
+    policyVersion: number | null;
+    invitedByUserId: string;
+    actorRole: string;
+    expiresAtIso: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow>;
+  listInvitations?(
+    tenantId: string,
+    cursor?: string,
+    limit?: number,
+    nowIso?: string
+  ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }>;
+  acceptInvitationAtomic?(params: {
+    tokenHash: string;
+    identityId: string;
+    identitySubject: string;
+    verifiedEmailNormalized: string;
+    nowIso: string;
+  }): Promise<{
+    invitation: OrganizationInvitationRow;
+    membership: IdentityOrganizationSummary;
+  }>;
+  revokeInvitationAtomic?(params: {
+    tenantId: string;
+    invitationId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<OrganizationInvitationRow | null>;
+
+  listMembers?(
+    tenantId: string,
+    cursor?: string,
+    limit?: number,
+    nowIso?: string
+  ): Promise<{ members: OrganizationMemberRow[]; nextCursor: string | null }>;
+  getMemberById?(tenantId: string, memberId: string, nowIso?: string): Promise<OrganizationMemberRow | null>;
+  updateMemberStatusAtomic?(params: {
+    tenantId: string;
+    memberId: string;
+    status: MembershipStatus;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrganizationMemberRow>;
+  listMemberRoles?(tenantId: string, userId: string): Promise<RoleBindingRow[]>;
+  replaceMemberRolesAtomic?(params: {
+    tenantId: string;
+    userId: string;
+    roles: HumanRbacRole[];
+    reason: string;
+    expiresAt: string | null;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ member: OrganizationMemberRow; bindings: RoleBindingRow[] }>;
+  revokeMemberRoleAtomic?(params: {
+    tenantId: string;
+    userId: string;
+    roleKey: HumanRbacRole;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<{ revoked: boolean; roles: HumanRbacRole[] }>;
+  appendTenantAuditEvent?(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void>;
+  listOrganizationAuditPage?(
+    tenantId: string,
+    cursor?: number,
+    limit?: number
+  ): Promise<{ events: AuditEventRow[]; nextCursor: number | null }>;
 
   findAgentByKeyId(keyId: string): Promise<AgentClientRow | null>;
   getAgentById(tenantId: string, agentId: string): Promise<AgentClientRow | null>;
