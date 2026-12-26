@@ -108,7 +108,7 @@ services:
       HANDRAIL_DB_ENGINE: postgres
       HANDRAIL_DB_URL: postgres://handrail_target:handrail_target_dev_only@target-postgres:5432/crm_target
       HANDRAIL_EDGE_LOCAL_DB: /var/lib/handrail-edge/edge-local.sqlite
-      HANDRAIL_PREIMAGE_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      HANDRAIL_PREIMAGE_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef # gitleaks:allow
     volumes:
       - demo_edge_local:/var/lib/handrail-edge
     networks:

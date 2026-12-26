@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { validateControlPlaneStartupConfig } from "../src/index.js";
@@ -26,18 +26,19 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
 
+    const dbPass = randomBytes(12).toString("hex");
     const validProdEnv: NodeJS.ProcessEnv = {
       NODE_ENV: "production",
-      DATABASE_URL: "postgresql://handrail_cp_prod:s3cr3tStrongPass!@pg.internal:5432/handrail_cp",
-      COOKIE_SECRET: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
-      CSRF_SECRET: "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3",
+      DATABASE_URL: `postgresql://handrail_cp_prod:${dbPass}@pg.internal:5432/handrail_cp`,
+      COOKIE_SECRET: randomBytes(24).toString("hex"),
+      CSRF_SECRET: randomBytes(24).toString("hex"),
       HANDRAIL_SIGNING_KID: "pilot-k1",
       HANDRAIL_SIGNING_PRIVATE_KEY: pair.privateKey,
       HANDRAIL_SIGNING_PUBLIC_KEY: pair.publicKey,
       HANDRAIL_TENANT_ID: "00000000-0000-4000-8000-000000000001",
       HANDRAIL_ENVIRONMENT_ID: "00000000-0000-4000-8000-000000000002",
       HANDRAIL_EDGE_ID: "00000000-0000-4000-8000-000000000003",
-      HANDRAIL_EDGE_TOKEN: "hr_edge_prod_9876543210fedcba9876543210fedcba",
+      HANDRAIL_EDGE_TOKEN: `hr_edge_prod_${randomBytes(16).toString("hex")}`,
       HANDRAIL_OIDC_ISSUER: "https://idp.partner.example",
       HANDRAIL_OIDC_CLIENT_ID: "handrail-pilot",
       HANDRAIL_OIDC_REDIRECT_URI: "https://handrail.partner.example/auth/oidc/callback",

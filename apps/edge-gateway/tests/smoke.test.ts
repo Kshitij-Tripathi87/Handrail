@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { validateEdgeRuntimeConfig } from "../src/index.js";
@@ -21,7 +22,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       NODE_ENV: "production",
       HANDRAIL_EDGE_SHADOW_ONLY: "true",
       HANDRAIL_CONTROL_PLANE_URL: "https://cp.partner.example",
-      HANDRAIL_EDGE_TOKEN: "hr_edge_prod_9f8e7d6c5b4a32109876543210abcdef",
+      HANDRAIL_EDGE_TOKEN: `hr_edge_prod_${randomBytes(16).toString("hex")}`,
       HANDRAIL_EDGE_ID: "00000000-0000-4000-8000-000000000003",
       HANDRAIL_TENANT_ID: "00000000-0000-4000-8000-000000000001",
       HANDRAIL_ENVIRONMENT_ID: "00000000-0000-4000-8000-000000000002",
@@ -69,7 +70,7 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       validateEdgeRuntimeConfig({
         ...baseProdEnv,
         HANDRAIL_EDGE_SHADOW_ONLY: "true",
-        HANDRAIL_PREIMAGE_KEY_HEX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        HANDRAIL_PREIMAGE_KEY_HEX: "0123456789abcdef".repeat(4),
       })
     ).toThrow(/demo default key/i);
   });

@@ -572,10 +572,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -v "${PWD}:/repo:ro" \
+          chmod 777 reports
+          set +e
+          docker run --rm -v "${PWD}:/repo:ro" -v "${PWD}/reports:/reports" \
             ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
-            detect --source=/repo --no-git --redact --exit-code=1 --report-format=json --report-path=/dev/stdout \
-            > reports/gitleaks.json
+            detect --source=/repo --no-git --redact --exit-code=1 --report-format=json --report-path=/reports/gitleaks.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            if [ -s reports/gitleaks.json ]; then
+              node -e '
+                const fs = require("node:fs");
+                const items = JSON.parse(fs.readFileSync("reports/gitleaks.json", "utf8"));
+                for (const f of items) {
+                  console.error(`[gitleaks] ${f.RuleID} ${f.File}:${f.StartLine}`);
+                }
+              '
+            fi
+            exit "$status"
+          fi
       - name: Run Trivy source and configuration scans
         shell: bash
         run: |

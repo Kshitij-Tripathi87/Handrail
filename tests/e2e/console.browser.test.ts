@@ -1,5 +1,5 @@
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
-import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -206,8 +206,8 @@ describe("real Chromium shadow observer console", () => {
       api = await buildControlPlaneApp({
         store: harness.store,
         service: harness.service,
-        cookieSecret: "browser-e2e-cookie-secret-0123456789-abcdef",
-        csrfSecret: "browser-e2e-csrf-secret-0123456789-abcdef",
+        cookieSecret: randomBytes(24).toString("hex"),
+        csrfSecret: randomBytes(24).toString("hex"),
         oidc,
         logger: false,
       });

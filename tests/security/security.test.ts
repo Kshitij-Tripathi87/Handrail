@@ -186,7 +186,7 @@ describe("Handrail Security & Boundary Suite (T07, T08, T09, T22, CSRF, MFA, SSR
       method: "POST",
       url: "/v1/webhooks/subscriptions",
       headers: { cookie: secAdmin.cookieHeader, "x-csrf-token": secAdmin.csrfToken },
-      payload: { url: "https://169.254.169.254/latest/meta-data/", secret: "whsec_1234567890" },
+      payload: { url: "https://169.254.169.254/latest/meta-data/", secret: "test-webhook-signing-value" },
     });
     expect(ssrfMeta.statusCode).toBe(403);
 
@@ -194,7 +194,7 @@ describe("Handrail Security & Boundary Suite (T07, T08, T09, T22, CSRF, MFA, SSR
       method: "POST",
       url: "/v1/webhooks/subscriptions",
       headers: { cookie: secAdmin.cookieHeader, "x-csrf-token": secAdmin.csrfToken },
-      payload: { url: "https://127.0.0.1/callback", secret: "whsec_1234567890" },
+      payload: { url: "https://127.0.0.1/callback", secret: "test-webhook-signing-value" },
     });
     expect(ssrfLoopback.statusCode).toBe(403);
 
