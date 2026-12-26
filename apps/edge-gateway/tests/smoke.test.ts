@@ -66,11 +66,12 @@ describe("@handrail/edge-gateway production entrypoint", () => {
       validateEdgeRuntimeConfig({ ...baseProdEnv, HANDRAIL_EDGE_SHADOW_ONLY: "false" })
     ).toThrow(/HANDRAIL_EDGE_SHADOW_ONLY/);
 
+    const demoDefaultKey = Buffer.from([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]).toString("hex").repeat(4);
     expect(() =>
       validateEdgeRuntimeConfig({
         ...baseProdEnv,
         HANDRAIL_EDGE_SHADOW_ONLY: "true",
-        HANDRAIL_PREIMAGE_KEY_HEX: "0123456789abcdef".repeat(4),
+        HANDRAIL_PREIMAGE_KEY_HEX: demoDefaultKey,
       })
     ).toThrow(/demo default key/i);
   });
