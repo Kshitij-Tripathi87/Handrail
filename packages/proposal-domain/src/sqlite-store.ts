@@ -2310,27 +2310,48 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   private getOrganizationProfileSync(tenantId: string): OrganizationProfileRow | null {
-    const row = this.db
-      .prepare(
-        `SELECT
-           t.id AS tenant_id,
-           t.organization_id,
-           o.name,
-           o.region,
-           t.isolation_mode,
-           t.retention_days,
-           COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
-           ol.idp_issuer,
-           COALESCE(ol.legal_hold, 0) AS legal_hold,
-           ol.closed_at,
-           t.created_at,
-           COALESCE(ol.updated_at, t.created_at) AS updated_at
-         FROM tenants t
-         JOIN organizations o ON o.id = t.organization_id
-         LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
-         WHERE t.id = ?`
-      )
-      .get(tenantId) as Record<string, unknown> | undefined;
+    const row = this.hasIdentitySchema
+      ? (this.db
+          .prepare(
+            `SELECT
+               t.id AS tenant_id,
+               t.organization_id,
+               o.name,
+               o.region,
+               t.isolation_mode,
+               t.retention_days,
+               COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
+               ol.idp_issuer,
+               COALESCE(ol.legal_hold, 0) AS legal_hold,
+               ol.closed_at,
+               t.created_at,
+               COALESCE(ol.updated_at, t.created_at) AS updated_at
+             FROM tenants t
+             JOIN organizations o ON o.id = t.organization_id
+             LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
+             WHERE t.id = ?`
+          )
+          .get(tenantId) as Record<string, unknown> | undefined)
+      : (this.db
+          .prepare(
+            `SELECT
+               t.id AS tenant_id,
+               t.organization_id,
+               o.name,
+               o.region,
+               t.isolation_mode,
+               t.retention_days,
+               CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END AS lifecycle_status,
+               NULL AS idp_issuer,
+               0 AS legal_hold,
+               NULL AS closed_at,
+               t.created_at,
+               t.created_at AS updated_at
+             FROM tenants t
+             JOIN organizations o ON o.id = t.organization_id
+             WHERE t.id = ?`
+          )
+          .get(tenantId) as Record<string, unknown> | undefined);
     if (!row) return null;
     return {
       tenant_id: String(row.tenant_id),
@@ -2349,7 +2370,6 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getOrganizationProfile(tenantId: string): Promise<OrganizationProfileRow | null> {
-    this.assertIdentitySchema();
     return this.getOrganizationProfileSync(tenantId);
   }
 
@@ -2996,7 +3016,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     memberId: string,
     nowIso = new Date().toISOString()
   ): Promise<OrganizationMemberRow | null> {
-    this.assertIdentitySchema();
+    if (!this.hasIdentitySchema) return null;
     return this.getMemberSync(tenantId, memberId, nowIso);
   }
 
