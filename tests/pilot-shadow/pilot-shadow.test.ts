@@ -377,6 +377,7 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
         local_login_enabled: false,
         production_mode: true,
         production_approvals_enabled: false,
+        organization_membership_roles_enabled: false,
       });
 
       // Local password login remains blocked in production
