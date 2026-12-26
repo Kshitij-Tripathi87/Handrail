@@ -81,6 +81,9 @@ function parseOidcConfig(env: NodeJS.ProcessEnv): OidcConfig | undefined {
     tenantId,
     roleClaim: env.HANDRAIL_OIDC_ROLE_CLAIM?.trim() || "groups",
     allowedAuditorGroups: allowedGroups && allowedGroups.length > 0 ? allowedGroups : undefined,
+    // Membership roles are opt-in for hosted organization administration.
+    // This does not enable customer target writes; Gate G7 remains separate.
+    allowOrganizationAdministration: env.HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN === "true",
     allowProductionApprovals: false,
     allowHttpIssuer: env.NODE_ENV !== "production" && env.HANDRAIL_OIDC_ALLOW_HTTP === "true",
   };
