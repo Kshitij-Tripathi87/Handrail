@@ -92,6 +92,11 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     `);
     await adminPool.query(`ALTER ROLE handrail_cp_runtime WITH PASSWORD '${runtimePassword}'`);
 
+    // Production commercial identity/membership schema is additive after the
+    // existing Control Plane + backend scale migrations.
+    const mig004 = readFileSync(resolve(ROOT, "db/migrations/004_production_identity_membership.sql"), "utf8");
+    await adminPool.query(mig004);
+
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
       `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'handrail_cp_runtime'`
@@ -624,4 +629,159 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(reserves.filter((r) => r.allowed).length).toBe(5);
     expect(reserves.filter((r) => !r.allowed).length).toBe(15);
   });
+
+  it("16. Adds global OIDC identity with tenant-isolated memberships, human role bindings and single-use invitations", async () => {
+    const issuer = "https://idp.identity-test.example/";
+    const subject = "sub-" + randomUUID();
+    const email = "Identity.User@Example.Test";
+
+    // Identity upsert stores email only when the OIDC email_verified claim is true.
+    const first = await runtimePool.query<{ id: string }>(
+      "SELECT public.handrail_upsert_identity($1, $2, $3, false) AS id",
+      [issuer, subject, email]
+    );
+    const identityId = first.rows[0].id;
+    const beforeVerified = await adminPool.query<{ email_normalized: string | null }>(
+      "SELECT email_normalized FROM public.identity_accounts WHERE id = $1",
+      [identityId]
+    );
+    expect(beforeVerified.rows[0].email_normalized).toBeNull();
+
+    const verified = await runtimePool.query<{ id: string }>(
+      "SELECT public.handrail_upsert_identity($1, $2, $3, true) AS id",
+      [issuer, subject, email]
+    );
+    expect(verified.rows[0].id).toBe(identityId);
+    await runtimePool.query(
+      "SELECT public.handrail_upsert_identity($1, $2, $3, false)",
+      [issuer, subject, "unverified-overwrite@example.test"]
+    );
+    const storedIdentity = await adminPool.query<{ email_normalized: string; email_verified_at: Date | null }>(
+      "SELECT email_normalized, email_verified_at FROM public.identity_accounts WHERE id = $1",
+      [identityId]
+    );
+    expect(storedIdentity.rows[0].email_normalized).toBe("identity.user@example.test");
+    expect(storedIdentity.rows[0].email_verified_at).not.toBeNull();
+
+    const lookup = await runtimePool.query<{ id: string }>(
+      "SELECT public.handrail_lookup_identity_id($1, $2) AS id",
+      [issuer, subject]
+    );
+    expect(lookup.rows[0].id).toBe(identityId);
+    const wrongSubject = await runtimePool.query<{ id: string | null }>(
+      "SELECT public.handrail_lookup_identity_id($1, $2) AS id",
+      [issuer, "not-the-subject"]
+    );
+    expect(wrongSubject.rows[0].id).toBeNull();
+
+    // The same OIDC identity can have a different local principal per tenant.
+    const userAId = randomUUID();
+    const userBId = randomUUID();
+    const nowIso = clock.nowIso();
+    await adminPool.query(
+      "INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at) " +
+      "VALUES ($1, $2, $3, 'reviewer', 'active', FALSE, NULL, $4), " +
+      "($5, $6, $7, 'auditor', 'active', FALSE, NULL, $4)",
+      [userAId, tenantA, "oidc:" + subject + ":a", nowIso, userBId, tenantB, "oidc:" + subject + ":b"]
+    );
+
+    const client = await runtimePool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantA]);
+      await client.query(
+        "INSERT INTO identity_memberships (tenant_id, identity_id, user_id) VALUES ($1, $2, $3)",
+        [tenantA, identityId, userAId]
+      );
+      await client.query(
+        "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source) " +
+        "VALUES ($1, $2, 'reviewer', 'provisioning')",
+        [tenantA, userAId]
+      );
+      await client.query(
+        "INSERT INTO organization_invitations " +
+        "(tenant_id, email_normalized, role_keys_json, token_hash, invited_by_user_id, expires_at) " +
+        "VALUES ($1, 'new.member@example.test', '[\"auditor\"]'::jsonb, $2, $3, $4)",
+        [tenantA, createHash("sha256").update(randomBytes(32)).digest("hex"), userAId, new Date(clock.nowMs() + 3600_000).toISOString()]
+      );
+
+      const scopedMemberships = await client.query<{ tenant_id: string; user_id: string }>(
+        "SELECT tenant_id, user_id FROM identity_memberships"
+      );
+      expect(scopedMemberships.rows).toEqual([{ tenant_id: tenantA, user_id: userAId }]);
+
+      const scopedRoles = await client.query<{ role_key: string }>(
+        "SELECT role_key FROM user_role_bindings WHERE user_id = $1 AND revoked_at IS NULL",
+        [userAId]
+      );
+      expect(scopedRoles.rows.map((r) => r.role_key)).toEqual(["reviewer"]);
+
+      const scopedInvites = await client.query<{ email_normalized: string; role_keys_json: unknown }>(
+        "SELECT email_normalized, role_keys_json FROM organization_invitations WHERE status = 'pending'"
+      );
+      expect(scopedInvites.rows).toHaveLength(1);
+      expect(scopedInvites.rows[0].email_normalized).toBe("new.member@example.test");
+
+      // A tenant-A transaction cannot see or insert tenant-B membership rows.
+      const crossTenant = await client.query(
+        "SELECT id FROM identity_memberships WHERE tenant_id = $1",
+        [tenantB]
+      );
+      expect(crossTenant.rows).toHaveLength(0);
+      await expect(
+        client.query(
+          "INSERT INTO identity_memberships (tenant_id, identity_id, user_id) VALUES ($1, $2, $3)",
+          [tenantB, identityId, userBId]
+        )
+      ).rejects.toMatchObject({ code: "42501" });
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
+
+    // A separate tenant-B transaction sees only its own local membership and role.
+    const tenantBClient = await runtimePool.connect();
+    try {
+      await tenantBClient.query("BEGIN");
+      await tenantBClient.query("SELECT set_config('app.tenant_id', $1, true)", [tenantB]);
+      await tenantBClient.query(
+        "INSERT INTO identity_memberships (tenant_id, identity_id, user_id) VALUES ($1, $2, $3)",
+        [tenantB, identityId, userBId]
+      );
+      await tenantBClient.query(
+        "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source) " +
+        "VALUES ($1, $2, 'auditor', 'provisioning')",
+        [tenantB, userBId]
+      );
+      const rows = await tenantBClient.query<{ tenant_id: string; user_id: string }>(
+        "SELECT tenant_id, user_id FROM identity_memberships"
+      );
+      expect(rows.rows).toEqual([{ tenant_id: tenantB, user_id: userBId }]);
+      await tenantBClient.query("COMMIT");
+    } catch (error) {
+      await tenantBClient.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      tenantBClient.release();
+    }
+
+    // Global identity rows are not directly readable by the runtime SQL role.
+    await expect(runtimePool.query("SELECT * FROM public.identity_accounts")).rejects.toMatchObject({
+      code: "42501",
+    });
+
+    // All new tenant tables are ENABLE + FORCE RLS, not merely app-filtered.
+    const rls = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity " +
+      "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+      "WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])",
+      [["identity_memberships", "user_role_bindings", "organization_invitations"]]
+    );
+    expect(rls.rows).toHaveLength(3);
+    for (const table of rls.rows) {
+      expect(table.relrowsecurity, table.relname).toBe(true);
+      expect(table.relforcerowsecurity, table.relname).toBe(true);
+    }
+  });
+
 });
