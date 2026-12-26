@@ -10,6 +10,7 @@ import {
   type ProposalState,
   type TerminalReason,
   type VerificationStatus,
+  type RbacRole,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -33,6 +34,19 @@ export interface UserRow {
   mfa_verified: boolean;
   password_hash: string | null;
   created_at: string;
+}
+
+/** Current active tenant membership resolved from a verified federated identity. */
+export interface FederatedIdentityMembershipRow {
+  user: UserRow;
+  roles: RbacRole[];
+}
+
+export interface FederatedIdentityUpsertInput {
+  issuer: string;
+  subject: string;
+  email?: string;
+  emailVerified: boolean;
 }
 
 export interface AgentClientRow {
@@ -402,6 +416,14 @@ export interface ControlPlaneStore {
 
   getUserBySubject(tenantId: string, externalSubject: string): Promise<UserRow | null>;
   getUserById(tenantId: string, userId: string): Promise<UserRow | null>;
+  /** Global identity functions are deliberately narrow; direct identity_accounts SELECT is forbidden. */
+  upsertFederatedIdentity?(input: FederatedIdentityUpsertInput): Promise<string>;
+  findActiveFederatedIdentityId?(issuer: string, subject: string): Promise<string | null>;
+  linkFederatedIdentityToUser?(tenantId: string, identityId: string, userId: string): Promise<void>;
+  getActiveFederatedIdentityMembership?(
+    tenantId: string,
+    identityId: string
+  ): Promise<FederatedIdentityMembershipRow | null>;
 
   findAgentByKeyId(keyId: string): Promise<AgentClientRow | null>;
   getAgentById(tenantId: string, agentId: string): Promise<AgentClientRow | null>;
