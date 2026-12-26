@@ -20,6 +20,7 @@ import {
   consoleApi,
   ConsoleApiError,
   type AgentInfo,
+  type AuthConfigInfo,
   type EnvironmentInfo,
   type ProposalDetailResponse,
   type ProposalEventRow,
@@ -42,7 +43,36 @@ const STATUS_BADGE_MAP: Record<ProposalState, { bg: string; text: string; label:
   UNDO_BLOCKED: { bg: "bg-red-100", text: "text-red-800", label: "Undo Blocked" },
 };
 
-export function StatusBadge({ status }: { status: ProposalState }) {
+export function StatusBadge({
+  status,
+  mode,
+  terminalReason,
+}: {
+  status: ProposalState;
+  mode?: "shadow" | "live";
+  terminalReason?: string | null;
+}) {
+  if (status === "PROPOSED" && mode === "shadow") {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-sky-100 text-sky-900">
+        SHADOW EVALUATED (No Write)
+      </span>
+    );
+  }
+  if (status === "REJECTED" && terminalReason === "no_op") {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-slate-200 text-slate-800">
+        NO-OP (Unchanged)
+      </span>
+    );
+  }
+  if (status === "REJECTED" && terminalReason === "policy_denied") {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-rose-100 text-rose-800">
+        Policy Denied
+      </span>
+    );
+  }
   const style = STATUS_BADGE_MAP[status] ?? { bg: "bg-slate-100", text: "text-slate-700", label: status };
   return (
     <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${style.bg} ${style.text}`}>
@@ -81,12 +111,16 @@ function ConfirmationDialog({
   const [reason, setReason] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
   const confirmRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       setReason("");
+      previousFocusRef.current?.focus();
+      previousFocusRef.current = null;
       return;
     }
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const target = requireReason ? inputRef.current : confirmRef.current;
     target?.focus();
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -184,6 +218,7 @@ function OverviewPage({ session, authChecked }: { session: SessionInfo | null; a
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [health, setHealth] = useState<string>("checking");
+  const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -197,6 +232,7 @@ function OverviewPage({ session, authChecked }: { session: SessionInfo | null; a
       .then(([pRes, eRes]) => {
         setProposals(pRes.proposals);
         setEnvs(eRes.environments);
+        setLastRefreshed(new Date().toISOString());
         setErr(null);
       })
       .catch((e: unknown) => {
@@ -205,13 +241,17 @@ function OverviewPage({ session, authChecked }: { session: SessionInfo | null; a
   }, [session]);
 
   const count = (st: ProposalState) => proposals.filter((p) => p.status === st).length;
+  const shadowCount = proposals.filter((p) => p.mode === "shadow").length;
   const reconCount = proposals.filter((p) => p.reconciliation_required).length;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-semibold text-slate-900">Overview</h1>
-        <span className="text-xs font-mono text-slate-500">Control Plane Health: {health}</span>
+        <span className="text-xs font-mono text-slate-500">
+          Control Plane Health: {health}
+          {lastRefreshed ? ` | Refreshed: ${lastRefreshed}` : ""}
+        </span>
       </div>
 
       {authChecked && !session && <UnauthenticatedBanner />}
@@ -221,7 +261,11 @@ function OverviewPage({ session, authChecked }: { session: SessionInfo | null; a
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="rounded-lg border border-slate-200 bg-white p-4">
+          <div className="text-xs font-medium text-slate-500">Shadow Evaluated (No Write)</div>
+          <div className="mt-1 text-2xl font-semibold text-sky-800">{session ? shadowCount : "--"}</div>
+        </div>
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs font-medium text-slate-500">Pending Review</div>
           <div className="mt-1 text-2xl font-semibold text-amber-700">{session ? count("PENDING_REVIEW") : "--"}</div>
@@ -250,16 +294,28 @@ function OverviewPage({ session, authChecked }: { session: SessionInfo | null; a
               <div key={env.id} className="rounded border border-slate-200 p-3 text-sm">
                 <div className="flex items-center justify-between font-medium">
                   <span className="uppercase tracking-wide text-slate-700">{env.name}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded text-xs ${
-                      env.kill_switch_state ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"
-                    }`}
-                  >
-                    {env.kill_switch_state ? "KILL SWITCH ACTIVE" : "ACTIVE"}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`px-2 py-0.5 rounded text-xs ${
+                        env.write_enabled ? "bg-amber-100 text-amber-900" : "bg-sky-100 text-sky-900"
+                      }`}
+                    >
+                      {env.write_enabled ? "WRITE-ENABLED" : "SHADOW-ONLY (ZERO WRITES)"}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-xs ${
+                        env.kill_switch_state ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      {env.kill_switch_state ? "KILL SWITCH ACTIVE" : "ACTIVE"}
+                    </span>
+                  </div>
                 </div>
                 <div className="mt-1 text-xs text-slate-500">
-                  Policy v{env.active_policy_version ?? "--"} | Human approval enforced in production
+                  Policy v{env.active_policy_version ?? "--"} |{" "}
+                  {env.write_enabled
+                    ? "Human approval enforced in production"
+                    : "Read-only database boundary enforced; no APPLY or UNDO permitted"}
                 </div>
               </div>
             ))}
@@ -425,28 +481,38 @@ function ApprovalsPage({ session }: { session: SessionInfo | null }) {
                   </div>
                 )}
 
-                <div className="flex gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalError(null);
-                      setModalAction("approve");
-                    }}
-                    className="rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700"
+                {session.role === "auditor" || detail.proposal.mode === "shadow" ? (
+                  <div
+                    role="status"
+                    className="rounded border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900"
                   >
-                    Approve Proposal
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalError(null);
-                      setModalAction("reject");
-                    }}
-                    className="rounded bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700"
-                  >
-                    Reject Proposal
-                  </button>
-                </div>
+                    Read-only observer / SHADOW mode: approval and database mutation controls are disabled. No target
+                    writes occur in shadow-only environments.
+                  </div>
+                ) : (
+                  <div className="flex gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModalError(null);
+                        setModalAction("approve");
+                      }}
+                      className="rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700"
+                    >
+                      Approve Proposal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModalError(null);
+                        setModalAction("reject");
+                      }}
+                      className="rounded bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700"
+                    >
+                      Reject Proposal
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <div className="text-sm text-slate-500">Select a proposal to inspect its preview diff.</div>
@@ -545,46 +611,57 @@ function ActionsPage({ session }: { session: SessionInfo | null }) {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {proposals.map((p) => (
-              <tr key={p.id} className="hover:bg-slate-50">
-                <td className="p-3 font-mono">{p.action_name}</td>
-                <td className="p-3">{p.mode}</td>
-                <td className="p-3">
-                  <StatusBadge status={p.status} />
-                  {p.reconciliation_required && (
-                    <span className="ml-2 text-xs font-semibold text-indigo-700">Reconcile Needed</span>
-                  )}
-                </td>
-                <td className="p-3 font-mono text-slate-600">{JSON.stringify(p.parameters)}</td>
-                <td className="p-3 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(p.id)}
-                    className="rounded border border-slate-300 px-2 py-1 hover:bg-slate-100"
-                  >
-                    Events
-                  </button>
-                  {p.status === "APPLIED" && (
-                    <button
-                      type="button"
-                      onClick={() => setUndoTarget(p)}
-                      className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 hover:bg-amber-100"
-                    >
-                      <Undo2 className="w-3 h-3" /> Request Undo
-                    </button>
-                  )}
-                  {p.reconciliation_required && p.status === "APPLYING" && (
-                    <button
-                      type="button"
-                      onClick={() => setReconcileTarget(p)}
-                      className="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-indigo-800 hover:bg-indigo-100"
-                    >
-                      Reconcile
-                    </button>
-                  )}
+            {proposals.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="p-4 text-center text-slate-500">
+                  No proposals observed for this filter.
                 </td>
               </tr>
-            ))}
+            ) : (
+              proposals.map((p) => (
+                <tr key={p.id} className="hover:bg-slate-50">
+                  <td className="p-3 font-mono">{p.action_name}</td>
+                  <td className="p-3 uppercase font-mono text-xs">{p.mode}</td>
+                  <td className="p-3">
+                    <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
+                    {p.reconciliation_required && (
+                      <span className="ml-2 text-xs font-semibold text-indigo-700">Reconcile Needed</span>
+                    )}
+                  </td>
+                  <td className="p-3 font-mono text-slate-600">{JSON.stringify(p.parameters)}</td>
+                  <td className="p-3 flex gap-2 items-center">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(p.id)}
+                      className="rounded border border-slate-300 px-2 py-1 hover:bg-slate-100"
+                    >
+                      Events
+                    </button>
+                    {session.role !== "auditor" && p.mode !== "shadow" && p.status === "APPLIED" && (
+                      <button
+                        type="button"
+                        onClick={() => setUndoTarget(p)}
+                        className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 hover:bg-amber-100"
+                      >
+                        <Undo2 className="w-3 h-3" /> Request Undo
+                      </button>
+                    )}
+                    {session.role !== "auditor" && p.reconciliation_required && p.status === "APPLYING" && (
+                      <button
+                        type="button"
+                        onClick={() => setReconcileTarget(p)}
+                        className="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-indigo-800 hover:bg-indigo-100"
+                      >
+                        Reconcile
+                      </button>
+                    )}
+                    {session.role === "auditor" && (
+                      <span className="text-slate-400">Observer (read-only)</span>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
@@ -1029,8 +1106,16 @@ function SettingsPage({
   const [password, setPassword] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [authConfig, setAuthConfig] = useState<AuthConfigInfo | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    void consoleApi
+      .authConfig()
+      .then(setAuthConfig)
+      .catch(() => setAuthConfig(null));
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1084,39 +1169,62 @@ function SettingsPage({
           </button>
         </div>
       ) : (
-        <form onSubmit={(e) => void handleLogin(e)} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 max-w-md">
-          <h2 className="text-sm font-semibold text-slate-800">Human Operator Sign-In</h2>
-          <input
-            type="text"
-            placeholder="Tenant UUID"
-            value={tenantId}
-            onChange={(e) => setTenantId(e.target.value)}
-            required
-            className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
-          />
-          <input
-            type="text"
-            placeholder="Username / External Subject"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            required
-            className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
-          />
-          <input
-            type="password"
-            placeholder="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
-          />
-          <button type="submit" className="rounded bg-sky-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-700">
-            Sign In
-          </button>
-        </form>
+        <div className="space-y-4 max-w-md">
+          {authConfig?.oidc_enabled && (
+            <div className="rounded-lg border border-sky-200 bg-sky-50 p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-sky-900">Partner Single Sign-On (OIDC)</h2>
+              <p className="text-xs text-sky-800">
+                Authenticate via your configured OIDC identity provider for read-only shadow pilot access.
+              </p>
+              <a
+                href="/auth/oidc/start"
+                className="inline-block rounded bg-sky-700 px-4 py-2 text-sm font-medium text-white hover:bg-sky-800"
+              >
+                Sign In with OIDC
+              </a>
+            </div>
+          )}
+
+          {authConfig?.production_mode || authConfig?.local_login_enabled === false ? (
+            <div className="rounded border border-slate-200 bg-white p-4 text-xs text-slate-600">
+              Local password login is disabled in production mode. Use OIDC single sign-on above.
+            </div>
+          ) : (
+            <form onSubmit={(e) => void handleLogin(e)} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-slate-800">Human Operator Sign-In (Local Dev Only)</h2>
+              <input
+                type="text"
+                placeholder="Tenant UUID"
+                value={tenantId}
+                onChange={(e) => setTenantId(e.target.value)}
+                required
+                className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
+              />
+              <input
+                type="text"
+                placeholder="Username / External Subject"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+                className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
+              />
+              <input
+                type="password"
+                placeholder="Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
+              />
+              <button type="submit" className="rounded bg-sky-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-700">
+                Sign In
+              </button>
+            </form>
+          )}
+        </div>
       )}
 
-      {session && (
+      {session && session.role !== "auditor" && (
         <form onSubmit={(e) => void handleWebhook(e)} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 max-w-md">
           <h2 className="text-sm font-semibold text-slate-800">Event Webhook Subscription (HTTPS / SSRF Guarded)</h2>
           <input
@@ -1166,7 +1274,7 @@ function ConsoleShell({ session, authChecked, onSessionChange }: AuthGateProps) 
           <ShieldAlert className="w-5 h-5 text-sky-600" />
           <span>Handrail</span>
           <span className="ml-2 rounded bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-600">
-            Control Plane Console
+            {session?.role === "auditor" ? "SHADOW-ONLY OBSERVER" : "Control Plane Console"}
           </span>
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-600">
@@ -1184,8 +1292,8 @@ function ConsoleShell({ session, authChecked, onSessionChange }: AuthGateProps) 
         </div>
       </header>
 
-      <div className="flex-1 flex">
-        <aside className="w-56 border-r border-slate-200 bg-white p-4">
+      <div className="flex-1 flex flex-col md:flex-row">
+        <aside className="w-full md:w-56 border-b md:border-b-0 md:border-r border-slate-200 bg-white p-4">
           <nav aria-label="Main navigation" className="space-y-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;

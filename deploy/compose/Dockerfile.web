@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine AS builder
+
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/control-plane-api/package.json ./apps/control-plane-api/
+COPY apps/edge-gateway/package.json ./apps/edge-gateway/
+COPY apps/reference-agent/package.json ./apps/reference-agent/
+COPY apps/web/package.json ./apps/web/
+COPY examples/demo-agent/package.json ./examples/demo-agent/
+COPY packages/action-contracts/package.json ./packages/action-contracts/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/db-adapters/package.json ./packages/db-adapters/
+COPY packages/edge-gateway/package.json ./packages/edge-gateway/
+COPY packages/evidence/package.json ./packages/evidence/
+COPY packages/mcp-server/package.json ./packages/mcp-server/
+COPY packages/observability/package.json ./packages/observability/
+COPY packages/policy/package.json ./packages/policy/
+COPY packages/proposal-domain/package.json ./packages/proposal-domain/
+COPY packages/provider-adapters/package.json ./packages/provider-adapters/
+COPY packages/sdk/package.json ./packages/sdk/
+COPY tests/package.json ./tests/
+
+RUN pnpm install --frozen-lockfile
+
+COPY tsconfig.json ./
+COPY packages/contracts ./packages/contracts
+COPY apps/web ./apps/web
+
+RUN pnpm --filter @handrail/contracts build && pnpm --filter @handrail/web build
+
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+
+COPY deploy/compose/nginx.web.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1

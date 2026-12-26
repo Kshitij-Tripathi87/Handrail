@@ -11,7 +11,9 @@
     "test:adapter": "vitest run adapter-contract",
     "test:integration": "vitest run integration",
     "test:security": "vitest run security",
-    "test:evals": "vitest run agent-evals"
+    "test:evals": "vitest run agent-evals",
+    "test:pilot": "vitest run pilot-shadow/pilot-shadow.test.ts",
+    "test:pg-readonly": "vitest run pilot-shadow/postgres-readonly.test.ts"
   },
   "dependencies": {
     "@handrail/action-contracts": "workspace:*",

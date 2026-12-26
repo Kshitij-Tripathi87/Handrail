@@ -7,15 +7,33 @@ import {
   ControlPlaneService,
   openControlPlaneSqlite,
   PostgresControlPlaneStore,
+  resolveSecretValue,
   SqliteControlPlaneStore,
 } from "@handrail/proposal-domain";
 import { buildControlPlaneApp } from "./app.js";
+import type { OidcConfig } from "./oidc.js";
 export * from "./app.js";
+export * from "./oidc.js";
 
-function loadSigningKeys(): { kid: string; privateKey: string; publicKey: string } {
-  const kid = process.env.HANDRAIL_SIGNING_KID ?? "cp-ed25519-v1";
-  const privEnv = process.env.HANDRAIL_SIGNING_PRIVATE_KEY;
-  const pubEnv = process.env.HANDRAIL_SIGNING_PUBLIC_KEY;
+export interface ValidatedControlPlaneConfig {
+  isProd: boolean;
+  port: number;
+  sqlitePath?: string;
+  databaseUrl?: string;
+  cookieSecret: string;
+  csrfSecret: string;
+  signingKid: string;
+  signingPrivateKey: string;
+  signingPublicKey: string;
+  expectedAudience?: string;
+  edgeTokensByToken: Record<string, { edgeId: string; tenantId: string; environmentId: string }>;
+  oidc?: OidcConfig;
+}
+
+function loadSigningKeys(env: NodeJS.ProcessEnv): { kid: string; privateKey: string; publicKey: string } {
+  const kid = env.HANDRAIL_SIGNING_KID ?? "cp-ed25519-v1";
+  const privEnv = resolveSecretValue(env, "HANDRAIL_SIGNING_PRIVATE_KEY");
+  const pubEnv = resolveSecretValue(env, "HANDRAIL_SIGNING_PUBLIC_KEY");
   if (privEnv && pubEnv) {
     return {
       kid,
@@ -23,7 +41,7 @@ function loadSigningKeys(): { kid: string; privateKey: string; publicKey: string
       publicKey: pubEnv.startsWith("-----") ? pubEnv : readFileSync(pubEnv, "utf8"),
     };
   }
-  if (process.env.NODE_ENV === "production") {
+  if (env.NODE_ENV === "production") {
     throw new Error("HANDRAIL_SIGNING_PRIVATE_KEY and HANDRAIL_SIGNING_PUBLIC_KEY are required in production");
   }
   const pair = generateKeyPairSync("ed25519", {
@@ -33,51 +51,108 @@ function loadSigningKeys(): { kid: string; privateKey: string; publicKey: string
   return { kid, ...pair };
 }
 
-async function main() {
-  assertProductionSecretsSafe(process.env);
-  const { kid, privateKey, publicKey } = loadSigningKeys();
+function parseOidcConfig(env: NodeJS.ProcessEnv): OidcConfig | undefined {
+  const issuer = env.HANDRAIL_OIDC_ISSUER?.trim();
+  if (!issuer) return undefined;
+  const clientId = env.HANDRAIL_OIDC_CLIENT_ID?.trim();
+  const redirectUri = env.HANDRAIL_OIDC_REDIRECT_URI?.trim();
+  const tenantId = env.HANDRAIL_TENANT_ID?.trim();
+  if (!clientId || !redirectUri || !tenantId) {
+    throw new Error(
+      "OIDC configuration requires HANDRAIL_OIDC_CLIENT_ID, HANDRAIL_OIDC_REDIRECT_URI, and HANDRAIL_TENANT_ID"
+    );
+  }
+  const allowedGroups = env.HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS
+    ?.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return {
+    issuer,
+    clientId,
+    clientSecret: resolveSecretValue(env, "HANDRAIL_OIDC_CLIENT_SECRET"),
+    redirectUri,
+    tenantId,
+    roleClaim: env.HANDRAIL_OIDC_ROLE_CLAIM?.trim() || "groups",
+    allowedAuditorGroups: allowedGroups && allowedGroups.length > 0 ? allowedGroups : undefined,
+    allowProductionApprovals: false,
+    allowHttpIssuer: env.NODE_ENV !== "production" && env.HANDRAIL_OIDC_ALLOW_HTTP === "true",
+  };
+}
 
-  const store = process.env.HANDRAIL_CP_SQLITE_PATH
-    ? new SqliteControlPlaneStore(openControlPlaneSqlite(process.env.HANDRAIL_CP_SQLITE_PATH))
-    : new PostgresControlPlaneStore(
-        new Pool({
-          connectionString:
-            process.env.DATABASE_URL ?? "postgres://handrail:handrail@localhost:5432/handrail",
-        })
-      );
+export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): ValidatedControlPlaneConfig {
+  assertProductionSecretsSafe(env);
+  const isProd = env.NODE_ENV === "production";
+  const { kid, privateKey, publicKey } = loadSigningKeys(env);
 
-  const service = new ControlPlaneService(store, {
-    signingKid: kid,
-    signingPrivateKeyPem: privateKey,
-    signingPublicKeyPem: publicKey,
-    expectedAudience: process.env.HANDRAIL_TOKEN_AUDIENCE,
-    allowLoopbackWebhooks: process.env.NODE_ENV !== "production",
-  });
-  await service.ensureSigningKeyRegistered();
+  const sqlitePath = env.HANDRAIL_CP_SQLITE_PATH?.trim() || undefined;
+  const databaseUrl = resolveSecretValue(env, "DATABASE_URL");
+  if (isProd) {
+    if (sqlitePath) {
+      throw new Error("HANDRAIL_CP_SQLITE_PATH is forbidden when NODE_ENV=production");
+    }
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL (or DATABASE_URL_FILE) is required when NODE_ENV=production");
+    }
+  }
 
-  const edgeToken = process.env.HANDRAIL_EDGE_TOKEN;
+  const edgeToken = resolveSecretValue(env, "HANDRAIL_EDGE_TOKEN");
+  if (isProd && edgeToken && /dev|local|example|placeholder|changeme/i.test(edgeToken)) {
+    throw new Error("Production HANDRAIL_EDGE_TOKEN must not use a development/placeholder secret");
+  }
   const edgeTokensByToken =
-    edgeToken && process.env.HANDRAIL_TENANT_ID && process.env.HANDRAIL_ENVIRONMENT_ID
+    edgeToken && env.HANDRAIL_TENANT_ID && env.HANDRAIL_ENVIRONMENT_ID
       ? {
           [edgeToken]: {
-            edgeId: process.env.HANDRAIL_EDGE_ID ?? "edge-1",
-            tenantId: process.env.HANDRAIL_TENANT_ID,
-            environmentId: process.env.HANDRAIL_ENVIRONMENT_ID,
+            edgeId: env.HANDRAIL_EDGE_ID ?? "edge-1",
+            tenantId: env.HANDRAIL_TENANT_ID,
+            environmentId: env.HANDRAIL_ENVIRONMENT_ID,
           },
         }
       : {};
 
+  return {
+    isProd,
+    port: Number(env.PORT ?? 3000),
+    sqlitePath,
+    databaseUrl: databaseUrl ?? (isProd ? undefined : "postgres://handrail:handrail@localhost:5432/handrail"),
+    cookieSecret: resolveSecretValue(env, "COOKIE_SECRET") ?? "dev-secret-change-in-prod",
+    csrfSecret: resolveSecretValue(env, "CSRF_SECRET") ?? "dev-csrf-change-in-prod",
+    signingKid: kid,
+    signingPrivateKey: privateKey,
+    signingPublicKey: publicKey,
+    expectedAudience: env.HANDRAIL_TOKEN_AUDIENCE,
+    edgeTokensByToken,
+    oidc: parseOidcConfig(env),
+  };
+}
+
+async function main() {
+  const cfg = validateControlPlaneStartupConfig(process.env);
+
+  const store = cfg.sqlitePath
+    ? new SqliteControlPlaneStore(openControlPlaneSqlite(cfg.sqlitePath))
+    : new PostgresControlPlaneStore(new Pool({ connectionString: cfg.databaseUrl }));
+
+  const service = new ControlPlaneService(store, {
+    signingKid: cfg.signingKid,
+    signingPrivateKeyPem: cfg.signingPrivateKey,
+    signingPublicKeyPem: cfg.signingPublicKey,
+    expectedAudience: cfg.expectedAudience,
+    allowLoopbackWebhooks: !cfg.isProd,
+  });
+  await service.ensureSigningKeyRegistered();
+
   const app = await buildControlPlaneApp({
     store,
     service,
-    cookieSecret: process.env.COOKIE_SECRET ?? "dev-secret-change-in-prod",
-    csrfSecret: process.env.CSRF_SECRET ?? "dev-csrf-change-in-prod",
-    edgeTokensByToken,
+    cookieSecret: cfg.cookieSecret,
+    csrfSecret: cfg.csrfSecret,
+    edgeTokensByToken: cfg.edgeTokensByToken,
+    oidc: cfg.oidc,
     logger: true,
   });
 
-  const port = Number(process.env.PORT ?? 3000);
-  await app.listen({ port, host: "0.0.0.0" });
+  await app.listen({ port: cfg.port, host: "0.0.0.0" });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

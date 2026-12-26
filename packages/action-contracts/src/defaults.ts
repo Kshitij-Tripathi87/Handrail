@@ -9,6 +9,7 @@ connection: crm_primary
 target:
   table: customers
   primary_key: [customer_id]
+  concurrency_columns: [version, updated_at]
 selectors:
   - name: customer_id
     type: string
@@ -20,7 +21,7 @@ writable_columns:
     values: [standard, priority]
 limits:
   max_rows: 1
-  allowed_environments: [staging, production]
+  allowed_environments: [pilot-shadow, staging, production]
   production_requires_human_approval: true
 sensitivity:
   display_columns: [customer_id, support_tier]

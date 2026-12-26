@@ -44,6 +44,7 @@ export interface EdgeWorkCompletionPayload {
   row_count?: number;
   target_set_digest?: string;
   preview_digest?: string;
+  policy_decision?: "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "NO_OP";
   redacted_diff?: Array<{
     before: Record<string, unknown>;
     after: Record<string, unknown>;
@@ -80,6 +81,8 @@ export interface EdgeGatewayConfig {
   tenantId: string;
   environmentId: string;
   environmentName: string;
+  /** When true, Edge refuses APPLY and UNDO locally regardless of Control Plane payload. */
+  shadowOnly?: boolean;
   policyBundleMaxAgeSeconds?: number;
   undoWindowSeconds?: number;
   preimageKeyId: string;
@@ -257,6 +260,12 @@ export class EdgeGateway {
 
     try {
       const bundle = await this.verifyAssignment(assignment);
+      if (this.config.shadowOnly && assignment.task_type !== "PREVIEW") {
+        throw new HandrailError(
+          "FORBIDDEN",
+          `Edge Gateway is locked to shadow-only mode; task type '${assignment.task_type}' is forbidden`
+        );
+      }
       // Edge ALWAYS compiles SQL locally from its verified ActionRegistry (never trusts CP SQL)
       const actionDef = this.localRegistry.get(assignment.proposal.action, assignment.proposal.action_version);
       const plan = compileActionPlan(actionDef, assignment.proposal.parameters, this.localRegistry);
@@ -333,6 +342,7 @@ export class EdgeGateway {
               row_count: preview.snapshot.rowCount,
               target_set_digest: preview.snapshot.targetSetDigest,
               preview_digest: previewDigest,
+              policy_decision: policyEval.decision,
               redacted_diff: redactedDiff,
               error_code: policyEval.errorCode ?? "POLICY_DENY",
               message: policyEval.reason,
@@ -347,6 +357,7 @@ export class EdgeGateway {
               row_count: preview.snapshot.rowCount,
               target_set_digest: preview.snapshot.targetSetDigest,
               preview_digest: previewDigest,
+              policy_decision: policyEval.decision,
               redacted_diff: redactedDiff,
             };
           }

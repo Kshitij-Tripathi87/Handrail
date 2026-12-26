@@ -51,7 +51,12 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     targetDb = null;
   });
 
-  function setupGateway(clock: MutableTestClock, fault?: TestFaultInjector, revokedAgentIds: string[] = []) {
+  function setupGateway(
+    clock: MutableTestClock,
+    fault?: TestFaultInjector,
+    revokedAgentIds: string[] = [],
+    shadowOnly = false
+  ) {
     targetDb = openSqliteConnection(":memory:");
     targetDb.exec(readFileSync(resolve(root, "db/target/002_customers_sqlite.sql"), "utf8"));
     targetDb.exec(
@@ -126,6 +131,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
         tenantId,
         environmentId: envId,
         environmentName: "staging",
+        shadowOnly,
         policyBundleMaxAgeSeconds: 300,
         preimageKeyId: "aes-k1",
         preimageKeysById: { "aes-k1": preimageKey },
@@ -406,7 +412,7 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     }
   });
 
-  it("marks a proposal STALE when a redacted source field changes after review", async () => {
+  it("marks a proposal STALE when a hidden concurrency token changes after review without reading PII", async () => {
     const clock = new MutableTestClock();
     const { gateway } = setupGateway(clock);
     await gateway.refreshBundle();
@@ -440,9 +446,9 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
       signature: signEnvelope<SignedApprovalArtifact>(unsignedArtifact, keys.privateKey),
     };
 
-    // Email is deliberately redacted from the reviewer diff. It must still be part
-    // of the opaque snapshot digest so post-review changes invalidate approval.
-    targetDb!.prepare("UPDATE customers SET email = ? WHERE customer_id = ?").run("changed@acme.test", "cus_101");
+    // Row version is a declared concurrency column hidden from display_columns;
+    // incrementing it after review must invalidate approval with STALE without fetching PII.
+    targetDb!.prepare("UPDATE customers SET version = version + 1 WHERE customer_id = ?").run("cus_101");
 
     const apply = await gateway.executeAssignment(
       makeSignedAssignment(clock, {
@@ -455,12 +461,46 @@ describe("@handrail/edge-gateway-core (M2-07)", () => {
     );
     expect(apply.outcome).toBe("STALE");
 
-    const row = targetDb!.prepare("SELECT support_tier, email FROM customers WHERE customer_id = ?").get("cus_101") as {
+    const row = targetDb!.prepare("SELECT support_tier, version FROM customers WHERE customer_id = ?").get("cus_101") as {
       support_tier: string;
-      email: string;
+      version: number;
     };
     expect(row.support_tier).toBe("standard");
-    expect(row.email).toBe("changed@acme.test");
+    expect(row.version).toBe(2);
+  });
+
+  it("refuses APPLY and UNDO locally with FORBIDDEN when configured with shadowOnly=true", async () => {
+    const clock = new MutableTestClock();
+    const { gateway } = setupGateway(clock, undefined, [], true);
+    await gateway.refreshBundle();
+
+    const pid = randomUUID();
+    const preview = await gateway.executeAssignment(
+      makeSignedAssignment(clock, { taskType: "PREVIEW", proposalId: pid })
+    );
+    expect(preview.outcome).toBe("PREVIEW_OK");
+
+    const applyAttempt = await gateway.executeAssignment(
+      makeSignedAssignment(clock, {
+        taskType: "APPLY",
+        proposalId: pid,
+        targetSetDigest: preview.target_set_digest,
+        previewDigest: preview.preview_digest,
+      })
+    );
+    expect(applyAttempt.outcome).toBe("FAILED");
+    expect(applyAttempt.error_code).toBe("FORBIDDEN");
+
+    const undoAttempt = await gateway.executeAssignment(
+      makeSignedAssignment(clock, { taskType: "UNDO", proposalId: pid })
+    );
+    expect(undoAttempt.outcome).toBe("FAILED");
+    expect(undoAttempt.error_code).toBe("FORBIDDEN");
+
+    const row = targetDb!.prepare("SELECT support_tier FROM customers WHERE customer_id = ?").get("cus_101") as {
+      support_tier: string;
+    };
+    expect(row.support_tier).toBe("standard");
   });
 
   it("persists agent revocation across Edge Gateway restart", () => {

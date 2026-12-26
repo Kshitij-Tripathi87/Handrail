@@ -147,4 +147,91 @@ describe("@handrail/web Review Console", () => {
       expect(approved).toBe(true);
     });
   });
+
+  it("PILOT-SHADOW-009: displays SHADOW EVALUATED and NO-OP badges and hides approval/undo controls for OIDC auditor", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: "oidc-sub-1",
+            tenant_id: "t1",
+            role: "auditor",
+            mfa_verified: false,
+            auth_method: "oidc",
+            subject: "partner.observer@acme.test",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/v1/change-proposals")) {
+        return new Response(
+          JSON.stringify({
+            proposals: [
+              {
+                id: "p-shadow-1",
+                tenant_id: "t1",
+                environment_id: "e-shadow",
+                agent_id: "a1",
+                action_name: "customer.set_support_tier",
+                action_version: 1,
+                policy_version: 1,
+                mode: "shadow",
+                status: "PROPOSED",
+                terminal_reason: null,
+                decision_source: "policy",
+                reconciliation_required: false,
+                parameters: { customer_id: "cus_101", support_tier: "priority" },
+                request_digest: "rd-s1",
+                preview_digest: "pd-s1",
+                target_set_digest: "tsd-s1",
+                reason: "Shadow observation",
+                revision: 1,
+                expires_at: "2026-12-26T10:00:00Z",
+                undo_expires_at: null,
+                created_at: "2026-12-26T09:00:00Z",
+                updated_at: "2026-12-26T09:00:00Z",
+              },
+              {
+                id: "p-noop-1",
+                tenant_id: "t1",
+                environment_id: "e-shadow",
+                agent_id: "a1",
+                action_name: "customer.set_support_tier",
+                action_version: 1,
+                policy_version: 1,
+                mode: "live",
+                status: "REJECTED",
+                terminal_reason: "no_op",
+                decision_source: "policy",
+                reconciliation_required: false,
+                parameters: { customer_id: "cus_102", support_tier: "priority" },
+                request_digest: "rd-n1",
+                preview_digest: "pd-n1",
+                target_set_digest: "tsd-n1",
+                reason: "Already priority",
+                revision: 1,
+                expires_at: "2026-12-26T10:00:00Z",
+                undo_expires_at: null,
+                created_at: "2026-12-26T09:01:00Z",
+                updated_at: "2026-12-26T09:01:00Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/actions"]} />);
+    await waitFor(() => {
+      expect(screen.getByText("SHADOW-ONLY OBSERVER")).toBeTruthy();
+      expect(screen.getByText("SHADOW EVALUATED (No Write)")).toBeTruthy();
+      expect(screen.getByText("NO-OP (Unchanged)")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: /Request Undo/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Approve Proposal/i })).toBeNull();
+  });
 });

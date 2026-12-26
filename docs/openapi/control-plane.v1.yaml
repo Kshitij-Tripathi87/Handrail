@@ -1,0 +1,368 @@
+openapi: 3.1.0
+info:
+  title: Handrail Control Plane API
+  version: 1.0.0
+  description: >
+    Controlled execution plane API for Handrail. Supports the 30-day shadow-only
+    partner pilot (zero customer-target mutations, OIDC read-only observer access)
+    and isolated synthetic local-dev demonstrations.
+servers:
+  - url: https://control-plane.example.com
+    description: Customer-approved HTTPS Control Plane endpoint
+  - url: http://localhost:3000
+    description: Isolated local-dev synthetic demonstration only
+components:
+  securitySchemes:
+    AgentBearerAuth:
+      type: http
+      scheme: bearer
+      description: Scoped revocable machine token (hr_ag_<kid>_<secret>) hashed at rest.
+    EdgeBearerAuth:
+      type: http
+      scheme: bearer
+      description: Unique per-edge scoped token over outbound-only HTTPS.
+    HumanSessionCookie:
+      type: apiKey
+      in: cookie
+      name: handrail_cp_session
+      description: Signed HTTP-only OIDC observer session cookie (30-min TTL).
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_REQUEST
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - ACTION_NOT_ALLOWED
+                - POLICY_DENY
+                - SEPARATION_OF_DUTIES
+                - UNDO_NOT_ALLOWED
+                - NOT_FOUND
+                - IDEMPOTENCY_CONFLICT
+                - STATE_CONFLICT
+                - DIGEST_MISMATCH
+                - PROPOSAL_EXPIRED
+                - UNKNOWN_FIELD
+                - TYPE_MISMATCH
+                - ZERO_MATCH
+                - ROW_LIMIT_EXCEEDED
+                - AMBIGUOUS_TARGET
+                - SELECTOR_NOT_LOCKS_SAFE
+                - RATE_LIMITED
+                - KILL_SWITCH_ACTIVE
+                - EDGE_UNAVAILABLE
+                - POLICY_UNAVAILABLE
+                - INTERNAL_ERROR
+            message: { type: string }
+            request_id: { type: string }
+    ProposalState:
+      type: string
+      enum:
+        - PROPOSED
+        - PENDING_REVIEW
+        - APPROVED
+        - APPLYING
+        - APPLIED
+        - STALE
+        - FAILED
+        - REJECTED
+        - EXPIRED
+        - UNDO_PENDING
+        - UNDONE
+        - UNDO_BLOCKED
+    CreateChangeProposalRequest:
+      type: object
+      additionalProperties: false
+      required: [action_name, environment, parameters]
+      properties:
+        action_name: { type: string, minLength: 1, maxLength: 128, example: customer.set_support_tier }
+        action_version: { type: integer, minimum: 1, example: 1 }
+        environment: { type: string, minLength: 1, maxLength: 64, example: pilot-shadow }
+        parameters:
+          type: object
+          additionalProperties: true
+          example: { customer_id: cus_101, support_tier: priority }
+        reason: { type: string, maxLength: 2000 }
+        mode: { type: string, enum: [shadow, live], default: shadow }
+    CreateChangeProposalResponse:
+      type: object
+      required: [proposal_id, status, request_digest, duplicate]
+      properties:
+        proposal_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/ProposalState" }
+        request_digest: { type: string }
+        duplicate: { type: boolean }
+paths:
+  /health:
+    get:
+      summary: Service liveness check
+      responses:
+        "200":
+          description: Control Plane healthy
+  /metrics:
+    get:
+      summary: Prometheus text telemetry (12 core metrics, redacted labels)
+      responses:
+        "200":
+          description: Prometheus exposition text
+  /auth/config:
+    get:
+      summary: Discover enabled human authentication modes
+      responses:
+        "200":
+          description: Auth mode flags (oidc_enabled, local_login_enabled, production_mode)
+  /auth/oidc/start:
+    get:
+      summary: Initiate OIDC Authorization Code + PKCE (S256) login
+      responses:
+        "302":
+          description: Redirect to configured OIDC issuer authorization endpoint
+  /auth/oidc/callback:
+    get:
+      summary: Complete OIDC callback, verify JWKS/iss/aud/nonce/exp, issue bounded auditor session
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema: { type: string }
+        - name: state
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Session established (JSON clients)
+        "302":
+          description: Session established and redirected to /
+        "401":
+          description: Invalid state, nonce, issuer, audience, expiry, or signature
+  /auth/me:
+    get:
+      summary: Read authenticated human principal and server-mapped role
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Authenticated principal }
+        "401": { description: Unauthenticated }
+  /auth/logout:
+    post:
+      summary: Clear human session cookie
+      responses:
+        "200": { description: Logged out }
+  /auth/csrf:
+    get:
+      summary: Issue CSRF token for state-changing cookie-authenticated requests
+      responses:
+        "200": { description: CSRF token }
+  /v1/allowed-actions:
+    get:
+      summary: List registered actions permitted for the authenticated agent in an environment
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: environment
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Allowed actions }
+        "401": { description: Unauthenticated }
+  /v1/change-proposals:
+    post:
+      summary: Submit an idempotent change proposal (HTTP 202 accepted; never implies applied)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateChangeProposalRequest" }
+      responses:
+        "200":
+          description: Idempotent duplicate replay returning existing proposal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateChangeProposalResponse" }
+        "202":
+          description: Accepted for Edge preview and deterministic policy evaluation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateChangeProposalResponse" }
+        "403":
+          description: Forbidden (action not allowed or mode=live sent to shadow-only environment)
+        "409":
+          description: Idempotency key reused with changed canonical payload
+        "422":
+          description: Unknown field, type mismatch, or ambiguous target
+    get:
+      summary: List change proposals scoped to authenticated human tenant
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/ProposalState" }
+      responses:
+        "200": { description: Proposal list }
+  /v1/change-proposals/{id}:
+    get:
+      summary: Fetch scoped proposal, redacted preview snapshot, and latest approval
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Proposal detail }
+        "404": { description: Not found (including cross-tenant requests) }
+  /v1/change-proposals/{id}/events:
+    get:
+      summary: Read ordered hash-chained audit events for a proposal
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Ordered event timeline }
+  /v1/change-proposals/{id}/approve:
+    post:
+      summary: Approve exact preview digest and policy version (disabled in production shadow pilot)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Approved }
+        "403": { description: Forbidden or shadow-only environment }
+        "503": { description: Disabled in production shadow pilot }
+  /v1/change-proposals/{id}/reject:
+    post:
+      summary: Reject pending proposal (disabled in production shadow pilot)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Rejected }
+  /v1/change-proposals/{id}/apply:
+    post:
+      summary: Request bounded execution after verified server approval (disabled in shadow-only environments)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "202": { description: Queued for Edge APPLY }
+        "403": { description: Forbidden or shadow-only environment }
+  /v1/change-proposals/{id}/undo:
+    post:
+      summary: Request conditional compensation (synthetic demo only in 7-day pilot)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "202": { description: Queued for Edge UNDO }
+  /v1/change-proposals/{id}/cancel:
+    post:
+      summary: Cancel pre-dispatch proposal
+      security:
+        - AgentBearerAuth: []
+        - HumanSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Cancelled }
+  /v1/change-proposals/{id}/reconcile:
+    post:
+      summary: Operator reconciliation from verified target evidence
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Reconciled }
+  /v1/environments:
+    get:
+      summary: List environments, shadow/write mode, active policy version, and kill switch state
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Environment list }
+  /v1/agents:
+    get:
+      summary: List registered agent identities (token hashes omitted)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Agent list }
+  /v1/audit/exports:
+    get:
+      summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: format
+          in: query
+          required: false
+          schema: { type: string, enum: [jsonl, csv], default: jsonl }
+      responses:
+        "200": { description: Export payload }
+  /edge/v1/keys:
+    get:
+      summary: Fetch Ed25519 verification public keys by kid
+      security: [{ EdgeBearerAuth: [] }]
+      responses:
+        "200": { description: Key map }
+  /edge/v1/policy-bundles/current:
+    post:
+      summary: Fetch signed policy and action registry bundle for edge environment
+      security: [{ EdgeBearerAuth: [] }]
+      responses:
+        "200": { description: SignedPolicyBundle }
+  /edge/v1/heartbeat:
+    post:
+      summary: Report edge liveness and retrieve kill-switch and agent revocation list
+      security: [{ EdgeBearerAuth: [] }]
+      responses:
+        "200": { description: Heartbeat acknowledgment }
+  /edge/v1/work/claim:
+    post:
+      summary: Claim one signed Edge task assignment (PREVIEW only in shadow environments)
+      security: [{ EdgeBearerAuth: [] }]
+      responses:
+        "200": { description: Signed EdgeTaskAssignment }
+        "204": { description: No pending work }
+  /edge/v1/work/complete:
+    post:
+      summary: Report signed-task completion with redacted preview or verified receipt
+      security: [{ EdgeBearerAuth: [] }]
+      responses:
+        "200": { description: Completion recorded }

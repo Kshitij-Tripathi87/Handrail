@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { HandrailError } from "@handrail/contracts";
 
 const TOKEN_PREFIX = "hr_ag_";
@@ -42,21 +43,44 @@ export function verifyTokenHash(raw: string, expectedHashHex: string): boolean {
 const INSECURE_DEFAULTS = new Set([
   "dev-secret-change-in-prod",
   "dev-csrf-change-in-prod",
+  "local-dev-cookie-secret-do-not-use-in-prod",
+  "local-dev-csrf-secret-do-not-use-in-prod",
   "test-cookie-secret-do-not-use-in-prod",
   "test-csrf-secret-do-not-use-in-prod",
   "changeme",
   "secret",
 ]);
 
+export function resolveSecretValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const filePath = env[`${key}_FILE`];
+  if (filePath && filePath.trim().length > 0) {
+    const raw = readFileSync(filePath.trim(), "utf8").trim();
+    if (raw.length > 0) return raw;
+  }
+  const direct = env[key];
+  return direct && direct.trim().length > 0 ? direct.trim() : undefined;
+}
+
 /**
- * INV-5: Production deployments fail fast at startup if required secrets are missing or match dev defaults.
+ * INV-5: Production deployments fail fast at startup if required secrets or
+ * durable PostgreSQL config are missing, use SQLite, or match dev defaults.
  */
 export function assertProductionSecretsSafe(env: NodeJS.ProcessEnv): void {
   if (env.NODE_ENV !== "production") return;
+  if (env.HANDRAIL_CP_SQLITE_PATH && env.HANDRAIL_CP_SQLITE_PATH.trim().length > 0) {
+    throw new Error("Startup aborted (INV-5): HANDRAIL_CP_SQLITE_PATH is forbidden in NODE_ENV=production; configure PostgreSQL DATABASE_URL");
+  }
+  const dbUrl = resolveSecretValue(env, "DATABASE_URL");
+  if (!dbUrl || !/^postgres(?:ql)?:\/\//i.test(dbUrl)) {
+    throw new Error("Startup aborted (INV-5): PostgreSQL DATABASE_URL (or DATABASE_URL_FILE) is required in NODE_ENV=production");
+  }
+  if (/handrail_cp_dev_only|@localhost:5432\/handrail$/i.test(dbUrl)) {
+    throw new Error("Startup aborted (INV-5): insecure development DATABASE_URL is forbidden in NODE_ENV=production");
+  }
   const required = ["COOKIE_SECRET", "CSRF_SECRET", "HANDRAIL_SIGNING_PRIVATE_KEY", "HANDRAIL_SIGNING_PUBLIC_KEY"];
   for (const key of required) {
-    const val = env[key];
-    if (!val || val.trim().length < 16 || INSECURE_DEFAULTS.has(val.trim())) {
+    const val = resolveSecretValue(env, key);
+    if (!val || val.length < 16 || INSECURE_DEFAULTS.has(val) || /do-not-use-in-prod/i.test(val)) {
       throw new Error(`Startup aborted (INV-5): insecure or missing ${key} in NODE_ENV=production`);
     }
   }

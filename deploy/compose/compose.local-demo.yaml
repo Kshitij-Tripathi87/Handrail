@@ -1,0 +1,126 @@
+# =============================================================================
+# Handrail Isolated Local Synthetic Demo Stack (NOT FOR PARTNER DATA)
+# =============================================================================
+# Uses disposable synthetic databases and clearly marked development secrets.
+# =============================================================================
+
+services:
+  cp-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: handrail_cp
+      POSTGRES_PASSWORD: handrail_cp_dev_only
+      POSTGRES_DB: handrail_control_plane
+    volumes:
+      - ../../db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - control-plane-net
+
+  target-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: handrail_target
+      POSTGRES_PASSWORD: handrail_target_dev_only
+      POSTGRES_DB: crm_target
+    volumes:
+      - ../../db/target/002_customers_pg.sql:/docker-entrypoint-initdb.d/002_customers_pg.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U handrail_target -d crm_target"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - customer-private-net
+
+  target-mysql:
+    image: mysql:8.4
+    profiles: ["mysql-fixture"]
+    environment:
+      MYSQL_USER: handrail_target
+      MYSQL_PASSWORD: handrail_target_dev_only
+      MYSQL_ROOT_PASSWORD: handrail_root_dev_only
+      MYSQL_DATABASE: crm_target
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u handrail_target -phandrail_target_dev_only"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - customer-private-net
+
+  control-plane-api:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.control-plane
+    depends_on:
+      cp-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      DATABASE_URL: postgres://handrail_cp:handrail_cp_dev_only@cp-postgres:5432/handrail_control_plane
+      COOKIE_SECRET: local-dev-cookie-secret-do-not-use-in-prod
+      CSRF_SECRET: local-dev-csrf-secret-do-not-use-in-prod
+      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:-edge-local-dev-token}
+      HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:-00000000-0000-4000-8000-000000000002}
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - control-plane-net
+
+  control-plane-web:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.web
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - control-plane-net
+
+  edge-gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.edge
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+      target-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      HANDRAIL_DEPLOYMENT_MODE: local-dev
+      HANDRAIL_EDGE_SHADOW_ONLY: ${HANDRAIL_EDGE_SHADOW_ONLY:-false}
+      HANDRAIL_CONTROL_PLANE_URL: http://control-plane-api:3000
+      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:-edge-local-dev-token}
+      HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:-00000000-0000-4000-8000-000000000003}
+      HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:-00000000-0000-4000-8000-000000000002}
+      HANDRAIL_ENVIRONMENT_NAME: ${HANDRAIL_ENVIRONMENT_NAME:-staging}
+      HANDRAIL_DB_ENGINE: postgres
+      HANDRAIL_DB_URL: postgres://handrail_target:handrail_target_dev_only@target-postgres:5432/crm_target
+      HANDRAIL_EDGE_LOCAL_DB: /var/lib/handrail-edge/edge-local.sqlite
+      HANDRAIL_PREIMAGE_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    volumes:
+      - demo_edge_local:/var/lib/handrail-edge
+    networks:
+      - control-plane-net
+      - customer-private-net
+
+volumes:
+  demo_edge_local:
+
+networks:
+  control-plane-net:
+    driver: bridge
+  customer-private-net:
+    driver: bridge
+    internal: true

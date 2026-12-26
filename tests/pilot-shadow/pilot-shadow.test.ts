@@ -1,0 +1,475 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { createHash, generateKeyPairSync, randomUUID, sign as cryptoSign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML, parseYamlDocument } from "@handrail/action-contracts";
+import { CanonicalErrorCode } from "@handrail/contracts";
+import { buildControlPlaneApp, type OidcConfig } from "@handrail/control-plane-api";
+import { compileActionPlan, createSqliteAdapter } from "@handrail/db-adapters";
+import { EdgeGateway, EdgeLocalStore } from "@handrail/edge-gateway-core";
+import { generateAgentToken } from "@handrail/proposal-domain";
+import { createFullPilotHarness, createInjectEdgeClient, type FullPilotHarness } from "../support/integration-harness.js";
+
+const ROOT = resolve(import.meta.dirname, "../..");
+
+function signJwt(
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"],
+  alg: "RS256" | "EdDSA"
+): string {
+  const h = Buffer.from(JSON.stringify(header), "utf8").toString("base64url");
+  const p = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const input = Buffer.from(`${h}.${p}`, "utf8");
+  const sig = alg === "EdDSA" ? cryptoSign(null, input, privateKey) : cryptoSign("sha256", input, privateKey);
+  return `${h}.${p}.${sig.toString("base64url")}`;
+}
+
+function extractCookieHeader(setCookie: string | string[] | undefined): string {
+  if (!setCookie) return "";
+  const list = Array.isArray(setCookie) ? setCookie : [setCookie];
+  return list.map((c) => c.split(";")[0]).join("; ");
+}
+
+describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
+  let h: FullPilotHarness | null = null;
+  let extraEdgeStore: EdgeLocalStore | null = null;
+
+  afterEach(async () => {
+    extraEdgeStore?.close();
+    extraEdgeStore = null;
+    if (h) {
+      await h.cleanup();
+      h = null;
+    }
+  });
+
+  it("PILOT-SHADOW-001 & 003: shadow-only environment blocks mode=live, prevents APPLY outbox, and fetches zero PII columns", async () => {
+    h = await createFullPilotHarness("pilot-shadow-001");
+    const shadowEnvId = randomUUID();
+    const shadowEdgeId = randomUUID();
+    const shadowAgentId = randomUUID();
+    const shadowTok = generateAgentToken("sh1");
+    const nowIso = h.clock.nowIso();
+
+    // Provision a write_enabled = 0 partner shadow environment
+    h.cpDb
+      .prepare(
+        `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, kill_switch_reason, updated_at)
+         VALUES (?, ?, 'pilot-shadow', 0, 0, NULL, ?)`
+      )
+      .run(shadowEnvId, h.tenantAId, nowIso);
+
+    h.cpDb
+      .prepare(
+        `INSERT INTO agent_clients (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_at)
+         VALUES (?, ?, ?, 'partner-shadow-agent', ?, ?, 'handrail-api', ?, '2026-12-31T00:00:00.000Z', NULL, ?)`
+      )
+      .run(
+        shadowAgentId,
+        h.tenantAId,
+        shadowEnvId,
+        shadowTok.keyId,
+        shadowTok.tokenHash,
+        JSON.stringify(["read", "propose", "apply", "action:customer.set_support_tier"]),
+        nowIso
+      );
+
+    // Seed active policy for pilot-shadow
+    const policyAdmin = await h.loginAndCsrf("policy_admin");
+    const pubRes = await h.app.inject({
+      method: "POST",
+      url: `/v1/policies/${shadowEnvId}/publish`,
+      headers: { cookie: policyAdmin.cookieHeader, "x-csrf-token": policyAdmin.csrfToken },
+      payload: {
+        schema_version: 1,
+        policy_id: "pol-shadow",
+        version: 1,
+        environment: "pilot-shadow",
+        valid_until: "2027-01-31T00:00:00.000Z",
+        default_decision: "deny",
+        rules: [
+          {
+            action: "customer.set_support_tier",
+            decision: "require_approval",
+            approver_role: "reviewer",
+            approval_ttl_seconds: 900,
+          },
+        ],
+      },
+    });
+    expect(pubRes.statusCode).toBe(200);
+
+    // 1. Agent attempting mode=live in a shadow-only environment is rejected (403 FORBIDDEN)
+    const liveEscalation = await h.app.inject({
+      method: "POST",
+      url: "/v1/change-proposals",
+      headers: { authorization: `Bearer ${shadowTok.token}`, "idempotency-key": "k-shadow-escalate" },
+      payload: {
+        action_name: "customer.set_support_tier",
+        environment: "pilot-shadow",
+        parameters: { customer_id: "cus_101", support_tier: "priority" },
+        reason: "Attempt escalation to live",
+        mode: "live",
+      },
+    });
+    expect(liveEscalation.statusCode).toBe(403);
+    expect(liveEscalation.json().error.code).toBe("FORBIDDEN");
+
+    // 2. Agent submits valid mode=shadow proposal
+    const shadowPropose = await h.app.inject({
+      method: "POST",
+      url: "/v1/change-proposals",
+      headers: { authorization: `Bearer ${shadowTok.token}`, "idempotency-key": "k-shadow-ok" },
+      payload: {
+        action_name: "customer.set_support_tier",
+        environment: "pilot-shadow",
+        parameters: { customer_id: "cus_101", support_tier: "priority" },
+        reason: "Partner shadow observation",
+        mode: "shadow",
+      },
+    });
+    expect(shadowPropose.statusCode).toBe(202);
+    const { proposal_id } = shadowPropose.json() as { proposal_id: string };
+
+    // 3. Spin up shadowOnly=true Edge wired to pilot-shadow
+    const shadowEdgeToken = "edge-shadow-test-token";
+    const cpShadowApp = await buildControlPlaneApp({
+      store: h.store,
+      service: h.service,
+      cookieSecret: "test-cookie-secret-do-not-use-in-prod",
+      csrfSecret: "test-csrf-secret-do-not-use-in-prod",
+      edgeTokensByToken: {
+        [shadowEdgeToken]: { edgeId: shadowEdgeId, tenantId: h.tenantAId, environmentId: shadowEnvId },
+      },
+    });
+    extraEdgeStore = new EdgeLocalStore(":memory:");
+    const harness = h;
+    const shadowEdge = new EdgeGateway({
+      config: {
+        edgeId: shadowEdgeId,
+        tenantId: harness.tenantAId,
+        environmentId: shadowEnvId,
+        environmentName: "pilot-shadow",
+        shadowOnly: true,
+        policyBundleMaxAgeSeconds: 300,
+        preimageKeyId: harness.preimageKeyId,
+        preimageKeysById: harness.preimageKeysById,
+      },
+      client: createInjectEdgeClient(() => cpShadowApp, shadowEdgeToken, harness.tenantAId, shadowEnvId),
+      adapters: { crm_primary: createSqliteAdapter(harness.targetHandle.db) },
+      localStore: extraEdgeStore,
+      now: () => harness.clock.nowDate(),
+    });
+    await shadowEdge.refreshBundle();
+    expect(await shadowEdge.pollOnce()).toBe(true);
+    await cpShadowApp.close();
+
+    // 4. Verify proposal stayed PROPOSED, ZERO APPLY tasks exist, target row unchanged, and zero PII read
+    const detail = (
+      await h.app.inject({
+        method: "GET",
+        url: `/v1/change-proposals/${proposal_id}`,
+        headers: { authorization: `Bearer ${shadowTok.token}` },
+      })
+    ).json();
+    expect(detail.proposal.status).toBe("PROPOSED");
+    expect(detail.proposal.mode).toBe("shadow");
+    expect(detail.snapshot.row_count).toBe(1);
+
+    const applyTasks = h.cpDb
+      .prepare(`SELECT * FROM outbox_events WHERE proposal_id = ? AND task_type != 'PREVIEW'`)
+      .all(proposal_id);
+    expect(applyTasks).toHaveLength(0);
+
+    const row = h.queryTarget("SELECT support_tier, version FROM customers WHERE customer_id = 'cus_101'")[0];
+    expect(row).toEqual({ support_tier: "standard", version: 1 });
+
+    // Apply endpoint blocked on shadow-only environment
+    const applyAttempt = await h.app.inject({
+      method: "POST",
+      url: `/v1/change-proposals/${proposal_id}/apply`,
+      headers: { authorization: `Bearer ${shadowTok.token}` },
+    });
+    expect(applyAttempt.statusCode).toBe(403);
+
+    // PILOT-SHADOW-003: verify ActionRegistry compiled SQL read set excludes PII
+    const reg = new ActionRegistry();
+    const def = reg.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
+    const plan = compileActionPlan(def, { customer_id: "cus_101", support_tier: "priority" }, reg);
+    expect(plan.readColumns).toEqual(["customer_id", "support_tier", "updated_at", "version"]);
+    for (const piiCol of ["email", "phone", "payment_reference"]) {
+      expect(plan.readColumns).not.toContain(piiCol);
+    }
+  });
+
+  it("PILOT-SHADOW-004: NO_OP disposition never enters PENDING_REVIEW or queues APPLY", async () => {
+    h = await createFullPilotHarness("pilot-shadow-004");
+    const agentHeader = { authorization: `Bearer ${h.agentToken}` };
+
+    // cus_101 is seeded with support_tier='standard' -> proposing 'standard' is NO_OP!
+    const proposeRes = await h.app.inject({
+      method: "POST",
+      url: "/v1/change-proposals",
+      headers: { ...agentHeader, "idempotency-key": "k-noop-live" },
+      payload: {
+        action_name: "customer.set_support_tier",
+        environment: "staging",
+        parameters: { customer_id: "cus_101", support_tier: "standard" },
+        reason: "Already standard tier",
+        mode: "live",
+      },
+    });
+    expect(proposeRes.statusCode).toBe(202);
+    const { proposal_id } = proposeRes.json() as { proposal_id: string };
+    await h.edge.pollOnce();
+
+    const detail = (
+      await h.app.inject({ method: "GET", url: `/v1/change-proposals/${proposal_id}`, headers: agentHeader })
+    ).json();
+    expect(detail.proposal.status).toBe("REJECTED");
+    expect(detail.proposal.terminal_reason).toBe("no_op");
+
+    const events = (
+      await h.app.inject({ method: "GET", url: `/v1/change-proposals/${proposal_id}/events`, headers: agentHeader })
+    ).json();
+    expect(events.events.some((e: { event_type: string }) => e.event_type === "proposal.no_op_recorded")).toBe(true);
+
+    const applyTasks = h.cpDb
+      .prepare(`SELECT * FROM outbox_events WHERE proposal_id = ? AND task_type != 'PREVIEW'`)
+      .all(proposal_id);
+    expect(applyTasks).toHaveLength(0);
+  });
+
+  it("PILOT-SHADOW-005: OIDC PKCE + JWKS authenticates read-only auditor in production and blocks local login and approvals", async () => {
+    h = await createFullPilotHarness("pilot-shadow-005");
+    const harness = h;
+    const idpKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const publicJwk = {
+      ...(idpKeys.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+      kid: "idp-rsa-1",
+      use: "sig",
+      alg: "RS256",
+    };
+
+    const issuer = "https://idp.partner.test";
+    const clientId = "handrail-pilot-console";
+    const redirectUri = "https://handrail.partner.test/auth/oidc/callback";
+    let capturedNonce = "";
+    let capturedCodeChallenge = "";
+    let tokenOverrides: Record<string, unknown> = {};
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === `${issuer}/.well-known/openid-configuration`) {
+        return new Response(
+          JSON.stringify({
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            jwks_uri: `${issuer}/jwks`,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === `${issuer}/jwks`) {
+        return new Response(JSON.stringify({ keys: [publicJwk] }), { status: 200 });
+      }
+      if (url === `${issuer}/token`) {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        const verifier = params.get("code_verifier") ?? "";
+        const computedChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+        if (computedChallenge !== capturedCodeChallenge) {
+          return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+        }
+        const nowSec = Math.floor(harness.clock.nowMs() / 1000);
+        const idToken = signJwt(
+          { alg: "RS256", typ: "JWT", kid: "idp-rsa-1" },
+          {
+            iss: issuer,
+            sub: "partner.observer@acme.test",
+            aud: clientId,
+            nonce: capturedNonce,
+            iat: nowSec,
+            exp: nowSec + 300,
+            groups: ["handrail-pilot-observers"],
+            ...tokenOverrides,
+          },
+          idpKeys.privateKey,
+          "RS256"
+        );
+        return new Response(JSON.stringify({ id_token: idToken }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const oidcConfig: OidcConfig = {
+      issuer,
+      clientId,
+      redirectUri,
+      tenantId: h.tenantAId,
+      allowedAuditorGroups: ["handrail-pilot-observers"],
+      allowProductionApprovals: false,
+      fetchFn: mockFetch,
+      now: () => harness.clock.nowMs(),
+    };
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const prodApp = await buildControlPlaneApp({
+      store: h.store,
+      service: h.service,
+      cookieSecret: "prod-cookie-secret-99887766554433221100",
+      csrfSecret: "prod-csrf-secret-11223344556677889900",
+      oidc: oidcConfig,
+    });
+
+    try {
+      // Auth config advertises OIDC enabled and local login disabled
+      const cfgRes = await prodApp.inject({ method: "GET", url: "/auth/config" });
+      expect(cfgRes.statusCode).toBe(200);
+      expect(cfgRes.json()).toEqual({
+        oidc_enabled: true,
+        local_login_enabled: false,
+        production_mode: true,
+        production_approvals_enabled: false,
+      });
+
+      // Local password login remains blocked in production
+      const localLogin = await prodApp.inject({
+        method: "POST",
+        url: "/auth/login",
+        payload: { tenant_id: h.tenantAId, username: "reviewer", password: "correct-horse-battery" },
+      });
+      expect(localLogin.statusCode).toBe(503);
+
+      // Step 1: OIDC start sets PKCE cookie and redirects to IdP
+      const startRes = await prodApp.inject({ method: "GET", url: "/auth/oidc/start" });
+      expect(startRes.statusCode).toBe(302);
+      const authUrl = new URL(startRes.headers.location as string);
+      const txCookie = extractCookieHeader(startRes.headers["set-cookie"]);
+      const state = authUrl.searchParams.get("state")!;
+      capturedNonce = authUrl.searchParams.get("nonce")!;
+      capturedCodeChallenge = authUrl.searchParams.get("code_challenge")!;
+      expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+
+      // Negative test: wrong issuer fails with 401
+      tokenOverrides = { iss: "https://evil-idp.test" };
+      const badIss = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(badIss.statusCode).toBe(401);
+
+      // Negative test: wrong audience fails with 401
+      tokenOverrides = { aud: "other-client" };
+      const badAud = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(badAud.statusCode).toBe(401);
+
+      // Negative test: wrong nonce fails with 401
+      tokenOverrides = { nonce: "wrong-nonce" };
+      const badNonce = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(badNonce.statusCode).toBe(401);
+
+      // Negative test: expired ID token fails with 401
+      tokenOverrides = { exp: Math.floor(harness.clock.nowMs() / 1000) - 60 };
+      const expiredTok = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(expiredTok.statusCode).toBe(401);
+
+      // Positive test: valid OIDC token establishes read-only auditor session in production
+      tokenOverrides = {};
+      const okCallback = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=valid-code&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(okCallback.statusCode).toBe(200);
+      expect(okCallback.json().role).toBe("auditor");
+      const sessionCookie = extractCookieHeader(okCallback.headers["set-cookie"]);
+
+      // Auditor CAN read /auth/me, /v1/change-proposals, /v1/environments, /v1/audit/exports
+      const meRes = await prodApp.inject({ method: "GET", url: "/auth/me", headers: { cookie: sessionCookie } });
+      expect(meRes.statusCode).toBe(200);
+      expect(meRes.json().role).toBe("auditor");
+      expect(meRes.json().auth_method).toBe("oidc");
+
+      const listRes = await prodApp.inject({
+        method: "GET",
+        url: "/v1/change-proposals",
+        headers: { cookie: sessionCookie },
+      });
+      expect(listRes.statusCode).toBe(200);
+
+      const exportRes = await prodApp.inject({
+        method: "GET",
+        url: "/v1/audit/exports?format=jsonl",
+        headers: { cookie: sessionCookie },
+      });
+      expect(exportRes.statusCode).toBe(200);
+
+      // Auditor CANNOT approve or mutate anything in production (blocked by POLICY_UNAVAILABLE 503)
+      const csrfRes = await prodApp.inject({ method: "GET", url: "/auth/csrf", headers: { cookie: sessionCookie } });
+      const csrfCookie = extractCookieHeader(csrfRes.headers["set-cookie"]);
+      const combinedCookie = [sessionCookie, csrfCookie].filter(Boolean).join("; ");
+      const csrfToken = (csrfRes.json() as { csrfToken: string }).csrfToken;
+
+      const blockedApprove = await prodApp.inject({
+        method: "POST",
+        url: `/v1/change-proposals/${randomUUID()}/approve`,
+        headers: { cookie: combinedCookie, "x-csrf-token": csrfToken },
+        payload: { preview_digest: "d1", policy_version: 1 },
+      });
+      expect(blockedApprove.statusCode).toBe(503);
+      expect(blockedApprove.json().error.code).toBe("POLICY_UNAVAILABLE");
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      await prodApp.close();
+    }
+  });
+
+  it("OpenAPI 3.1 contract aligns with all canonical error codes and core pilot endpoints", () => {
+    const raw = readFileSync(resolve(ROOT, "docs/openapi/control-plane.v1.yaml"), "utf8");
+    const spec = parseYamlDocument(raw) as {
+      openapi: string;
+      paths: Record<string, unknown>;
+      components: { schemas: { ErrorResponse: { properties: { error: { properties: { code: { enum: string[] } } } } } } };
+    };
+    expect(spec.openapi).toBe("3.1.0");
+    for (const requiredPath of [
+      "/health",
+      "/metrics",
+      "/auth/config",
+      "/auth/oidc/start",
+      "/auth/oidc/callback",
+      "/auth/me",
+      "/v1/allowed-actions",
+      "/v1/change-proposals",
+      "/v1/change-proposals/{id}",
+      "/v1/change-proposals/{id}/events",
+      "/v1/environments",
+      "/v1/audit/exports",
+      "/edge/v1/work/claim",
+      "/edge/v1/work/complete",
+    ]) {
+      expect(spec.paths).toHaveProperty(requiredPath);
+    }
+
+    const documentedCodes = new Set(spec.components.schemas.ErrorResponse.properties.error.properties.code.enum);
+    for (const code of CanonicalErrorCode.options) {
+      expect(documentedCodes.has(code)).toBe(true);
+    }
+  });
+});

@@ -1,0 +1,113 @@
+# =============================================================================
+# Handrail Partner Pilot — Control Plane Bundle (Zero Target DB Access)
+# =============================================================================
+# Production-hardened single-tenant Control Plane bundle.
+# - NODE_ENV=production enforced
+# - Zero default secrets (all secrets must be injected explicitly)
+# - Zero target database credentials, drivers, or network paths
+# - Control Plane PostgreSQL has no published host ports
+# =============================================================================
+
+services:
+  cp-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CP_POSTGRES_USER:?Set CP_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${CP_POSTGRES_PASSWORD:?Set CP_POSTGRES_PASSWORD}
+      POSTGRES_DB: ${CP_POSTGRES_DB:-handrail_control_plane}
+    volumes:
+      - cp_postgres_data:/var/lib/postgresql/data
+      - ../../db/migrations/002_handbook_v1_schema.sql:/docker-entrypoint-initdb.d/002_handbook_v1_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_USER:?Set CP_POSTGRES_USER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - cp-internal-net
+
+  control-plane-api:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.control-plane
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      cp-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HANDRAIL_COOKIE_SECURE: "true"
+      DATABASE_URL: ${DATABASE_URL:?Set PostgreSQL DATABASE_URL}
+      COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET (min 32 random chars)}
+      CSRF_SECRET: ${CSRF_SECRET:?Set CSRF_SECRET (min 32 random chars)}
+      HANDRAIL_SIGNING_KID: ${HANDRAIL_SIGNING_KID:?Set HANDRAIL_SIGNING_KID}
+      HANDRAIL_SIGNING_PRIVATE_KEY_FILE: /run/secrets/cp_signing_private.pem
+      HANDRAIL_SIGNING_PUBLIC_KEY_FILE: /run/secrets/cp_signing_public.pem
+      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:?Set scoped HANDRAIL_EDGE_TOKEN}
+      HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:?Set provisioned HANDRAIL_EDGE_ID}
+      HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:?Set provisioned HANDRAIL_TENANT_ID}
+      HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:?Set provisioned HANDRAIL_ENVIRONMENT_ID}
+      HANDRAIL_OIDC_ISSUER: ${HANDRAIL_OIDC_ISSUER:?Set HTTPS HANDRAIL_OIDC_ISSUER}
+      HANDRAIL_OIDC_CLIENT_ID: ${HANDRAIL_OIDC_CLIENT_ID:?Set HANDRAIL_OIDC_CLIENT_ID}
+      HANDRAIL_OIDC_CLIENT_SECRET: ${HANDRAIL_OIDC_CLIENT_SECRET:-}
+      HANDRAIL_OIDC_REDIRECT_URI: ${HANDRAIL_OIDC_REDIRECT_URI:?Set HTTPS HANDRAIL_OIDC_REDIRECT_URI}
+      HANDRAIL_OIDC_ROLE_CLAIM: ${HANDRAIL_OIDC_ROLE_CLAIM:-groups}
+      HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: ${HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS:-}
+    secrets:
+      - cp_signing_private.pem
+      - cp_signing_public.pem
+    networks:
+      - cp-internal-net
+
+  control-plane-web:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.web
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    networks:
+      - cp-internal-net
+
+  reverse-proxy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      control-plane-web:
+        condition: service_healthy
+    environment:
+      HANDRAIL_PUBLIC_HOST: ${HANDRAIL_PUBLIC_HOST:?Set HTTPS HANDRAIL_PUBLIC_HOST}
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./Caddyfile.pilot:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - cp-internal-net
+
+secrets:
+  cp_signing_private.pem:
+    file: ${HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH:?Set path to Ed25519 private key PEM}
+  cp_signing_public.pem:
+    file: ${HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH:?Set path to Ed25519 public key PEM}
+
+volumes:
+  cp_postgres_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  cp-internal-net:
+    driver: bridge

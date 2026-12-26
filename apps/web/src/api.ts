@@ -15,12 +15,20 @@ export class ConsoleApiError extends Error {
   }
 }
 
+export interface AuthConfigInfo {
+  oidc_enabled: boolean;
+  local_login_enabled: boolean;
+  production_mode: boolean;
+  production_approvals_enabled: boolean;
+}
+
 export interface SessionInfo {
   authenticated: boolean;
   id: string;
   tenant_id: string;
   role: string;
   mfa_verified: boolean;
+  auth_method?: "local_dev" | "oidc";
   subject: string;
 }
 
@@ -83,6 +91,7 @@ export interface ProposalEventRow {
 export interface EnvironmentInfo {
   id: string;
   name: string;
+  mode?: "shadow_only" | "write_enabled";
   write_enabled: boolean;
   kill_switch_state: boolean;
   kill_switch_reason: string | null;
@@ -147,6 +156,7 @@ async function requestJson<T>(
 
 export const consoleApi = {
   health: () => requestJson<{ status: string; plane: string }>("GET", "/health"),
+  authConfig: () => requestJson<AuthConfigInfo>("GET", "/auth/config"),
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
   login: (tenantId: string, username: string, password: string) =>
     requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }),

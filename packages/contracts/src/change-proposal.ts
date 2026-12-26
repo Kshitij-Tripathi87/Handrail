@@ -38,6 +38,7 @@ export const TerminalReason = z.enum([
   "requester_cancelled",
   "admin_cancelled",
   "kill_switch_blocked",
+  "no_op",
 ]);
 export type TerminalReason = z.infer<typeof TerminalReason>;
 

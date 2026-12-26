@@ -14,15 +14,16 @@ describe("@handrail/db-adapters core unit checks", () => {
     expect(() => assertSafeIdentifier("1bad")).toThrowError(/Unsafe SQL identifier/);
   });
 
-  it("compiles an exact read set from selector, display, redacted, and writable columns", () => {
+  it("compiles a minimized read set with concurrency columns and excludes unnecessary PII redact columns (PILOT-SHADOW-003)", () => {
     const registry = new ActionRegistry();
     const def = registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
     const plan = compileActionPlan(def, { customer_id: "cus_101", support_tier: "priority" }, registry);
 
     expect(plan.table).toBe("customers");
-    expect(plan.readColumns).toEqual(["customer_id", "email", "payment_reference", "phone", "support_tier"]);
-    expect(plan.readColumns).toContain("customer_id");
-    expect(plan.readColumns).toContain("email");
+    expect(plan.readColumns).toEqual(["customer_id", "support_tier", "updated_at", "version"]);
+    expect(plan.readColumns).not.toContain("email");
+    expect(plan.readColumns).not.toContain("phone");
+    expect(plan.readColumns).not.toContain("payment_reference");
   });
 
   it("rejects an action definition that disables production human approval", () => {
