@@ -219,7 +219,8 @@ describe("real Chromium shadow observer console", () => {
       });
 
       const authConfigResponse = page.waitForResponse(
-        (response) => response.url().endsWith("/auth/config") && response.request().method() === "GET"
+        (response: { url(): string; request(): { method(): string } }) =>
+          response.url().endsWith("/auth/config") && response.request().method() === "GET"
       );
       await page.goto(`${baseUrl}/settings`);
       const authConfig = await authConfigResponse;
