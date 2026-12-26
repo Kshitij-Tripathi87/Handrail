@@ -827,7 +827,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       "INSERT INTO user_role_bindings (tenant_id, user_id, role_key, grant_source, expires_at) " +
       "VALUES ($1, $2, 'reviewer', 'provisioning', NULL), " +
       "($1, $2, 'policy_admin', 'provisioning', $3)",
-      [tenantA, userId, new Date(Date.now() - 60_000).toISOString()]
+      [tenantA, userId, new Date(clock.nowMs() - 60_000).toISOString()]
     );
 
     await store.linkFederatedIdentityToUser(tenantA, identityId, userId);
