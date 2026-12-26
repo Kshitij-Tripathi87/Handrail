@@ -717,7 +717,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       return opts.service.cancelProposal({ tenantId: agent.tenantId, id: agent.id, role: "agent" }, id);
     }
     await requireCsrf(req, reply);
-    const human = await requireHuman(req, { requireWriteAuthority: true });
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can cancel proposals as an administrator");
+    }
     return opts.service.cancelProposal({ tenantId: human.tenantId, id: human.id, role: "security_admin" }, id);
   });
 
@@ -737,7 +740,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/change-proposals/:id/reject",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       const res = await opts.service.rejectProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_rejected_total");
@@ -763,7 +766,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/change-proposals/:id/reconcile",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       return opts.service.reconcileProposal(human, id, req.body);
     }
@@ -814,7 +817,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+      }
       tenantId = human.tenantId;
     }
     const run = await opts.service.pauseAgentRun(tenantId, id);
@@ -882,8 +888,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       tenantId = agent.tenantId;
     } else {
       await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireWriteAuthority: true });
-      if (human.role !== "security_admin" && human.role !== "org_owner") {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
         throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
       }
       tenantId = human.tenantId;
@@ -919,7 +925,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/policies/:id/publish",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       return opts.service.publishPolicy(human, id, req.body);
     }
@@ -929,7 +935,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/environments/:id/kill-switch",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       const body = (req.body ?? {}) as { active?: boolean; reason?: string };
       if (typeof body.active !== "boolean") {
@@ -969,7 +975,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     "/v1/webhooks/subscriptions",
     { preHandler: app.csrfProtection },
     async (req) => {
-      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const body = (req.body ?? {}) as { url?: string; secret?: string };
       if (!body.url || !body.secret) {
         throw new HandrailError("INVALID_REQUEST", "url and secret are required");
@@ -1003,7 +1009,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   app.post("/v1/agents/:id/revoke", { preHandler: app.csrfProtection }, async (req) => {
-    const human = await requireHuman(req, { requireWriteAuthority: true });
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
     const { id } = req.params as { id: string };
     return opts.service.revokeAgent(human, id);
   });
