@@ -347,12 +347,17 @@ export class OidcClient {
         ? [rawGroups]
         : [];
 
-    if (!this.config.allowedAuditorGroups || this.config.allowedAuditorGroups.length === 0) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC observer group allowlist is not configured");
-    }
-    const allowed = groups.some((g) => this.config.allowedAuditorGroups!.includes(g));
-    if (!allowed) {
-      throw new HandrailError("FORBIDDEN", "OIDC principal is not a member of an authorized Handrail pilot group");
+    // In partner observer mode, require the explicit IdP group allowlist.
+    // Hosted organization mode uses the verified issuer+subject and active
+    // tenant membership/role bindings as its authorization boundary.
+    if (!this.config.allowOrganizationAdministration) {
+      if (!this.config.allowedAuditorGroups || this.config.allowedAuditorGroups.length === 0) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "OIDC observer group allowlist is not configured");
+      }
+      const allowed = groups.some((g) => this.config.allowedAuditorGroups!.includes(g));
+      if (!allowed) {
+        throw new HandrailError("FORBIDDEN", "OIDC principal is not a member of an authorized Handrail pilot group");
+      }
     }
 
     const amrList = Array.isArray(payload.amr)
