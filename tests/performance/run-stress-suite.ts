@@ -288,6 +288,7 @@ async function main(): Promise<void> {
   const tenantB = randomUUID();
   const envA = randomUUID();
   const envB = randomUUID();
+  const edgeId = randomUUID();
   const edgeToken = randomBytes(24).toString("hex");
   const preimageKey = randomBytes(32);
 
@@ -324,7 +325,24 @@ async function main(): Promise<void> {
     const runtimePw = randomBytes(18).toString("hex");
     await adminPool.query(readFileSync(resolve(ROOT, "db/migrations/002_handbook_v1_schema.sql"), "utf8"));
     await adminPool.query(readFileSync(resolve(ROOT, "db/migrations/003_backend_scale_rls_and_harness.sql"), "utf8"));
-    await adminPool.query(readFileSync(resolve(ROOT, "deploy/pilot/sql/002_handrail_cp_runtime.sql"), "utf8"));
+    await adminPool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'handrail_cp_runtime') THEN
+          CREATE ROLE handrail_cp_runtime LOGIN;
+        END IF;
+        ALTER ROLE handrail_cp_runtime
+          WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+        EXECUTE format('REVOKE ALL ON DATABASE %I FROM handrail_cp_runtime', current_database());
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO handrail_cp_runtime', current_database());
+        REVOKE ALL ON SCHEMA public FROM handrail_cp_runtime;
+        GRANT USAGE ON SCHEMA public TO handrail_cp_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO handrail_cp_runtime;
+      END
+      $$;
+    `);
     await adminPool.query(`ALTER ROLE handrail_cp_runtime WITH PASSWORD '${runtimePw}'`);
 
     const u = new URL(pgAdminUrl);
@@ -506,7 +524,7 @@ async function main(): Promise<void> {
   const pgListener = pgRuntimeUrl ? await startPostgresWakeupListener(pgRuntimeUrl, hub2) : null;
 
   const edgeTokensByToken = {
-    [edgeToken]: { edgeId: "stress-edge-pool", tenantId: tenantA, environmentId: envA },
+    [edgeToken]: { edgeId, tenantId: tenantA, environmentId: envA },
   };
   const cp1 = await buildControlPlaneApp({
     store,
@@ -547,7 +565,7 @@ async function main(): Promise<void> {
     edgeStores.push(ls);
     const gw = new EdgeGateway({
       config: {
-        edgeId: "stress-edge-pool",
+        edgeId,
         tenantId: tenantA,
         environmentId: envA,
         environmentName: "staging",

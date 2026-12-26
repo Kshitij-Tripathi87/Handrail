@@ -57,7 +57,6 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
   const envB = randomUUID();
   const agentAId = randomUUID();
   const agentBId = randomUUID();
-  const reviewerAId = randomUUID();
   const adminAId = randomUUID();
   let agentAToken = "";
   let agentBToken = "";
@@ -67,14 +66,30 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     adminPool = new Pool({ connectionString: ADMIN_URL, max: 5 });
     const runtimePassword = randomBytes(18).toString("hex");
 
-    // Apply migrations + runtime role bootstrap on admin connection
+    // Apply migrations + pure-SQL runtime role bootstrap on admin connection
     const mig002 = readFileSync(resolve(ROOT, "db/migrations/002_handbook_v1_schema.sql"), "utf8");
     const mig003 = readFileSync(resolve(ROOT, "db/migrations/003_backend_scale_rls_and_harness.sql"), "utf8");
-    const roleSql = readFileSync(resolve(ROOT, "deploy/pilot/sql/002_handrail_cp_runtime.sql"), "utf8");
 
     await adminPool.query(mig002);
     await adminPool.query(mig003);
-    await adminPool.query(roleSql);
+    await adminPool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'handrail_cp_runtime') THEN
+          CREATE ROLE handrail_cp_runtime LOGIN;
+        END IF;
+        ALTER ROLE handrail_cp_runtime
+          WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+        EXECUTE format('REVOKE ALL ON DATABASE %I FROM handrail_cp_runtime', current_database());
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO handrail_cp_runtime', current_database());
+        REVOKE ALL ON SCHEMA public FROM handrail_cp_runtime;
+        GRANT USAGE ON SCHEMA public TO handrail_cp_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO handrail_cp_runtime;
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO handrail_cp_runtime;
+      END
+      $$;
+    `);
     await adminPool.query(`ALTER ROLE handrail_cp_runtime WITH PASSWORD '${runtimePassword}'`);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
@@ -355,7 +370,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     const settled = await Promise.allSettled(
       Array.from({ length: 20 }, (_, i) =>
         service.approveProposal(
-          { id: `${reviewerAId}-${i}`, tenantId: tenantA, role: "reviewer", mfaVerified: true },
+          { id: randomUUID(), tenantId: tenantA, role: "reviewer", mfaVerified: true },
           proposal.id,
           { preview_digest: previewDigest, policy_version: 1, reason: `Reviewer ${i}` }
         )
