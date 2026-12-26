@@ -9,8 +9,6 @@ import {
   type AgentRunUsage,
   type EdgeTaskType,
   type ProposalState,
-  type FederatedIdentityMembershipRow,
-  type FederatedIdentityUpsertInput,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -474,12 +472,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
       const row = result.rows[0];
       if (!row) return null;
-      const activeRoles = Array.isArray(row.active_roles)
-        ? row.active_roles
-            .map((role: unknown) => RbacRole.safeParse(String(role)))
-            .filter((parsed: { success: boolean }) => parsed.success)
-            .map((parsed: { success: boolean; data?: unknown }) => parsed.data as FederatedIdentityMembershipRow["roles"][number])
-        : [];
+      const activeRoles = (Array.isArray(row.active_roles) ? row.active_roles : [])
+        .map((role: unknown) => RbacRole.safeParse(String(role)))
+        .flatMap((parsed) => (parsed.success ? [parsed.data] : []));
       return {
         user: {
           id: String(row.id),
