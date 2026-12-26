@@ -632,6 +632,7 @@ jobs:
             postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 sh -eu -c '
               psql "$SOURCE_DB_URL" -f /work/db/migrations/002_handbook_v1_schema.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/003_backend_scale_rls_and_harness.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/004_production_identity_membership.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
             '
