@@ -556,10 +556,10 @@ jobs:
           set -euo pipefail
           mkdir -p reports /tmp/handrail-tools
           TRIVY_VERSION=0.77.0
-          curl -fsSLo /tmp/handrail-tools/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo "/tmp/handrail-tools/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           curl -fsSLo /tmp/handrail-tools/trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
-          (cd /tmp/handrail-tools && grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt | sha256sum -c -)
-          tar -xzf /tmp/handrail-tools/trivy.tar.gz -C /tmp/handrail-tools trivy
+          (cd /tmp/handrail-tools && grep -E "  trivy_${TRIVY_VERSION}_Linux-64bit\.tar\.gz$" trivy_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/handrail-tools/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/handrail-tools trivy
           sudo install /tmp/handrail-tools/trivy /usr/local/bin/trivy
           SYFT_VERSION=1.58.0
           curl -fsSLo /tmp/handrail-tools/syft.tar.gz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"

@@ -59,7 +59,78 @@ describe("real Chromium shadow observer console", () => {
     let apiPort = 0;
     let authNonce = "";
     let authChallenge = "";
+    let idpAuthorizeChecked = false;
+    let issuer = "";
+    const clientId = "handrail-browser-e2e";
     const browserErrors: string[] = [];
+
+    const idpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && reqUrl.pathname === "/authorize") {
+        const responseType = reqUrl.searchParams.get("response_type");
+        const challengeMethod = reqUrl.searchParams.get("code_challenge_method");
+        const redirectUriParam = reqUrl.searchParams.get("redirect_uri");
+        if (responseType !== "code" || challengeMethod !== "S256" || !redirectUriParam) {
+          res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+          res.end("Invalid OIDC PKCE authorization request");
+          return;
+        }
+        authNonce = reqUrl.searchParams.get("nonce") ?? "";
+        authChallenge = reqUrl.searchParams.get("code_challenge") ?? "";
+        idpAuthorizeChecked = true;
+        const redirect = new URL(redirectUriParam);
+        redirect.searchParams.set("code", "browser-e2e-code");
+        redirect.searchParams.set("state", reqUrl.searchParams.get("state") ?? "");
+        const redirectHref = redirect.toString().replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(
+          `<!doctype html><html><body><main><h1>Partner identity provider test</h1><a id="continue" href="${redirectHref}">Continue sign in</a></main></body></html>`
+        );
+        return;
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/jwks") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ keys: [publicJwk] }));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.pathname === "/token") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+          const verifier = form.get("code_verifier") ?? "";
+          const computed = createHash("sha256").update(verifier, "ascii").digest("base64url");
+          if (form.get("code") !== "browser-e2e-code" || computed !== authChallenge || !authNonce) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid_grant" }));
+            return;
+          }
+          const now = Math.floor(harness.clock.nowMs() / 1000);
+          const idToken = signIdToken(
+            { alg: "RS256", typ: "JWT", kid: keyId },
+            {
+              iss: issuer,
+              sub: "browser-observer",
+              aud: clientId,
+              nonce: authNonce,
+              iat: now,
+              exp: now + 300,
+              groups: ["handrail-pilot-observers"],
+            },
+            idpKeys.privateKey
+          );
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id_token: idToken }));
+        });
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+    });
+
     const proxy = createServer((req: IncomingMessage, res: ServerResponse) => {
       const path = req.url ?? "/";
       if (path.startsWith("/auth/") || path.startsWith("/v1/") || path.startsWith("/edge/") || path === "/health") {
@@ -77,11 +148,6 @@ describe("real Chromium shadow observer console", () => {
             headers: { ...req.headers, host: `127.0.0.1:${apiPort}` },
           },
           (upstreamRes) => {
-            if (path === "/auth/oidc/start" && upstreamRes.headers.location) {
-              const authUrl = new URL(upstreamRes.headers.location);
-              authNonce = authUrl.searchParams.get("nonce") ?? "";
-              authChallenge = authUrl.searchParams.get("code_challenge") ?? "";
-            }
             res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
             upstreamRes.pipe(res);
           }
@@ -107,55 +173,21 @@ describe("real Chromium shadow observer console", () => {
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
       await new Promise<void>((resolveListen, reject) => {
+        idpServer.once("error", reject);
+        idpServer.listen(0, "127.0.0.1", () => resolveListen());
+      });
+      const idpAddress = idpServer.address();
+      if (!idpAddress || typeof idpAddress === "string") throw new Error("Could not resolve loopback IdP port");
+      issuer = `http://127.0.0.1:${idpAddress.port}`;
+
+      await new Promise<void>((resolveListen, reject) => {
         proxy.once("error", reject);
         proxy.listen(0, "127.0.0.1", () => resolveListen());
       });
       const proxyAddress = proxy.address();
       if (!proxyAddress || typeof proxyAddress === "string") throw new Error("Could not resolve browser proxy port");
       const baseUrl = `http://127.0.0.1:${proxyAddress.port}`;
-      const issuer = "https://idp.browser-e2e.test";
-      const clientId = "handrail-browser-e2e";
       const redirectUri = `${baseUrl}/auth/oidc/callback`;
-
-      const mockFetch: typeof fetch = async (input, init) => {
-        const url = String(input);
-        if (url === `${issuer}/jwks`) {
-          return new Response(JSON.stringify({ keys: [publicJwk] }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        if (url === `${issuer}/token`) {
-          const form = new URLSearchParams(String(init?.body ?? ""));
-          const verifier = form.get("code_verifier") ?? "";
-          const computed = createHash("sha256").update(verifier, "ascii").digest("base64url");
-          if (form.get("code") !== "browser-e2e-code" || computed !== authChallenge || !authNonce) {
-            return new Response(JSON.stringify({ error: "invalid_grant" }), {
-              status: 400,
-              headers: { "content-type": "application/json" },
-            });
-          }
-          const now = Math.floor(harness.clock.nowMs() / 1000);
-          const idToken = signIdToken(
-            { alg: "RS256", typ: "JWT", kid: keyId },
-            {
-              iss: issuer,
-              sub: "browser-observer",
-              aud: clientId,
-              nonce: authNonce,
-              iat: now,
-              exp: now + 300,
-              groups: ["handrail-pilot-observers"],
-            },
-            idpKeys.privateKey
-          );
-          return new Response(JSON.stringify({ id_token: idToken }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        return new Response("Not found", { status: 404 });
-      };
 
       const oidc: OidcConfig = {
         issuer,
@@ -168,7 +200,6 @@ describe("real Chromium shadow observer console", () => {
         allowedAuditorGroups: ["handrail-pilot-observers"],
         allowProductionApprovals: false,
         allowHttpIssuer: true,
-        fetchFn: mockFetch,
         now: () => harness.clock.nowMs(),
       };
 
@@ -203,20 +234,6 @@ describe("real Chromium shadow observer console", () => {
       browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       page.on("pageerror", (err: Error) => browserErrors.push(err.message));
-      await page.route(`${issuer}/authorize**`, async (route: { request(): { url(): string }; fulfill(options: { status: number; contentType: string; body: string }): Promise<void> }) => {
-        const authUrl = new URL(route.request().url());
-        expect(authUrl.searchParams.get("response_type")).toBe("code");
-        expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
-        const redirect = new URL(authUrl.searchParams.get("redirect_uri") ?? "");
-        redirect.searchParams.set("code", "browser-e2e-code");
-        redirect.searchParams.set("state", authUrl.searchParams.get("state") ?? "");
-        const redirectHref = redirect.toString().replaceAll("&", "&amp;").replaceAll('"', "&quot;");
-        await route.fulfill({
-          status: 200,
-          contentType: "text/html",
-          body: `<!doctype html><html><body><main><h1>Partner identity provider test</h1><a id="continue" href="${redirectHref}">Continue sign in</a></main></body></html>`,
-        });
-      });
 
       const authConfigResponse = page.waitForResponse(
         (response: { url(): string; request(): { method(): string } }) =>
@@ -232,6 +249,7 @@ describe("real Chromium shadow observer console", () => {
       await oidcLink.focus();
       await page.keyboard.press("Enter");
       await page.getByRole("link", { name: "Continue sign in" }).waitFor({ state: "visible" });
+      expect(idpAuthorizeChecked).toBe(true);
       await page.getByRole("link", { name: "Continue sign in" }).focus();
       await page.keyboard.press("Enter");
 
@@ -253,7 +271,10 @@ describe("real Chromium shadow observer console", () => {
     } finally {
       if (browser) await browser.close().catch(() => undefined);
       if (api) await api.close().catch(() => undefined);
+      proxy.closeAllConnections?.();
+      idpServer.closeAllConnections?.();
       await new Promise<void>((resolveClose) => proxy.close(() => resolveClose()));
+      await new Promise<void>((resolveClose) => idpServer.close(() => resolveClose()));
       await harness.cleanup();
       process.env.NODE_ENV = previousNodeEnv;
     }
