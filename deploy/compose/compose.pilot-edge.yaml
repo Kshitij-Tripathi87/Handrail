@@ -1,11 +1,11 @@
 # =============================================================================
 # Handrail Partner Pilot — Customer-Side Shadow-Only Edge Gateway Bundle
 # =============================================================================
-# Runs strictly inside the partner's private network:
-# - Outbound HTTPS ONLY to Control Plane (zero inbound published ports)
-# - HANDRAIL_EDGE_SHADOW_ONLY=true (refuses APPLY/UNDO locally)
-# - HANDRAIL_DB_URL uses dedicated PostgreSQL SELECT-only handrail_shadow_reader
-# - Zero default secrets; zero preimage key required in shadow-only mode
+# - Production runtime enforces shadow-only mode and PostgreSQL-only target.
+# - Outbound HTTPS to Control Plane; no inbound published ports.
+# - PostgreSQL TLS verifies the configured partner CA.
+# - Secrets are mounted as files under /run/secrets.
+# - Host firewall must restrict egress to CP HTTPS + approved PostgreSQL host.
 # =============================================================================
 
 services:
@@ -14,27 +14,43 @@ services:
       context: ../..
       dockerfile: deploy/compose/Dockerfile.edge
     restart: unless-stopped
+    init: true
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     environment:
       NODE_ENV: production
       HANDRAIL_EDGE_SHADOW_ONLY: "true"
       HANDRAIL_CONTROL_PLANE_URL: ${HANDRAIL_CONTROL_PLANE_URL:?Set HTTPS Control Plane URL}
-      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:?Set scoped per-edge token}
+      HANDRAIL_EDGE_TOKEN_FILE: /run/secrets/edge_token
       HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:?Set provisioned edge UUID}
       HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:?Set provisioned tenant UUID}
       HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:?Set provisioned environment UUID}
       HANDRAIL_ENVIRONMENT_NAME: ${HANDRAIL_ENVIRONMENT_NAME:-pilot-shadow}
       HANDRAIL_DB_ENGINE: postgres
       HANDRAIL_DB_CONNECTION_NAME: ${HANDRAIL_DB_CONNECTION_NAME:-crm_primary}
-      HANDRAIL_DB_URL: ${HANDRAIL_DB_URL:?Set read-only PostgreSQL DSN for handrail_shadow_reader}
+      HANDRAIL_DB_URL_FILE: /run/secrets/partner_target_db_url
+      HANDRAIL_DB_CA_FILE: /run/secrets/partner_pg_ca.pem
       HANDRAIL_EDGE_LOCAL_DB: /var/lib/handrail-edge/edge-local.sqlite
-      HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS: ${HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS:-300}
+      HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS: 300
+    secrets:
+      - edge_token
+      - partner_target_db_url
+      - partner_pg_ca.pem
     volumes:
       - edge_local_state:/var/lib/handrail-edge
+
+secrets:
+  edge_token:
+    file: ${HANDRAIL_EDGE_TOKEN_HOST_PATH:?Set scoped Edge token secret file path}
+  partner_target_db_url:
+    file: ${HANDRAIL_DB_URL_HOST_PATH:?Set read-only target DSN secret file path}
+  partner_pg_ca.pem:
+    file: ${HANDRAIL_DB_CA_HOST_PATH:?Set partner PostgreSQL CA certificate file path}
 
 volumes:
   edge_local_state:

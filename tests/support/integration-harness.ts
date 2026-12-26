@@ -146,7 +146,10 @@ export function createInjectEdgeClient(
   };
 }
 
-export async function createFullPilotHarness(suiteName: string): Promise<FullPilotHarness> {
+export async function createFullPilotHarness(
+  suiteName: string,
+  options: { rateLimitMax?: number; rateLimitWindowMs?: number } = {}
+): Promise<FullPilotHarness> {
   const clock = new MutableTestClock("2026-12-25T10:00:00.000Z");
   const faultInjector = new TestFaultInjector();
 
@@ -449,7 +452,8 @@ export async function createFullPilotHarness(suiteName: string): Promise<FullPil
         signingPublicKeyPem: keyPair.publicKey,
         expectedAudience: "handrail-api",
         allowLoopbackWebhooks: false,
-        rateLimitMax: 500,
+        rateLimitMax: options.rateLimitMax ?? 500,
+        rateLimitWindowMs: options.rateLimitWindowMs ?? 60_000,
       },
       () => clock.nowDate()
     );

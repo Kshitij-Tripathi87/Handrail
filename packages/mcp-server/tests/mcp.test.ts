@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { HandrailClient } from "@handrail/sdk";
 import {
@@ -47,7 +47,7 @@ describe("@handrail/mcp-server", () => {
   });
 
   it("verifies PKCE S256 and serves HTTP MCP with RFC 8707 WWW-Authenticate + EdDSA JWT", async () => {
-    const verifier = "handrail_pkce_verifier_secret_value_0123456789abcdef";
+    const verifier = randomBytes(32).toString("base64url");
     const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
     expect(verifyPkceS256(verifier, challenge)).toBe(true);
     expect(verifyPkceS256(`${verifier}x`, challenge)).toBe(false);

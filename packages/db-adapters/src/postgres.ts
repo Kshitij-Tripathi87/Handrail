@@ -357,8 +357,9 @@ export interface ReadOnlyRoleProbe {
 
 /**
  * PILOT-SHADOW-002: Database-enforced read-only boundary verifier for partner
- * PostgreSQL shadow roles. Proves column-scoped SELECT works and all PII reads
- * plus INSERT/UPDATE/DELETE/TRUNCATE/DDL are denied by PostgreSQL.
+ * PostgreSQL shadow roles. Checks approved SELECT, PII column privileges and
+ * effective write privileges using catalog/privilege metadata only. This is
+ * deliberately non-mutating and safe to run against a partner database.
  */
 export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
   ok: boolean;
@@ -385,53 +386,135 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
     });
   }
 
-  const forbiddenSelects: Array<[string, string]> = [
-    ["deny_pii_email_select", `SELECT email FROM public.customers LIMIT 1`],
-    ["deny_pii_phone_select", `SELECT phone FROM public.customers LIMIT 1`],
-    ["deny_pii_payment_ref_select", `SELECT payment_reference FROM public.customers LIMIT 1`],
-  ];
-  for (const [name, sql] of forbiddenSelects) {
-    try {
-      await pool.query(sql);
-      probes.push({ name, passed: false, detail: "SECURITY FAILURE: PII column was readable" });
-    } catch (err) {
-      const pgErr = err as { code?: string; message?: string };
-      const denied = pgErr.code === "42501";
-      probes.push({
-        name,
-        passed: denied,
-        code: pgErr.code,
-        detail: denied ? "Permission denied (42501)" : pgErr.message ?? "Unexpected error",
-      });
-    }
-  }
+  // Never read PII columns during a partner preflight. Inspect effective
+  // column privileges instead, so a misconfigured role cannot exfiltrate PII
+  // merely because the verification command was run.
+  const piiPrivileges = await pool.query<{
+    can_read_email: boolean;
+    can_read_phone: boolean;
+    can_read_payment_reference: boolean;
+  }>(
+    `SELECT
+       has_column_privilege(current_user, 'public.customers', 'email', 'SELECT') AS can_read_email,
+       has_column_privilege(current_user, 'public.customers', 'phone', 'SELECT') AS can_read_phone,
+       has_column_privilege(current_user, 'public.customers', 'payment_reference', 'SELECT') AS can_read_payment_reference`
+  );
+  const pii = piiPrivileges.rows[0];
+  const piiDenied = Boolean(pii) && !pii.can_read_email && !pii.can_read_phone && !pii.can_read_payment_reference;
+  probes.push({
+    name: "pii_column_select_denied",
+    passed: piiDenied,
+    detail: piiDenied ? "Effective SELECT privilege is absent for email, phone and payment_reference" : `PII SELECT privilege detected: ${JSON.stringify(pii)}`,
+  });
 
-  const forbiddenMutations: Array<[string, string]> = [
-    [
-      "deny_insert",
-      `INSERT INTO public.customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
-       VALUES ('cus_probe_ro', 'Probe', 'standard', 'p@probe.test', '0', 'pm_0', 1, NOW())`,
-    ],
-    ["deny_update", `UPDATE public.customers SET support_tier = 'priority' WHERE customer_id = '__nonexistent__'`],
-    ["deny_delete", `DELETE FROM public.customers WHERE customer_id = '__nonexistent__'`],
-    ["deny_truncate", `TRUNCATE TABLE public.customers`],
-    ["deny_ddl_create", `CREATE TABLE public.handrail_ro_probe_tmp (id int)`],
-  ];
-  for (const [name, sql] of forbiddenMutations) {
-    try {
-      await pool.query(sql);
-      probes.push({ name, passed: false, detail: "CRITICAL SECURITY FAILURE: Mutation succeeded" });
-    } catch (err) {
-      const pgErr = err as { code?: string; message?: string };
-      const denied = pgErr.code === "42501" || pgErr.code === "25006";
-      probes.push({
-        name,
-        passed: denied,
-        code: pgErr.code,
-        detail: denied ? `Blocked by PostgreSQL (${pgErr.code})` : pgErr.message ?? "Unexpected error",
-      });
-    }
-  }
+  // Check effective privileges without issuing any mutation statement.
+  // This function is intentionally safe to run against a real partner DSN.
+  const dmlPrivileges = await pool.query<{
+    can_insert: boolean;
+    can_update_table: boolean;
+    can_delete: boolean;
+    can_truncate: boolean;
+    can_reference: boolean;
+    can_trigger: boolean;
+    can_insert_columns: boolean;
+    can_update_columns: boolean;
+    can_reference_columns: boolean;
+  }>(
+    `SELECT
+       has_table_privilege(current_user, 'public.customers', 'INSERT') AS can_insert,
+       has_table_privilege(current_user, 'public.customers', 'UPDATE') AS can_update_table,
+       has_table_privilege(current_user, 'public.customers', 'DELETE') AS can_delete,
+       has_table_privilege(current_user, 'public.customers', 'TRUNCATE') AS can_truncate,
+       has_table_privilege(current_user, 'public.customers', 'REFERENCES') AS can_reference,
+       has_table_privilege(current_user, 'public.customers', 'TRIGGER') AS can_trigger,
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'INSERT'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_insert_columns,
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'UPDATE'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_update_columns,
+       COALESCE((SELECT bool_or(has_column_privilege(current_user, 'public.customers', a.attname, 'REFERENCES'))
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = 'public' AND c.relname = 'customers'
+                    AND a.attnum > 0 AND NOT a.attisdropped), false) AS can_reference_columns`
+  );
+  const dml = dmlPrivileges.rows[0];
+  const noDml = Boolean(dml) && !Object.values(dml).some(Boolean);
+  probes.push({
+    name: "effective_dml_privileges_denied",
+    passed: noDml,
+    detail: noDml ? "No effective INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER privileges on customers" : `Effective target write privileges detected: ${JSON.stringify(dml)}`,
+  });
+
+  const roleRes = await pool.query<{
+    rolsuper: boolean; rolinherit: boolean; rolcreaterole: boolean;
+    rolcreatedb: boolean; rolreplication: boolean; rolbypassrls: boolean;
+  }>(
+    `SELECT rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls
+       FROM pg_roles WHERE rolname = current_user`
+  );
+  const role = roleRes.rows[0];
+  const roleSafe = Boolean(role) &&
+    !role.rolsuper && !role.rolinherit && !role.rolcreaterole &&
+    !role.rolcreatedb && !role.rolreplication && !role.rolbypassrls;
+  probes.push({
+    name: "restricted_login_role_attributes",
+    passed: roleSafe,
+    detail: roleSafe ? "Login role has no superuser, create, replication, bypass-RLS or inherit attributes" : "Role missing or has unsafe attributes",
+  });
+
+  const memberships = await pool.query<{ parent_role: string; inherit_option: boolean; set_option: boolean }>(
+    `SELECT parent.rolname AS parent_role, m.inherit_option, m.set_option
+       FROM pg_auth_members m
+       JOIN pg_roles member_role ON member_role.oid = m.member
+       JOIN pg_roles parent ON parent.oid = m.roleid
+      WHERE member_role.rolname = current_user`
+  );
+  probes.push({
+    name: "zero_role_memberships",
+    passed: memberships.rows.length === 0,
+    detail: memberships.rows.length === 0 ? "No parent-role memberships or SET ROLE paths" : `Unexpected memberships: ${JSON.stringify(memberships.rows)}`,
+  });
+
+  const ownership = await pool.query<{
+    owns_database: boolean; owned_schema_count: number; owned_relation_count: number;
+  }>(
+    `SELECT
+       EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                WHERE d.datname = current_database() AND r.rolname = current_user) AS owns_database,
+       (SELECT count(*)::int FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+         WHERE r.rolname = current_user) AS owned_schema_count,
+       (SELECT count(*)::int FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+         WHERE r.rolname = current_user) AS owned_relation_count`
+  );
+  const owned = ownership.rows[0];
+  const ownsNothing = Boolean(owned) && !owned.owns_database &&
+    Number(owned.owned_schema_count) === 0 && Number(owned.owned_relation_count) === 0;
+  probes.push({
+    name: "zero_database_schema_object_ownership",
+    passed: ownsNothing,
+    detail: ownsNothing ? "Role owns no database, schema or relation" : `Unexpected ownership: ${JSON.stringify(owned)}`,
+  });
+
+  const createPrivileges = await pool.query<{ database_create: boolean; public_schema_create: boolean }>(
+    `SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS database_create,
+            has_schema_privilege(current_user, 'public', 'CREATE') AS public_schema_create`
+  );
+  const canCreate = createPrivileges.rows[0];
+  const noCreate = Boolean(canCreate) && !canCreate.database_create && !canCreate.public_schema_create;
+  probes.push({
+    name: "no_database_or_public_schema_create",
+    passed: noCreate,
+    detail: noCreate ? "No database/schema CREATE privilege" : `Unexpected CREATE privileges: ${JSON.stringify(canCreate)}`,
+  });
 
   const roSetting = await pool.query<{ default_transaction_read_only?: string }>(
     `SHOW default_transaction_read_only`

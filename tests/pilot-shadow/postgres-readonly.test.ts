@@ -36,12 +36,13 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roleName}') THEN
               CREATE ROLE ${roleName} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '${rolePass}';
             ELSE
-              ALTER ROLE ${roleName} WITH PASSWORD '${rolePass}';
+              ALTER ROLE ${roleName} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '${rolePass}';
             END IF;
           END $$;
         `);
-        await adminPool.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
+        await adminPool.query(`REVOKE ALL ON DATABASE "${dbName}" FROM ${roleName}`);
         await adminPool.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${roleName}`);
+        await adminPool.query(`REVOKE ALL ON SCHEMA public FROM ${roleName}`);
         await adminPool.query(`GRANT USAGE ON SCHEMA public TO ${roleName}`);
         await adminPool.query(`REVOKE ALL ON TABLE public.customers FROM ${roleName}`);
         await adminPool.query(
@@ -58,8 +59,16 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
         // 1. Run operator probe (SELECT snapshot OK, PII SELECT denied, INSERT/UPDATE/DELETE/TRUNCATE/DDL denied)
         const roPool = new Pool({ connectionString: roUrl.toString() });
         try {
+          // A parent role membership is unsafe even when the login is NOINHERIT because SET ROLE may be available.
+          await adminPool.query(`CREATE ROLE handrail_ro_priv_parent_ci NOLOGIN CREATEDB`);
+          await adminPool.query(`GRANT handrail_ro_priv_parent_ci TO handrail_shadow_reader_ci`);
+          const unsafeMembershipReport = await verifyReadOnlyPostgresRole(roPool);
+          expect(unsafeMembershipReport.ok).toBe(false);
+          expect(unsafeMembershipReport.probes.find((p) => p.name === "zero_role_memberships")?.passed).toBe(false);
+          await adminPool.query(`REVOKE handrail_ro_priv_parent_ci FROM handrail_shadow_reader_ci`);
+          await adminPool.query(`DROP ROLE handrail_ro_priv_parent_ci`);
+
           const report = await verifyReadOnlyPostgresRole(roPool);
-          expect(report.ok).toBe(true);
           for (const probe of report.probes) {
             expect(probe.passed, `Probe ${probe.name} failed: ${probe.detail}`).toBe(true);
           }
@@ -88,6 +97,7 @@ describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verif
         await adminPool.query(`REVOKE ALL ON TABLE public.customers FROM ${roleName}`).catch(() => {});
         await adminPool.query(`REVOKE ALL ON SCHEMA public FROM ${roleName}`).catch(() => {});
         await adminPool.query(`REVOKE ALL ON DATABASE "${dbName}" FROM ${roleName}`).catch(() => {});
+        await adminPool.query(`DROP ROLE IF EXISTS handrail_ro_priv_parent_ci`).catch(() => {});
         await adminPool.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});
         await adminPool.end();
       }

@@ -2,11 +2,14 @@ name: Handrail CI
 
 on:
   pull_request:
-    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: handrail-ci-${{ github.event.pull_request.number || github.ref }}
@@ -33,10 +36,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -66,10 +69,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -100,10 +103,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -118,7 +121,7 @@ jobs:
     needs: static
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: handrail_test
           POSTGRES_PASSWORD: handrail_test_only
@@ -150,10 +153,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -168,7 +171,7 @@ jobs:
     needs: static
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
         env:
           MYSQL_USER: handrail_test
           MYSQL_PASSWORD: handrail_test_only
@@ -202,10 +205,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -243,10 +246,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -275,10 +278,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -307,10 +310,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -339,10 +342,10 @@ jobs:
           test "${actual_sha}" = "${EXPECTED_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 11.24.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
@@ -350,13 +353,104 @@ jobs:
       - run: pnpm -r build
       - run: pnpm --filter @handrail/tests test:pilot
 
+  browser-e2e:
+    name: Chromium OIDC Observer Console E2E
+    runs-on: ubuntu-latest
+    needs: static
+    steps:
+      - name: Checkout exact SHA-256 source commit
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
+          actual_sha="$(git rev-parse FETCH_HEAD)"
+          test "${actual_sha}" = "${EXPECTED_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - name: Install pinned Playwright and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix /tmp/handrail-playwright --no-save --package-lock=false playwright@1.66.1
+          PLAYWRIGHT_BROWSERS_PATH=/tmp/handrail-playwright-browsers \
+            /tmp/handrail-playwright/node_modules/.bin/playwright install --with-deps chromium
+      - name: Run real browser OIDC observer flow
+        env:
+          PLAYWRIGHT_ROOT: /tmp/handrail-playwright
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/handrail-playwright-browsers
+        run: pnpm --filter @handrail/tests test:browser
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: handrail-browser-e2e
+          path: test-results/**
+          if-no-files-found: ignore
+
+  load-benchmark:
+    name: Shadow API 5 RPS x 5 Minute Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: static
+    steps:
+      - name: Checkout exact SHA-256 source commit
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
+          actual_sha="$(git rev-parse FETCH_HEAD)"
+          test "${actual_sha}" = "${EXPECTED_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - name: Run measured load benchmark
+        run: pnpm --filter @handrail/tests test:load
+      - name: Upload load benchmark report
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: handrail-load-benchmark
+          path: test-results/**
+          if-no-files-found: ignore
+
   deploy-hardening:
     name: Split Compose, Node 24 Containers & PG Backup/Restore Rehearsal
     runs-on: ubuntu-latest
     needs: static
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: handrail_cp
           POSTGRES_PASSWORD: handrail_cp_ci_only
@@ -398,20 +492,23 @@ jobs:
             echo "ERROR: pilot-edge compose must fail when secrets are missing!" >&2
             exit 1
           fi
-          touch /tmp/ci_priv.pem /tmp/ci_pub.pem
-          CP_POSTGRES_USER=u CP_POSTGRES_PASSWORD=p DATABASE_URL=postgresql://u:p@cp-postgres:5432/db \
-            COOKIE_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa CSRF_SECRET=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-            HANDRAIL_SIGNING_KID=k1 HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH=/tmp/ci_priv.pem \
-            HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH=/tmp/ci_pub.pem HANDRAIL_EDGE_TOKEN=t \
+          touch /tmp/ci_priv.pem /tmp/ci_pub.pem /tmp/ci_bootstrap_pw /tmp/ci_database_url \
+            /tmp/ci_cookie_secret /tmp/ci_csrf_secret /tmp/ci_edge_token \
+            /tmp/ci_edge_db_url /tmp/ci_partner_pg_ca.pem
+          CP_POSTGRES_SUPERUSER=handrail_cp_bootstrap CP_POSTGRES_PASSWORD_HOST_PATH=/tmp/ci_bootstrap_pw \
+            DATABASE_URL_HOST_PATH=/tmp/ci_database_url COOKIE_SECRET_HOST_PATH=/tmp/ci_cookie_secret \
+            CSRF_SECRET_HOST_PATH=/tmp/ci_csrf_secret HANDRAIL_SIGNING_KID=k1 \
+            HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH=/tmp/ci_priv.pem HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH=/tmp/ci_pub.pem \
+            HANDRAIL_EDGE_TOKEN_HOST_PATH=/tmp/ci_edge_token \
             HANDRAIL_EDGE_ID=00000000-0000-4000-8000-000000000003 HANDRAIL_TENANT_ID=00000000-0000-4000-8000-000000000001 \
             HANDRAIL_ENVIRONMENT_ID=00000000-0000-4000-8000-000000000002 HANDRAIL_OIDC_ISSUER=https://idp.example \
-            HANDRAIL_OIDC_CLIENT_ID=cid HANDRAIL_OIDC_REDIRECT_URI=https://cp.example/auth/oidc/callback \
-            HANDRAIL_PUBLIC_HOST=cp.example \
+            HANDRAIL_OIDC_CLIENT_ID=cid HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS=handrail-observers \
+            HANDRAIL_OIDC_REDIRECT_URI=https://cp.example/auth/oidc/callback HANDRAIL_PUBLIC_HOST=cp.example \
             docker compose -f deploy/compose/compose.pilot-control-plane.yaml config --quiet
-          HANDRAIL_CONTROL_PLANE_URL=https://cp.example HANDRAIL_EDGE_TOKEN=t \
+          HANDRAIL_CONTROL_PLANE_URL=https://cp.example HANDRAIL_EDGE_TOKEN_HOST_PATH=/tmp/ci_edge_token \
             HANDRAIL_EDGE_ID=00000000-0000-4000-8000-000000000003 HANDRAIL_TENANT_ID=00000000-0000-4000-8000-000000000001 \
             HANDRAIL_ENVIRONMENT_ID=00000000-0000-4000-8000-000000000002 \
-            HANDRAIL_DB_URL=postgresql://handrail_shadow_reader:p@pg.internal:5432/crm \
+            HANDRAIL_DB_URL_HOST_PATH=/tmp/ci_edge_db_url HANDRAIL_DB_CA_HOST_PATH=/tmp/ci_partner_pg_ca.pem \
             docker compose -f deploy/compose/compose.pilot-edge.yaml config --quiet
       - name: Build hardened Node 24 multi-stage runtime images
         shell: bash
@@ -420,6 +517,110 @@ jobs:
           docker build -f deploy/compose/Dockerfile.control-plane -t handrail/control-plane-api:ci .
           docker build -f deploy/compose/Dockerfile.web -t handrail/control-plane-web:ci .
           docker build -f deploy/compose/Dockerfile.edge -t handrail/edge-gateway:ci .
+      - name: Rehearse local synthetic Compose runtime (Control Plane, web and targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! docker compose -f deploy/compose/compose.local-demo.yaml up -d --build; then
+            docker compose -f deploy/compose/compose.local-demo.yaml ps -a || true
+            docker compose -f deploy/compose/compose.local-demo.yaml logs --no-color cp-postgres control-plane-api || true
+            exit 1
+          fi
+          cleanup() {
+            docker compose -f deploy/compose/compose.local-demo.yaml down --volumes --remove-orphans
+          }
+          trap cleanup EXIT
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/health >/dev/null \
+              && curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          curl --fail --silent http://127.0.0.1:3000/health | grep -q '"status":"ok"'
+          curl --fail --silent http://127.0.0.1:8080/health | grep -q '"status":"ok"'
+          curl --fail --silent http://127.0.0.1:8080/ | grep -qi '<html'
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T cp-postgres \
+            pg_isready -U handrail_cp -d handrail_control_plane
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T target-postgres \
+            pg_isready -U handrail_target -d crm_target
+          docker compose -f deploy/compose/compose.local-demo.yaml exec -T target-postgres \
+            psql -U handrail_target -d crm_target -c \
+            "SELECT customer_id, support_tier, version, updated_at FROM public.customers LIMIT 1"
+      - name: Install pinned Trivy and Syft with release checksum verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports /tmp/handrail-tools
+          TRIVY_VERSION=0.77.0
+          curl -fsSLo "/tmp/handrail-tools/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo /tmp/handrail-tools/trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          (cd /tmp/handrail-tools && grep -E "  trivy_${TRIVY_VERSION}_Linux-64bit\.tar\.gz$" trivy_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/handrail-tools/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/handrail-tools trivy
+          sudo install /tmp/handrail-tools/trivy /usr/local/bin/trivy
+          SYFT_VERSION=1.58.0
+          curl -fsSLo /tmp/handrail-tools/syft.tar.gz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  /tmp/handrail-tools/syft.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/handrail-tools/syft.tar.gz -C /tmp/handrail-tools syft
+          sudo install /tmp/handrail-tools/syft /usr/local/bin/syft
+          trivy --version
+          syft version
+      - name: Run Gitleaks secret scan with immutable image
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 777 reports
+          set +e
+          docker run --rm -v "${PWD}:/repo:ro" -v "${PWD}/reports:/reports" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source=/repo --no-git --redact --exit-code=1 --report-format=json --report-path=/reports/gitleaks.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            if [ -s reports/gitleaks.json ]; then
+              node -e '
+                const fs = require("node:fs");
+                const items = JSON.parse(fs.readFileSync("reports/gitleaks.json", "utf8"));
+                for (const f of items) {
+                  console.error(`[gitleaks] ${f.RuleID} ${f.File}:${f.StartLine}`);
+                }
+              '
+            fi
+            exit "$status"
+          fi
+      - name: Run Trivy source and configuration scans
+        shell: bash
+        run: |
+          set -euo pipefail
+          trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 \
+            --format json --output reports/trivy-source.json .
+      - name: Generate CycloneDX SBOMs for all release images
+        shell: bash
+        run: |
+          set -euo pipefail
+          syft handrail/control-plane-api:ci -o cyclonedx-json=reports/control-plane-api.cdx.json
+          syft handrail/control-plane-web:ci -o cyclonedx-json=reports/control-plane-web.cdx.json
+          syft handrail/edge-gateway:ci -o cyclonedx-json=reports/edge-gateway.cdx.json
+      - name: Scan release images for HIGH and CRITICAL vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --format json --output reports/trivy-control-plane-api.json handrail/control-plane-api:ci
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --format json --output reports/trivy-control-plane-web.json handrail/control-plane-web:ci
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --format json --output reports/trivy-edge-gateway.json handrail/edge-gateway:ci
+      - name: Upload security scan and SBOM evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: handrail-security-sbom
+          path: reports/**
+          if-no-files-found: warn
       - name: Run PostgreSQL Control Plane backup & restore rehearsal (PILOT-SHADOW-008)
         shell: bash
         run: |
@@ -428,7 +629,7 @@ jobs:
             -e PGPASSWORD=handrail_cp_ci_only \
             -e SOURCE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_source" \
             -e RESTORE_DB_URL="postgresql://handrail_cp:handrail_cp_ci_only@127.0.0.1:5432/handrail_cp_restore" \
-            postgres:16-alpine sh -eu -c '
+            postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 sh -eu -c '
               psql "$SOURCE_DB_URL" -f /work/db/migrations/002_handbook_v1_schema.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh

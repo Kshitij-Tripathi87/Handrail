@@ -1,40 +1,44 @@
 # =============================================================================
-# Handrail Partner Pilot — Control Plane Bundle (Zero Target DB Access)
+# Handrail Partner Pilot — Control Plane Bundle
 # =============================================================================
-# Production-hardened single-tenant Control Plane bundle.
-# - NODE_ENV=production enforced
-# - Zero default secrets (all secrets must be injected explicitly)
-# - Zero target database credentials, drivers, or network paths
-# - Control Plane PostgreSQL has no published host ports
+# API runtime uses handrail_cp_runtime (never the bootstrap superuser).
+# Control Plane has no target database credentials or network route.
+# Runtime secrets are mounted as files under /run/secrets.
 # =============================================================================
 
 services:
   cp-postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${CP_POSTGRES_USER:?Set CP_POSTGRES_USER}
-      POSTGRES_PASSWORD: ${CP_POSTGRES_PASSWORD:?Set CP_POSTGRES_PASSWORD}
+      POSTGRES_USER: ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/cp_bootstrap_password
       POSTGRES_DB: ${CP_POSTGRES_DB:-handrail_control_plane}
+    secrets:
+      - cp_bootstrap_password
     volumes:
       - cp_postgres_data:/var/lib/postgresql/data
       - ../../db/migrations/002_handbook_v1_schema.sql:/docker-entrypoint-initdb.d/002_handbook_v1_schema.sql:ro
+      - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/003_handrail_cp_runtime.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_USER:?Set CP_POSTGRES_USER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
+      test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
       interval: 10s
       timeout: 5s
       retries: 10
     networks:
-      - cp-internal-net
+      - cp-data-net
 
   control-plane-api:
     build:
       context: ../..
       dockerfile: deploy/compose/Dockerfile.control-plane
     restart: unless-stopped
+    init: true
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -44,43 +48,55 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HANDRAIL_COOKIE_SECURE: "true"
-      DATABASE_URL: ${DATABASE_URL:?Set PostgreSQL DATABASE_URL}
-      COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET (min 32 random chars)}
-      CSRF_SECRET: ${CSRF_SECRET:?Set CSRF_SECRET (min 32 random chars)}
+      DATABASE_URL_FILE: /run/secrets/cp_database_url
+      COOKIE_SECRET_FILE: /run/secrets/cp_cookie_secret
+      CSRF_SECRET_FILE: /run/secrets/cp_csrf_secret
       HANDRAIL_SIGNING_KID: ${HANDRAIL_SIGNING_KID:?Set HANDRAIL_SIGNING_KID}
       HANDRAIL_SIGNING_PRIVATE_KEY_FILE: /run/secrets/cp_signing_private.pem
       HANDRAIL_SIGNING_PUBLIC_KEY_FILE: /run/secrets/cp_signing_public.pem
-      HANDRAIL_EDGE_TOKEN: ${HANDRAIL_EDGE_TOKEN:?Set scoped HANDRAIL_EDGE_TOKEN}
+      HANDRAIL_EDGE_TOKEN_FILE: /run/secrets/cp_edge_token
       HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:?Set provisioned HANDRAIL_EDGE_ID}
       HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:?Set provisioned HANDRAIL_TENANT_ID}
       HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:?Set provisioned HANDRAIL_ENVIRONMENT_ID}
       HANDRAIL_OIDC_ISSUER: ${HANDRAIL_OIDC_ISSUER:?Set HTTPS HANDRAIL_OIDC_ISSUER}
       HANDRAIL_OIDC_CLIENT_ID: ${HANDRAIL_OIDC_CLIENT_ID:?Set HANDRAIL_OIDC_CLIENT_ID}
-      HANDRAIL_OIDC_CLIENT_SECRET: ${HANDRAIL_OIDC_CLIENT_SECRET:-}
       HANDRAIL_OIDC_REDIRECT_URI: ${HANDRAIL_OIDC_REDIRECT_URI:?Set HTTPS HANDRAIL_OIDC_REDIRECT_URI}
       HANDRAIL_OIDC_ROLE_CLAIM: ${HANDRAIL_OIDC_ROLE_CLAIM:-groups}
-      HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: ${HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS:-}
+      HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: ${HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS:?Set at least one approved observer group}
     secrets:
+      - cp_database_url
+      - cp_cookie_secret
+      - cp_csrf_secret
       - cp_signing_private.pem
       - cp_signing_public.pem
+      - cp_edge_token
     networks:
-      - cp-internal-net
+      - cp-data-net
+      - cp-app-net
 
   control-plane-web:
     build:
       context: ../..
       dockerfile: deploy/compose/Dockerfile.web
     restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     depends_on:
       control-plane-api:
         condition: service_healthy
     networks:
-      - cp-internal-net
+      - cp-app-net
 
   reverse-proxy:
-    image: caddy:2.8-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     depends_on:
       control-plane-web:
@@ -95,13 +111,23 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     networks:
-      - cp-internal-net
+      - cp-app-net
 
 secrets:
+  cp_bootstrap_password:
+    file: ${CP_POSTGRES_PASSWORD_HOST_PATH:?Set bootstrap password secret file path}
+  cp_database_url:
+    file: ${DATABASE_URL_HOST_PATH:?Set restricted runtime DATABASE_URL secret file path}
+  cp_cookie_secret:
+    file: ${COOKIE_SECRET_HOST_PATH:?Set cookie secret file path}
+  cp_csrf_secret:
+    file: ${CSRF_SECRET_HOST_PATH:?Set CSRF secret file path}
   cp_signing_private.pem:
-    file: ${HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH:?Set path to Ed25519 private key PEM}
+    file: ${HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH:?Set Ed25519 private key file path}
   cp_signing_public.pem:
-    file: ${HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH:?Set path to Ed25519 public key PEM}
+    file: ${HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH:?Set Ed25519 public key file path}
+  cp_edge_token:
+    file: ${HANDRAIL_EDGE_TOKEN_HOST_PATH:?Set scoped Edge token secret file path}
 
 volumes:
   cp_postgres_data:
@@ -109,5 +135,7 @@ volumes:
   caddy_config:
 
 networks:
-  cp-internal-net:
+  cp-data-net:
+    internal: true
+  cp-app-net:
     driver: bridge

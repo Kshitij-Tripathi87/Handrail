@@ -6,6 +6,7 @@
 
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { Pool as PgPool } from "pg";
 import mysql from "mysql2/promise";
 import { createMysqlAdapter, createPostgresAdapter, createSqliteAdapter, openSqliteConnection, type DatabaseAdapter } from "@handrail/db-adapters";
@@ -39,6 +40,7 @@ export interface ValidatedEdgeRuntimeConfig {
   connectionName: string;
   engine: "postgres" | "mysql" | "sqlite";
   dbUrl: string;
+  dbCaFile?: string;
   shadowOnly: boolean;
   preimageKeyId: string;
   preimageKeyBuf: Buffer;
@@ -85,6 +87,32 @@ export function validateEdgeRuntimeConfig(env: NodeJS.ProcessEnv): ValidatedEdge
   }
   const dbUrl = readSecretEnv(env, "HANDRAIL_DB_URL", true)!;
   const shadowOnly = env.HANDRAIL_EDGE_SHADOW_ONLY === "true";
+  let dbCaFile: string | undefined;
+
+  if (isProd) {
+    if (!shadowOnly) {
+      throw new Error("Production Edge Gateway requires HANDRAIL_EDGE_SHADOW_ONLY=true; live mode is a separate reviewed deployment");
+    }
+    if (engineRaw !== "postgres") {
+      throw new Error("Production partner pilot Edge Gateway supports PostgreSQL only");
+    }
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(dbUrl);
+    } catch {
+      throw new Error("HANDRAIL_DB_URL must be a valid PostgreSQL connection URL");
+    }
+    if (!["postgres:", "postgresql:"].includes(targetUrl.protocol)) {
+      throw new Error("Production partner target must use a PostgreSQL connection URL");
+    }
+    if ([...targetUrl.searchParams.keys()].some((key) => key.toLowerCase().startsWith("ssl"))) {
+      throw new Error("Do not put SSL overrides in HANDRAIL_DB_URL; configure verified TLS using HANDRAIL_DB_CA_FILE");
+    }
+    dbCaFile = env.HANDRAIL_DB_CA_FILE?.trim() || undefined;
+    if (!dbCaFile || !isAbsolute(dbCaFile)) {
+      throw new Error("Production PostgreSQL target requires an absolute HANDRAIL_DB_CA_FILE path");
+    }
+  }
 
   const preimageKeyHex = readSecretEnv(env, "HANDRAIL_PREIMAGE_KEY_HEX", !shadowOnly);
   let preimageKeyBuf: Buffer;
@@ -111,6 +139,7 @@ export function validateEdgeRuntimeConfig(env: NodeJS.ProcessEnv): ValidatedEdge
     connectionName,
     engine: engineRaw,
     dbUrl,
+    dbCaFile,
     shadowOnly,
     preimageKeyId: env.HANDRAIL_PREIMAGE_KEY_ID ?? "edge-k1",
     preimageKeyBuf,
@@ -133,6 +162,7 @@ async function main() {
     connectionName,
     engine,
     dbUrl,
+    dbCaFile,
     shadowOnly,
     preimageKeyId,
     preimageKeyBuf,
@@ -144,7 +174,17 @@ async function main() {
 
   let adapter: DatabaseAdapter;
   if (engine === "postgres") {
-    const pool = new PgPool({ connectionString: dbUrl });
+    const pool = new PgPool({
+      connectionString: dbUrl,
+      ...(process.env.NODE_ENV === "production"
+        ? { ssl: { ca: readFileSync(dbCaFile!, "utf8"), rejectUnauthorized: true } }
+        : {}),
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+      statement_timeout: 10_000,
+      query_timeout: 15_000,
+      max: 5,
+    });
     adapter = createPostgresAdapter(pool);
   } else if (engine === "mysql") {
     const pool = mysql.createPool({ uri: dbUrl });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, generateKeyPairSync, randomUUID, sign as cryptoSign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML, parseYamlDocument } from "@handrail/action-contracts";
@@ -165,6 +165,50 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     expect(await shadowEdge.pollOnce()).toBe(true);
     await cpShadowApp.close();
 
+    // Atomic outbox regression: an earlier forbidden APPLY row must not be leased
+    // ahead of an allowed PREVIEW row in a shadow-only environment.
+    const secondPropose = await h.app.inject({
+      method: "POST",
+      url: "/v1/change-proposals",
+      headers: { authorization: `Bearer ${shadowTok.token}`, "idempotency-key": "k-shadow-apply-block-test" },
+      payload: {
+        action_name: "customer.set_support_tier",
+        environment: "pilot-shadow",
+        parameters: { customer_id: "cus_102", support_tier: "priority" },
+        reason: "Seed isolated forbidden task regression",
+        mode: "shadow",
+      },
+    });
+    expect(secondPropose.statusCode).toBe(202);
+    const secondProposalId = (secondPropose.json() as { proposal_id: string }).proposal_id;
+    h.cpDb.prepare(`DELETE FROM outbox_events WHERE proposal_id = ?`).run(secondProposalId);
+
+    const applyOutboxId = randomUUID();
+    const previewOutboxId = randomUUID();
+    const baseQueueTime = h.clock.nowDate().toISOString();
+    const laterQueueTime = new Date(h.clock.nowMs() + 1_000).toISOString();
+    for (const task of [
+      { id: applyOutboxId, proposalId: secondProposalId, task: "APPLY", created: baseQueueTime },
+      { id: previewOutboxId, proposalId: proposal_id, task: "PREVIEW", created: laterQueueTime },
+    ]) {
+      h.cpDb.prepare(
+        `INSERT INTO outbox_events
+          (id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch,
+           lease_expires_at, attempts, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', NULL, 0, NULL, 0, ?, ?)`
+      ).run(task.id, h.tenantAId, shadowEnvId, task.proposalId, task.task, baseQueueTime, task.created);
+    }
+
+    const allowedAssignment = await h.service.edgeClaimWork(h.tenantAId, shadowEnvId, shadowEdgeId);
+    expect(allowedAssignment?.task_type).toBe("PREVIEW");
+    const secondClaim = await h.service.edgeClaimWork(h.tenantAId, shadowEnvId, shadowEdgeId);
+    expect(secondClaim).toBeNull();
+
+    const forbiddenRow = h.cpDb.prepare(
+      `SELECT delivery_state, lease_id FROM outbox_events WHERE id = ?`
+    ).get(applyOutboxId) as { delivery_state: string; lease_id: string | null };
+    expect(forbiddenRow).toEqual({ delivery_state: "pending", lease_id: null });
+
     // 4. Verify proposal stayed PROPOSED, ZERO APPLY tasks exist, target row unchanged, and zero PII read
     const detail = (
       await h.app.inject({
@@ -319,8 +363,8 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     const prodApp = await buildControlPlaneApp({
       store: h.store,
       service: h.service,
-      cookieSecret: "prod-cookie-secret-99887766554433221100",
-      csrfSecret: "prod-csrf-secret-11223344556677889900",
+      cookieSecret: randomBytes(24).toString("hex"),
+      csrfSecret: randomBytes(24).toString("hex"),
       oidc: oidcConfig,
     });
 
@@ -370,6 +414,15 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
         headers: { cookie: txCookie, accept: "application/json" },
       });
       expect(badAud.statusCode).toBe(401);
+
+      // An extra untrusted audience is rejected even when azp points at this client.
+      tokenOverrides = { aud: [clientId, "untrusted-client"], azp: clientId };
+      const extraAud = await prodApp.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=c1&state=${encodeURIComponent(state)}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(extraAud.statusCode).toBe(401);
 
       // Negative test: wrong nonce fails with 401
       tokenOverrides = { nonce: "wrong-nonce" };

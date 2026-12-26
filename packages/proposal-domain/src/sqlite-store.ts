@@ -852,9 +852,12 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return this.runInTx(() => {
       const candidate = this.db
         .prepare(
-          `SELECT * FROM outbox_events
-           WHERE tenant_id = ? AND environment_id = ? AND delivery_state = 'pending' AND next_attempt_at <= ?
-           ORDER BY created_at ASC LIMIT 1`
+          `SELECT o.* FROM outbox_events o
+           JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
+           WHERE o.tenant_id = ? AND o.environment_id = ? AND o.delivery_state = 'pending' AND o.next_attempt_at <= ?
+             AND e.kill_switch_state = 0
+             AND (e.write_enabled = 1 OR o.task_type = 'PREVIEW')
+           ORDER BY o.created_at ASC LIMIT 1`
         )
         .get(params.tenantId, params.environmentId, params.nowIso) as Record<string, unknown> | undefined;
       if (!candidate) return null;
