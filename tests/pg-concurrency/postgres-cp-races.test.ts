@@ -700,9 +700,9 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       );
       await client.query(
         "INSERT INTO organization_invitations " +
-        "(tenant_id, email_normalized, role_keys_json, token_hash, invited_by_user_id, expires_at) " +
-        "VALUES ($1, 'new.member@example.test', '[\"auditor\"]'::jsonb, $2, $3, $4)",
-        [tenantA, createHash("sha256").update(randomBytes(32)).digest("hex"), userAId, new Date(clock.nowMs() + 3600_000).toISOString()]
+        "(tenant_id, email_normalized, role_keys_json, token_hash, invited_by_user_id, expires_at, created_at, updated_at) " +
+        "VALUES ($1, 'new.member@example.test', '[\"auditor\"]'::jsonb, $2, $3, $4, $5, $5)",
+        [tenantA, createHash("sha256").update(randomBytes(32)).digest("hex"), userAId, new Date(clock.nowMs() + 3600_000).toISOString(), nowIso]
       );
 
       const scopedMemberships = await client.query<{ tenant_id: string; user_id: string }>(
@@ -728,13 +728,15 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         [tenantB]
       );
       expect(crossTenant.rows).toHaveLength(0);
+      await client.query("SAVEPOINT identity_cross_tenant_probe");
       await expect(
         client.query(
           "INSERT INTO identity_memberships (tenant_id, identity_id, user_id) VALUES ($1, $2, $3)",
           [tenantB, identityId, userBId]
         )
       ).rejects.toMatchObject({ code: "42501" });
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK TO SAVEPOINT identity_cross_tenant_probe");
+      await client.query("COMMIT");
     } finally {
       client.release();
     }
@@ -763,6 +765,23 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       throw error;
     } finally {
       tenantBClient.release();
+    }
+
+    // Both memberships now exist, but each tenant still sees only its own local principal.
+    const verifyTenantA = await runtimePool.connect();
+    try {
+      await verifyTenantA.query("BEGIN");
+      await verifyTenantA.query("SELECT set_config('app.tenant_id', $1, true)", [tenantA]);
+      const tenantAVisible = await verifyTenantA.query<{ user_id: string }>(
+        "SELECT user_id FROM identity_memberships"
+      );
+      expect(tenantAVisible.rows).toEqual([{ user_id: userAId }]);
+      await verifyTenantA.query("COMMIT");
+    } catch (error) {
+      await verifyTenantA.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      verifyTenantA.release();
     }
 
     // Global identity rows are not directly readable by the runtime SQL role.
