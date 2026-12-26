@@ -494,6 +494,202 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     }
   });
 
+
+  it("PILOT-SHADOW-009: hosted OIDC resolves live tenant roles, rechecks revocation and never unlocks target writes", async () => {
+    h = await createFullPilotHarness("pilot-shadow-009");
+    const harness = h;
+    const user = await harness.store.getUserBySubject(harness.tenantAId, "reviewer");
+    expect(user).not.toBeNull();
+
+    const idpKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const publicJwk = {
+      ...(idpKeys.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+      kid: "idp-hosted-1",
+      use: "sig",
+      alg: "RS256",
+    };
+    const issuer = "https://idp.hosted.example";
+    const clientId = "handrail-hosted-console";
+    const redirectUri = "https://app.handrail.example/auth/oidc/callback";
+    const identityId = randomUUID();
+    let capturedNonce = "";
+    let capturedChallenge = "";
+    let membershipActive = true;
+    let linkedUserId: string | null = null;
+    let membershipRoles: Array<"security_admin" | "auditor"> = ["security_admin"];
+    let verifiedEmailReceived = false;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === `${issuer}/.well-known/openid-configuration`) {
+        return new Response(JSON.stringify({
+          issuer,
+          authorization_endpoint: `${issuer}/authorize`,
+          token_endpoint: `${issuer}/token`,
+          jwks_uri: `${issuer}/jwks`,
+        }), { status: 200 });
+      }
+      if (url === `${issuer}/jwks`) {
+        return new Response(JSON.stringify({ keys: [publicJwk] }), { status: 200 });
+      }
+      if (url === `${issuer}/token`) {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        const verifier = params.get("code_verifier") ?? "";
+        const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+        if (challenge !== capturedChallenge) {
+          return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const token = signJwt(
+          { alg: "RS256", typ: "JWT", kid: "idp-hosted-1" },
+          {
+            iss: issuer,
+            sub: "reviewer",
+            aud: clientId,
+            nonce: capturedNonce,
+            iat: nowSec,
+            exp: nowSec + 300,
+            auth_time: nowSec,
+            amr: ["pwd", "mfa"],
+            email: "reviewer@acme.test",
+            email_verified: true,
+          },
+          idpKeys.privateKey,
+          "RS256"
+        );
+        return new Response(JSON.stringify({ id_token: token }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const identityStore = Object.assign(harness.store, {
+      async upsertFederatedIdentity(input: {
+        issuer: string; subject: string; email?: string; emailVerified: boolean;
+      }): Promise<string> {
+        expect(input.issuer).toBe(issuer);
+        expect(input.subject).toBe("reviewer");
+        verifiedEmailReceived = input.emailVerified && input.email === "reviewer@acme.test";
+        return identityId;
+      },
+      async findActiveFederatedIdentityId(inputIssuer: string, inputSubject: string): Promise<string | null> {
+        return membershipActive && inputIssuer === issuer && inputSubject === "reviewer" ? identityId : null;
+      },
+      async linkFederatedIdentityToUser(tenantId: string, inputIdentityId: string, userId: string): Promise<void> {
+        if (tenantId !== harness.tenantAId || inputIdentityId !== identityId || userId !== user?.id) {
+          throw new Error("unexpected identity membership link");
+        }
+        linkedUserId = userId;
+      },
+      async getActiveFederatedIdentityMembership(tenantId: string, inputIdentityId: string) {
+        if (!membershipActive || tenantId !== harness.tenantAId || inputIdentityId !== identityId || linkedUserId !== user?.id) {
+          return null;
+        }
+        const currentUser = await harness.store.getUserById(tenantId, linkedUserId);
+        return currentUser ? { user: currentUser, roles: [...membershipRoles] } : null;
+      },
+    });
+
+    const oidc: OidcConfig = {
+      issuer,
+      clientId,
+      redirectUri,
+      tenantId: harness.tenantAId,
+      // Hosted organization admission is based on active membership, not a pilot-wide IdP group.
+      allowOrganizationAdministration: true,
+      allowProductionApprovals: false,
+      fetchFn: mockFetch,
+      now: () => Date.now(),
+    };
+
+    const previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const app = await buildControlPlaneApp({
+      store: identityStore,
+      service: harness.service,
+      cookieSecret: randomBytes(24).toString("hex"),
+      csrfSecret: randomBytes(24).toString("hex"),
+      oidc,
+    });
+
+    try {
+      const config = await app.inject({ method: "GET", url: "/auth/config" });
+      expect(config.statusCode).toBe(200);
+      expect(config.json().organization_membership_roles_enabled).toBe(true);
+      expect(config.json().production_approvals_enabled).toBe(false);
+
+      const start = await app.inject({ method: "GET", url: "/auth/oidc/start" });
+      expect(start.statusCode).toBe(302);
+      const authUrl = new URL(start.headers.location as string);
+      const txCookie = extractCookieHeader(start.headers["set-cookie"]);
+      capturedNonce = authUrl.searchParams.get("nonce") ?? "";
+      capturedChallenge = authUrl.searchParams.get("code_challenge") ?? "";
+      expect(capturedNonce).not.toBe("");
+      expect(capturedChallenge).not.toBe("");
+
+      const callback = await app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=hosted-code&state=${encodeURIComponent(authUrl.searchParams.get("state") ?? "")}`,
+        headers: { cookie: txCookie, accept: "application/json" },
+      });
+      expect(callback.statusCode).toBe(200);
+      expect(callback.json().role).toBe("security_admin");
+      expect(callback.json().roles).toEqual(["security_admin"]);
+      expect(verifiedEmailReceived).toBe(true);
+
+      const sessionCookie = extractCookieHeader(callback.headers["set-cookie"]);
+      const me = await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: sessionCookie } });
+      expect(me.statusCode).toBe(200);
+      expect(me.json().role).toBe("security_admin");
+
+      const csrf = await app.inject({ method: "GET", url: "/auth/csrf", headers: { cookie: sessionCookie } });
+      const csrfCookie = extractCookieHeader(csrf.headers["set-cookie"]);
+      const combinedCookie = [sessionCookie, csrfCookie].filter(Boolean).join("; ");
+      const csrfToken = (csrf.json() as { csrfToken: string }).csrfToken;
+      const agentId = randomUUID();
+
+      // A current security-admin membership passes the Control Plane admin gate.
+      // The chosen agent ID is intentionally absent, so the service returns 404.
+      const adminProbe = await app.inject({
+        method: "POST",
+        url: `/v1/agents/${agentId}/revoke`,
+        headers: { cookie: combinedCookie, "x-csrf-token": csrfToken },
+      });
+      expect(adminProbe.statusCode).toBe(404);
+
+      // Role changes are loaded from the database on the next request, not trusted from the cookie.
+      membershipRoles = ["auditor"];
+      const updatedMe = await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: sessionCookie } });
+      expect(updatedMe.statusCode).toBe(200);
+      expect(updatedMe.json().role).toBe("auditor");
+      const deniedAdmin = await app.inject({
+        method: "POST",
+        url: `/v1/agents/${agentId}/revoke`,
+        headers: { cookie: combinedCookie, "x-csrf-token": csrfToken },
+      });
+      expect(deniedAdmin.statusCode).toBe(403);
+
+      // Even with fresh MFA and a security-admin membership, target writes stay behind Gate G7.
+      membershipRoles = ["security_admin"];
+      const blockedWrite = await app.inject({
+        method: "POST",
+        url: `/v1/change-proposals/${randomUUID()}/approve`,
+        headers: { cookie: combinedCookie, "x-csrf-token": csrfToken },
+        payload: { preview_digest: "digest", policy_version: 1, reason: "test" },
+      });
+      expect(blockedWrite.statusCode).toBe(503);
+      expect(blockedWrite.json().error.code).toBe("POLICY_UNAVAILABLE");
+
+      // Membership revocation invalidates the session's access on the very next request.
+      membershipActive = false;
+      const revoked = await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: sessionCookie } });
+      expect(revoked.statusCode).toBe(401);
+      expect(revoked.json().error.code).toBe("UNAUTHENTICATED");
+    } finally {
+      process.env.NODE_ENV = previousNodeEnv;
+      await app.close();
+    }
+  });
+
   it("OpenAPI 3.1 contract aligns with all canonical error codes and core pilot endpoints", () => {
     const raw = readFileSync(resolve(ROOT, "docs/openapi/control-plane.v1.yaml"), "utf8");
     const spec = parseYamlDocument(raw) as {
