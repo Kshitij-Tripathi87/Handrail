@@ -472,9 +472,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
       const row = result.rows[0];
       if (!row) return null;
-      const activeRoles = (Array.isArray(row.active_roles) ? row.active_roles : [])
-        .map((role: unknown) => RbacRole.safeParse(String(role)))
-        .flatMap((parsed) => (parsed.success ? [parsed.data] : []));
+      const activeRoles: FederatedIdentityMembershipRow["roles"] = [];
+      const rawRoles: unknown[] = Array.isArray(row.active_roles) ? row.active_roles as unknown[] : [];
+      for (const role of rawRoles) {
+        const parsedRole = RbacRole.safeParse(String(role));
+        if (parsedRole.success) activeRoles.push(parsedRole.data);
+      }
       return {
         user: {
           id: String(row.id),
