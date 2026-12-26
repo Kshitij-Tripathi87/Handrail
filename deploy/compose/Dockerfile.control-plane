@@ -37,7 +37,7 @@ COPY packages/proposal-domain ./packages/proposal-domain
 COPY apps/control-plane-api ./apps/control-plane-api
 
 RUN pnpm --filter @handrail/control-plane-api... build \
-  && pnpm --filter @handrail/control-plane-api --prod --legacy --offline deploy /prod
+  && pnpm --filter @handrail/control-plane-api --prod --legacy deploy /prod
 
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 
