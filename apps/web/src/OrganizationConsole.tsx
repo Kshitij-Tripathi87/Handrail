@@ -55,6 +55,7 @@ export function OrganizationPage({
   const [usage, setUsage] = useState<OrganizationUsageInfo | null>(null);
   const [subInfo, setSubInfo] = useState<OrganizationSubscriptionInfo | null>(null);
   const [billingPreview, setBillingPreview] = useState<OrganizationBillingPreviewInfo | null>(null);
+  const billingQuote = billingPreview?.quote;
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
@@ -733,22 +734,22 @@ export function OrganizationPage({
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Active billable seats</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {billingPreview?.quote.billable_seats ?? "—"} / {billingPreview?.quote.max_active_seats ?? subInfo?.plan.max_active_seats ?? "—"}
+              {billingQuote?.billable_seats ?? "—"} / {billingQuote?.max_active_seats ?? subInfo?.plan.max_active_seats ?? "—"}
             </div>
             <div className="text-slate-500 mt-0.5">Active human memberships only; invitations and machine identities are excluded.</div>
           </div>
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Estimated monthly seat subtotal</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {billingPreview?.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
+              {billingQuote && billingQuote.pricing_configured && billingQuote.monthly_subtotal_minor !== null
                 ? formatMinorCurrency(
-                    billingPreview.quote.monthly_subtotal_minor ?? 0,
-                    billingPreview.quote.currency
+                    billingQuote.monthly_subtotal_minor,
+                    billingQuote.currency
                   )
                 : "Pricing not configured"}
             </div>
             <div className="text-slate-500 mt-0.5">
-              {billingPreview?.quote.pricing_configured ? "Taxes and proration are excluded." : "Configure the monthly seat price before collecting payment."}
+              {billingQuote?.pricing_configured ? "Taxes and proration are excluded." : "Configure the monthly seat price before collecting payment."}
             </div>
           </div>
           <div className="rounded border border-slate-200 p-3">
