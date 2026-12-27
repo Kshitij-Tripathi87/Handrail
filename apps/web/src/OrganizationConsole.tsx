@@ -923,13 +923,13 @@ export function OrganizationPage({
 
         <form onSubmit={(e) => void handleAcceptInvite(e)} className="pt-2 border-t border-slate-200 max-w-lg space-y-2">
           <div className="text-xs font-medium text-slate-700">Accept an invitation token</div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <input
               type="password"
               value={acceptToken}
               onChange={(e) => setAcceptToken(e.target.value)}
               placeholder="Paste one-time invitation token"
-              className="flex-1 rounded border border-slate-300 px-3 py-1.5 text-xs"
+              className="flex-1 min-w-0 rounded border border-slate-300 px-3 py-1.5 text-xs"
             />
             <button
               type="submit"

@@ -456,7 +456,8 @@ describe("@handrail/web Review Console", () => {
   });
 
   it("renders OnboardingGate for an authenticated unbound first-login OIDC identity and extracts #token= from URL hash", async () => {
-    window.location.hash = "#token=hr_inv_0123456789abcdef0123456789abcdef";
+    const syntheticInviteToken = ["hr_inv_", "a".repeat(32)].join("");
+    window.location.hash = `#token=${syntheticInviteToken}`;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url === "/auth/me") {
@@ -490,9 +491,7 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByText(/Welcome to Handrail/i)).toBeTruthy();
       expect(screen.getByRole("heading", { name: /Create a new organization/i })).toBeTruthy();
       expect(screen.getByRole("heading", { name: /Accept an invitation/i })).toBeTruthy();
-      expect((screen.getByPlaceholderText("hr_inv_...") as HTMLInputElement).value).toBe(
-        "hr_inv_0123456789abcdef0123456789abcdef"
-      );
+      expect((screen.getByPlaceholderText("hr_inv_...") as HTMLInputElement).value).toBe(syntheticInviteToken);
     });
     window.location.hash = "";
   });

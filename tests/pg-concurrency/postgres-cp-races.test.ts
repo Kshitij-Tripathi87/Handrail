@@ -1040,8 +1040,15 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(rls007.rows[0].relrowsecurity).toBe(true);
     expect(rls007.rows[0].relforcerowsecurity).toBe(true);
 
+    const edgeAdminUserId = randomUUID();
+    await adminPool.query(
+      "INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at) " +
+      "VALUES ($1, $2, $3, 'org_owner', 'active', TRUE, NULL, $4)",
+      [edgeAdminUserId, tenantA, "pg-edge-admin-" + edgeAdminUserId, clock.nowIso()]
+    );
+
     const adminHuman = {
-      id: adminAId,
+      id: edgeAdminUserId,
       tenantId: tenantA,
       role: "org_owner" as const,
       roles: ["org_owner" as const],

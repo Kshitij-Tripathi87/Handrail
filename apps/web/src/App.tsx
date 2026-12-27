@@ -2120,9 +2120,9 @@ function ConsoleShell({
   };
 
   return (
-    <div className="min-h-screen bg-[#f5f7fa] text-[#0f1c2e] flex flex-col">
+    <div className="min-h-screen bg-[#f5f7fa] text-[#0f1c2e] flex flex-col overflow-x-hidden">
       <header className="min-h-14 border-b border-[#dce3ec] bg-white px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 font-semibold text-[#0f1c2e]">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 font-semibold text-[#0f1c2e]">
           <ShieldAlert className="w-5 h-5 text-[#0b5cad]" />
           <span>Handrail</span>
           <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
@@ -2169,7 +2169,7 @@ function ConsoleShell({
         </div>
       </header>
 
-      <div className="flex-1 flex flex-col md:flex-row">
+      <div className="flex-1 flex flex-col md:flex-row min-w-0">
         <aside className="w-full md:w-56 border-b md:border-b-0 md:border-r border-[#dce3ec] bg-white p-3 sm:p-4">
           <nav aria-label="Main navigation" className="space-y-1">
             {NAV_ITEMS.map((item) => {
