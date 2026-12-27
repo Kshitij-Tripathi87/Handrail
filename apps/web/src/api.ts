@@ -159,6 +159,31 @@ export interface OrganizationUsageInfo {
   target_writes_authorized: false;
 }
 
+export interface MonthlySeatQuoteInfo {
+  billing_model: "per_active_human_seat";
+  billing_interval: "month";
+  currency: string;
+  billable_seats: number;
+  max_active_seats: number;
+  seats_remaining: number;
+  seat_price_minor: number | null;
+  monthly_subtotal_minor: number | null;
+  pricing_configured: boolean;
+  taxes_included: false;
+  target_writes_authorized: false;
+}
+export interface OrganizationBillingPreviewInfo {
+  tenant_id: string;
+  plan_code: string;
+  plan_version: number;
+  subscription_state: string;
+  current_period_start: string;
+  current_period_end: string;
+  quote: MonthlySeatQuoteInfo;
+  billing_collection_enabled: false;
+  note: string;
+}
+
 export interface OrganizationSubscriptionInfo {
   subscription: {
     id: string;
@@ -177,9 +202,13 @@ export interface OrganizationSubscriptionInfo {
     max_active_edges: number;
     max_active_seats: number;
     evidence_retention_days: number;
+    billing_model: "per_active_human_seat";
+    billing_interval: "month";
     target_writes_authorized: false;
   };
-  g7_customer_writes_enabled: boolean;
+  monthly_seat_quote: MonthlySeatQuoteInfo;
+  billing_provider_configured: boolean;
+  g7_customer_writes_enabled: false;
 }
 
 export interface EdgeGatewayInfo {
@@ -650,6 +679,8 @@ export const consoleApi = {
     requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),
   getOrganizationSubscription: (orgId: string) =>
     requestJson<OrganizationSubscriptionInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/subscription`),
+  getOrganizationBillingPreview: (orgId: string) =>
+    requestJson<OrganizationBillingPreviewInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/billing/preview`),
   getDemoStatus: async (): Promise<DemoStatusInfo | null> => {
     try {
       const res = await fetch("/demo/status", { credentials: "include" });

@@ -21,6 +21,7 @@ import {
   type IdentityOrganizationInfo,
   type NotificationDeliveryInfo,
   type OrganizationInvitationInfo,
+  type OrganizationBillingPreviewInfo,
   type OrganizationMemberInfo,
   type OrganizationProfileInfo,
   type OrganizationSubscriptionInfo,
@@ -47,6 +48,7 @@ export function OrganizationPage({
   const [orgAudit, setOrgAudit] = useState<ProposalEventRow[]>([]);
   const [usage, setUsage] = useState<OrganizationUsageInfo | null>(null);
   const [subInfo, setSubInfo] = useState<OrganizationSubscriptionInfo | null>(null);
+  const [billingPreview, setBillingPreview] = useState<OrganizationBillingPreviewInfo | null>(null);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
@@ -90,12 +92,13 @@ export function OrganizationPage({
     if (!session) return;
     setErr(null);
     try {
-      const [orgRes, memRes, invRes, usageRes, subRes, notifRes, auditRes, envRes, agRes, propRes] = await Promise.all([
+      const [orgRes, memRes, invRes, usageRes, subRes, billingRes, notifRes, auditRes, envRes, agRes, propRes] = await Promise.all([
         consoleApi.getOrganization(session.tenant_id),
         consoleApi.listMembers(session.tenant_id),
         consoleApi.listInvitations(session.tenant_id).catch(() => ({ invitations: [], nextCursor: null })),
         consoleApi.getOrganizationUsage(session.tenant_id).catch(() => null),
         consoleApi.getOrganizationSubscription(session.tenant_id).catch(() => null),
+        consoleApi.getOrganizationBillingPreview(session.tenant_id).catch(() => null),
         consoleApi.listOrganizationNotifications(session.tenant_id).catch(() => ({ notifications: [] })),
         consoleApi.listOrganizationAudit(session.tenant_id).catch(() => ({ events: [], nextCursor: null })),
         consoleApi.listEnvironments().catch(() => ({ environments: [] })),
@@ -112,6 +115,7 @@ export function OrganizationPage({
       setInvitations(invRes.invitations);
       setUsage(usageRes);
       setSubInfo(subRes);
+      setBillingPreview(billingRes);
       setNotifications(notifRes.notifications);
       setOrgAudit(auditRes.events);
       setEnvs(envRes.environments);
@@ -695,9 +699,9 @@ export function OrganizationPage({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
             <CreditCard className="w-4 h-4 text-sky-700" />
-            Usage, Quotas &amp; Plan Limits
+            Subscription, Seats &amp; Monthly Pricing
           </h2>
-          <span className="text-xs text-slate-500">Payment gateway integration deferred until post-demo</span>
+          <span className="text-xs text-slate-500">Per active human seat · monthly · estimate only</span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
           <div className="rounded border border-slate-200 p-3">
@@ -718,6 +722,26 @@ export function OrganizationPage({
             <div className="text-slate-500 mt-0.5 tabular-nums">
               Approvals: {usage?.totals_by_metric?.["approval.task_created"] ?? 0} | Verified executions:{" "}
               {usage?.totals_by_metric?.["execution.verified"] ?? 0}
+            </div>
+          </div>
+          <div className="rounded border border-slate-200 p-3">
+            <div className="text-slate-500">Active billable seats</div>
+            <div className="font-semibold text-slate-900 mt-1 tabular-nums">
+              {billingPreview?.quote.billable_seats ?? "—"} / {billingPreview?.quote.max_active_seats ?? subInfo?.plan.max_active_seats ?? "—"}
+            </div>
+            <div className="text-slate-500 mt-0.5">Active human memberships only; invitations and machine identities are excluded.</div>
+          </div>
+          <div className="rounded border border-slate-200 p-3">
+            <div className="text-slate-500">Estimated monthly seat subtotal</div>
+            <div className="font-semibold text-slate-900 mt-1 tabular-nums">
+              {billingPreview?.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
+                ? new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).format(
+                    billingPreview.quote.monthly_subtotal_minor / (10 ** new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).resolvedOptions().maximumFractionDigits)
+                  )
+                : "Pricing not configured"}
+            </div>
+            <div className="text-slate-500 mt-0.5">
+              {billingPreview?.quote.pricing_configured ? "Taxes and proration are excluded." : "Configure the monthly seat price before collecting payment."}
             </div>
           </div>
           <div className="rounded border border-slate-200 p-3">

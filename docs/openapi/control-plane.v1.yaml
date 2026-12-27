@@ -804,6 +804,18 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Subscription and plan state }
+  /v1/organizations/{id}/billing/preview:
+    get:
+      summary: Preview monthly active-human-seat pricing without collecting payment
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Current active billable seats, plan cap, seat price and estimated subtotal }
+        "503": { description: Billing preview storage unavailable }
   /auth/identity:
     get:
       summary: Inspect authenticated federated identity and discoverable organizations (works even before tenant selection)

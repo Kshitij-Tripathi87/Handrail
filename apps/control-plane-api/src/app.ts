@@ -12,7 +12,7 @@ import {
   SwitchActiveOrganizationRequestSchema,
   type RbacRole,
 } from "@handrail/contracts";
-import { QuotaReservationManager, SubscriptionManager, UsageLedger } from "@handrail/billing";
+import { DEFAULT_PLANS, QuotaReservationManager, SubscriptionManager, UsageLedger, loadBillingPricingConfig, quoteMonthlySeats, type BillingPricingConfig } from "@handrail/billing";
 import { EncryptedNotificationQueue, renderInvitationEmail } from "@handrail/notifications";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
@@ -145,6 +145,7 @@ export interface ControlPlaneAppOptions {
   usageLedger?: UsageLedger;
   quotaManager?: QuotaReservationManager;
   subscriptionManager?: SubscriptionManager;
+  billingPricing?: BillingPricingConfig;
   notificationQueue?: EncryptedNotificationQueue;
   invitationAcceptBaseUrl?: string;
   bodyLimitBytes?: number;
@@ -161,6 +162,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
   const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
   const subscriptionManager = opts.subscriptionManager ?? new SubscriptionManager(nowDate);
+  const billingPricing = opts.billingPricing ?? loadBillingPricingConfig(process.env);
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
     logger: opts.logger
@@ -534,6 +536,50 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
     req.cpEdge = edge;
     return edge;
+  }
+
+  function createInitialSubscription(tenantId: string) {
+    const now = nowDate();
+    const plan = DEFAULT_PLANS.shadow_pilot_v1;
+    return {
+      id: randomUUID(),
+      tenant_id: tenantId,
+      plan_code: plan.plan_code,
+      plan_version: plan.plan_version,
+      state: "trialing" as const,
+      provider: "none",
+      provider_subscription_id: null,
+      grace_until: null,
+      current_period_start: now.toISOString(),
+      current_period_end: new Date(now.getTime() + 30 * 86400_000).toISOString(),
+      billing_currency: billingPricing.currency,
+      seat_price_minor: billingPricing.monthlySeatPricesMinor[plan.plan_code] ?? null,
+      billing_interval: "month" as const,
+      last_billing_event_at: null,
+      read_only_enforced: false,
+      target_writes_authorized: false as const,
+      updated_at: now.toISOString(),
+    };
+  }
+
+  async function getDurableSubscription(tenantId: string) {
+    if (!opts.store.getOrCreateTenantSubscription) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Durable subscription storage is unavailable");
+    }
+    let subscription = await opts.store.getOrCreateTenantSubscription(createInitialSubscription(tenantId));
+    if (opts.store.expireTenantSubscriptionGrace) {
+      subscription = (await opts.store.expireTenantSubscriptionGrace(tenantId, nowDate().toISOString())) ?? subscription;
+    }
+    return subscription;
+  }
+
+  async function getMonthlySeatQuote(tenantId: string, planCode: string, seatPriceMinor: number | null) {
+    if (!opts.store.countBillableSeats) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Billable seat counting is unavailable");
+    }
+    const seats = await opts.store.countBillableSeats(tenantId);
+    const plan = DEFAULT_PLANS[planCode] ?? DEFAULT_PLANS.shadow_pilot_v1;
+    return quoteMonthlySeats(plan, seats, { currency: billingPricing.currency, seatPriceMinor });
   }
 
   async function recordUsageEventSafe(params: {
@@ -1465,7 +1511,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
           subject: identity.subject,
           verifiedEmail: identity.verifiedEmail,
         },
-        req.body
+        req.body,
+        Object.fromEntries(Object.values(DEFAULT_PLANS).map((plan) => [plan.plan_code, plan.max_active_seats]))
       );
 
       // Bind the newly accepted organization into the signed session immediately.
@@ -1675,17 +1722,16 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const human = await requireHuman(req);
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
-    const sub = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
-    const plan = subscriptionManager.getPlan(sub.plan_code);
+    const subscription = await getDurableSubscription(human.tenantId);
+    const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
     const periodKey = new Date(clockNow()).toISOString().slice(0, 7);
     const periodStartIso = `${periodKey}-01T00:00:00.000Z`;
-    const durableTotals: Record<string, number> = opts.store.summarizeDurableUsage
-      ? await opts.store.summarizeDurableUsage(human.tenantId, periodStartIso).catch(() => ({}) as Record<string, number>)
+    const durableTotals = opts.store.summarizeDurableUsage
+      ? await opts.store.summarizeDurableUsage(human.tenantId, periodStartIso)
       : {};
-    const memTotals = usageLedger.summarizeByTenant(human.tenantId);
-    const mergedTotals: Record<string, number> = { ...memTotals };
+    const totals: Record<string, number> = { ...usageLedger.summarizeByTenant(human.tenantId) };
     for (const [metric, total] of Object.entries(durableTotals)) {
-      mergedTotals[metric] = Math.max(mergedTotals[metric] ?? 0, total);
+      totals[metric] = Math.max(totals[metric] ?? 0, total);
     }
     return {
       tenant_id: human.tenantId,
@@ -1693,12 +1739,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
       monthly_proposal_quota: plan.monthly_proposal_quota,
-      committed_proposals: Math.max(
-        quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
-        mergedTotals["proposal.submitted"] ?? 0
-      ),
-      totals_by_metric: mergedTotals,
-      recent_events: usageLedger.listByTenant(human.tenantId).slice(-50),
+      committed_proposals: totals["proposal.submitted"] ?? 0,
+      totals_by_metric: totals,
       target_writes_authorized: false,
     };
   });
@@ -1707,13 +1749,37 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const human = await requireHuman(req);
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
-    const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
-    const plan = subscriptionManager.getPlan(subscription.plan_code);
+    const subscription = await getDurableSubscription(human.tenantId);
+    const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
+    const monthly_seat_quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor);
     return {
       subscription,
       plan,
-      billing_audit: subscriptionManager.listAudit(human.tenantId),
-      g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
+      monthly_seat_quote,
+      billing_provider_configured: subscription.provider !== "none",
+      g7_customer_writes_enabled: false,
+    };
+  });
+
+  app.get("/v1/organizations/:id/billing/preview", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    await opts.service.getOrganization(human, id);
+    const subscription = await getDurableSubscription(human.tenantId);
+    const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
+    const quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor);
+    return {
+      tenant_id: human.tenantId,
+      plan_code: plan.plan_code,
+      plan_version: plan.plan_version,
+      subscription_state: subscription.state,
+      current_period_start: subscription.current_period_start,
+      current_period_end: subscription.current_period_end,
+      quote,
+      billing_collection_enabled: false,
+      note: quote.pricing_configured
+        ? "Estimate only. No payment provider is connected; taxes and proration are not included."
+        : "Monthly seat pricing is not configured; no amount is inferred or charged.",
     };
   });
 
@@ -1729,35 +1795,37 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       for (const [k, v] of Object.entries(req.headers)) {
         headers[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
       }
-      const res = subscriptionManager.processWebhook(provider, { rawBody, headers });
-      if (!res.duplicate && opts.store.appendTenantAuditEvent) {
-        try {
-          await opts.store.appendTenantAuditEvent({
-            id: randomUUID(),
-            tenant_id: res.event.tenant_id,
-            aggregate_id: res.event.tenant_id,
-            event_type: `billing.${res.event.event_type}`,
-            actor_id: `billing:${provider}`,
-            actor_role: "system",
-            payload: {
-              provider,
-              provider_event_id: res.event.provider_event_id,
-              subscription_state: res.subscription.state,
-              plan_code: res.subscription.plan_code,
-              target_writes_authorized: false,
-            },
-            occurred_at: new Date(clockNow()).toISOString(),
-          });
-        } catch {
-          // Do not fail webhook acknowledgement if tenant audit append is unavailable in isolated tests.
-        }
+      const verified = subscriptionManager.verifyWebhook(provider, { rawBody, headers });
+      const plan = verified.plan_code ? DEFAULT_PLANS[verified.plan_code] : undefined;
+      if (verified.plan_code && !plan) {
+        throw new HandrailError("INVALID_REQUEST", "Billing webhook references an unknown Handrail plan");
       }
+      if (!opts.store.applyBillingWebhookAtomic) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Durable billing webhook storage is unavailable");
+      }
+      const result = await opts.store.applyBillingWebhookAtomic({
+        event: {
+          tenant_id: verified.tenant_id,
+          provider,
+          provider_event_id: verified.provider_event_id,
+          event_type: verified.event_type,
+          occurred_at: verified.occurred_at,
+          grace_until: verified.grace_until,
+          plan_code: plan?.plan_code,
+          plan_version: plan?.plan_version,
+          billing_currency: plan ? billingPricing.currency : undefined,
+          seat_price_minor: plan ? (billingPricing.monthlySeatPricesMinor[plan.plan_code] ?? null) : undefined,
+        },
+        initialSubscription: createInitialSubscription(verified.tenant_id),
+        nowIso: nowDate().toISOString(),
+      });
       return {
         received: true,
-        duplicate: res.duplicate,
-        subscription_state: res.subscription.state,
-        plan_code: res.subscription.plan_code,
-        read_only_enforced: res.subscription.read_only_enforced,
+        duplicate: result.duplicate,
+        stale_event: result.stale_event,
+        subscription_state: result.subscription.state,
+        plan_code: result.subscription.plan_code,
+        read_only_enforced: result.subscription.read_only_enforced,
         target_writes_authorized: false,
       };
     });
