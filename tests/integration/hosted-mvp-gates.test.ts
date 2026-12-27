@@ -126,6 +126,14 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       oidc,
       usageLedger,
       subscriptionManager,
+      billingPricing: {
+        currency: "USD",
+        monthlySeatPricesMinor: {
+          shadow_pilot_v1: 1500,
+          hosted_team_v1: 2500,
+          hosted_enterprise_v1: 5000,
+        },
+      },
       notificationQueue,
       invitationAcceptBaseUrl: "https://console.handrail.example",
     });
@@ -766,6 +774,113 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       expect(auditWhileSuspended.statusCode).toBe(200);
     } finally {
       process.env.NODE_ENV = prevEnv;
+      await env.app.close();
+    }
+  });
+
+  it("G6: persists tenant subscription state and calculates monthly active-human-seat billing", async () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const env = await buildHostedEnv("hosted-seat-billing");
+    h = env.harness;
+    try {
+      const owner = await env.oidcLogin({
+        sub: "billing-owner",
+        email: "billing-owner@acme.test",
+        emailVerified: true,
+        withMfa: true,
+      });
+      expect(owner.callbackStatus).toBe(200);
+
+      const firstPreview = await env.app.inject({
+        method: "GET",
+        url: `/v1/organizations/${h.tenantAId}/billing/preview`,
+        headers: { cookie: owner.cookie },
+      });
+      expect(firstPreview.statusCode).toBe(200);
+      const initial = firstPreview.json();
+      expect(initial.quote.billing_model).toBe("per_active_human_seat");
+      expect(initial.quote.billing_interval).toBe("month");
+      expect(initial.quote.currency).toBe("USD");
+      expect(initial.quote.pricing_configured).toBe(true);
+      expect(initial.quote.seat_price_minor).toBe(1500);
+      expect(initial.quote.monthly_subtotal_minor).toBe(initial.quote.billable_seats * 1500);
+      expect(initial.billing_collection_enabled).toBe(false);
+
+      const stored = await h.store.getOrCreateTenantSubscription!({
+        id: randomUUID(),
+        tenant_id: h.tenantAId,
+        plan_code: "shadow_pilot_v1",
+        plan_version: 1,
+        state: "trialing",
+        provider: "none",
+        provider_subscription_id: null,
+        grace_until: null,
+        current_period_start: h.clock.nowIso(),
+        current_period_end: new Date(h.clock.nowMs() + 30 * 86400_000).toISOString(),
+        billing_currency: "USD",
+        seat_price_minor: 1500,
+        billing_interval: "month",
+        last_billing_event_at: null,
+        read_only_enforced: false,
+        target_writes_authorized: false,
+        updated_at: h.clock.nowIso(),
+      });
+      expect(stored.tenant_id).toBe(h.tenantAId);
+      expect(stored.seat_price_minor).toBe(1500);
+
+      const sendWebhook = async (eventId: string, occurredAt: string) => {
+        const rawBody = JSON.stringify({
+          provider: "mock",
+          provider_event_id: eventId,
+          event_type: "subscription.activated",
+          tenant_id: h!.tenantAId,
+          plan_code: "hosted_team_v1",
+          occurred_at: occurredAt,
+        });
+        const timestamp = Math.floor(h!.clock.nowMs() / 1000);
+        return env.app.inject({
+          method: "POST",
+          url: "/v1/billing/webhooks/mock",
+          headers: {
+            "content-type": "application/json",
+            "x-handrail-billing-signature": env.billingProvider.signPayload(rawBody, timestamp),
+            "x-handrail-billing-timestamp": String(timestamp),
+          },
+          payload: rawBody,
+        });
+      };
+
+      const eventTime = h.clock.nowIso();
+      const activated = await sendWebhook("evt-hosted-billing-1", eventTime);
+      expect(activated.statusCode).toBe(200);
+      expect(activated.json().duplicate).toBe(false);
+      expect(activated.json().subscription_state).toBe("active");
+      expect(activated.json().target_writes_authorized).toBe(false);
+
+      const duplicate = await sendWebhook("evt-hosted-billing-1", eventTime);
+      expect(duplicate.statusCode).toBe(200);
+      expect(duplicate.json().duplicate).toBe(true);
+
+      const stale = await sendWebhook(
+        "evt-hosted-billing-stale",
+        new Date(h.clock.nowMs() - 60_000).toISOString()
+      );
+      expect(stale.statusCode).toBe(200);
+      expect(stale.json().stale_event).toBe(true);
+
+      const teamPreview = await env.app.inject({
+        method: "GET",
+        url: `/v1/organizations/${h.tenantAId}/billing/preview`,
+        headers: { cookie: owner.cookie },
+      });
+      expect(teamPreview.statusCode).toBe(200);
+      const team = teamPreview.json();
+      expect(team.plan_code).toBe("hosted_team_v1");
+      expect(team.quote.seat_price_minor).toBe(2500);
+      expect(team.quote.monthly_subtotal_minor).toBe(team.quote.billable_seats * 2500);
+    } finally {
+      process.env.NODE_ENV = previousNodeEnv;
       await env.app.close();
     }
   });
