@@ -18,11 +18,13 @@ import {
 } from "@handrail/proposal-domain";
 import { buildControlPlaneApp, OutboxWakeupHub } from "./app.js";
 import type { OidcConfig } from "./oidc.js";
+import { parseSeatPriceCatalog, type SeatPriceCatalog } from "@handrail/billing";
 export * from "./app.js";
 export * from "./oidc.js";
 
 export interface ValidatedControlPlaneConfig {
   isProd: boolean;
+  seatPriceCatalog: SeatPriceCatalog;
   port: number;
   sqlitePath?: string;
   databaseUrl?: string;
@@ -139,6 +141,7 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
 
   return {
     isProd,
+    seatPriceCatalog: parseSeatPriceCatalog(resolveSecretValue(env, "HANDRAIL_BILLING_PRICE_CATALOG_JSON")),
     port: Number(env.PORT ?? 3000),
     sqlitePath,
     databaseUrl: databaseUrl ?? (isProd ? undefined : "postgres://handrail:handrail@localhost:5432/handrail"),
@@ -287,6 +290,7 @@ async function main() {
     csrfSecret: cfg.csrfSecret,
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
+    seatPriceCatalog: cfg.seatPriceCatalog,
     wakeupHub,
     notificationQueue,
     invitationAcceptBaseUrl,

@@ -3666,6 +3666,23 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async countActiveBillableSeats(tenantId: string): Promise<number> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ active_seats: string }>(
+        `SELECT COUNT(*)::text AS active_seats
+         FROM identity_memberships m
+         INNER JOIN users u
+           ON u.tenant_id = m.tenant_id
+          AND u.id = m.user_id
+         WHERE m.tenant_id = $1
+           AND m.status = 'active'
+           AND u.status = 'active'`,
+        [tenantId]
+      );
+      return Number(res.rows[0]?.active_seats ?? 0);
+    });
+  }
+
   async recordDurableUsageEvent(event: DurableUsageEventInput): Promise<{ duplicate: boolean }> {
     return this.runInTenantTx(event.tenant_id, async (client) => {
       const res = await client.query(

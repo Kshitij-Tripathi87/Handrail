@@ -12,7 +12,7 @@ import {
   SwitchActiveOrganizationRequestSchema,
   type RbacRole,
 } from "@handrail/contracts";
-import { QuotaReservationManager, SubscriptionManager, UsageLedger } from "@handrail/billing";
+import { QuotaReservationManager, SubscriptionManager, UsageLedger, quoteMonthlySeatPrice, type SeatPriceCatalog } from "@handrail/billing";
 import { EncryptedNotificationQueue, renderInvitationEmail } from "@handrail/notifications";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
@@ -144,6 +144,7 @@ export interface ControlPlaneAppOptions {
   usageLedger?: UsageLedger;
   quotaManager?: QuotaReservationManager;
   subscriptionManager?: SubscriptionManager;
+  seatPriceCatalog?: SeatPriceCatalog;
   notificationQueue?: EncryptedNotificationQueue;
   invitationAcceptBaseUrl?: string;
   bodyLimitBytes?: number;
@@ -1703,9 +1704,15 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     await opts.service.getOrganization(human, id);
     const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
     const plan = subscriptionManager.getPlan(subscription.plan_code);
+    const activeSeats = opts.store.countActiveBillableSeats
+      ? await opts.store.countActiveBillableSeats(human.tenantId)
+      : 0;
+    const seatBilling = quoteMonthlySeatPrice(plan, activeSeats, opts.seatPriceCatalog ?? {});
     return {
       subscription,
       plan,
+      seat_billing: { available: true as const, ...seatBilling },
+      billing_collection_status: "not_configured" as const,
       billing_audit: subscriptionManager.listAudit(human.tenantId),
       g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
     };

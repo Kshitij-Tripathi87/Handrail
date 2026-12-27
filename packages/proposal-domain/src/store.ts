@@ -546,6 +546,8 @@ export interface ControlPlaneStore {
   }): Promise<EdgeCredentialRow | null>;
   recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
+  /** Counts active human seats for exactly this tenant; excludes pending invitations and machines. */
+  countActiveBillableSeats?(tenantId: string): Promise<number>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;

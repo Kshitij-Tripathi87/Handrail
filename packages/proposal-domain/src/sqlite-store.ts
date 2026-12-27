@@ -3828,6 +3828,23 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async countActiveBillableSeats(tenantId: string): Promise<number> {
+    if (!this.hasIdentitySchema) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS active_seats
+         FROM identity_memberships m
+         INNER JOIN users u
+           ON u.tenant_id = m.tenant_id
+          AND u.id = m.user_id
+         WHERE m.tenant_id = ?
+           AND m.status = 'active'
+           AND u.status = 'active'`
+      )
+      .get(tenantId) as { active_seats?: number } | undefined;
+    return Number(row?.active_seats ?? 0);
+  }
+
   async recordDurableUsageEvent(event: DurableUsageEventInput): Promise<{ duplicate: boolean }> {
     if (!this.hasBillingSchema) return { duplicate: false };
     const res = this.db

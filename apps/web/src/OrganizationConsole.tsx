@@ -32,6 +32,12 @@ import {
 
 const HUMAN_ROLE_OPTIONS = ["auditor", "reviewer", "policy_admin", "security_admin", "org_owner"] as const;
 
+function formatMinorAmount(amountMinor: number, currency: string): string {
+  const formatter = new Intl.NumberFormat(undefined, { style: "currency", currency });
+  const fractionDigits = formatter.resolvedOptions().maximumFractionDigits;
+  return formatter.format(amountMinor / 10 ** fractionDigits);
+}
+
 export function OrganizationPage({
   session,
   onSessionChange,
@@ -690,16 +696,16 @@ export function OrganizationPage({
         </section>
       </div>
 
-      {/* Usage, Quotas & Entitlement Visibility (Payments Deferred) */}
+      {/* Monthly per-seat commercial model and usage visibility */}
       <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
             <CreditCard className="w-4 h-4 text-sky-700" />
             Usage, Quotas &amp; Plan Limits
           </h2>
-          <span className="text-xs text-slate-500">Payment gateway integration deferred until post-demo</span>
+          <span className="text-xs text-slate-500">Monthly per-active-seat pricing · payment collection not configured</span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 text-xs">
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Current plan</div>
             <div className="font-semibold text-slate-900 mt-1">
@@ -708,6 +714,31 @@ export function OrganizationPage({
             <div className="font-mono text-slate-500 mt-0.5">
               {subInfo?.subscription.plan_code ?? "shadow_pilot_v1"} ({subInfo?.subscription.state ?? "trialing"})
             </div>
+          </div>
+          <div className="rounded border border-slate-200 p-3">
+            <div className="text-slate-500">Billable human seats</div>
+            <div className="font-semibold text-slate-900 mt-1 tabular-nums">
+              {subInfo?.seat_billing.active_seats ?? 0} / {subInfo?.seat_billing.maximum_seats ?? 0}
+            </div>
+            <div className="text-slate-500 mt-0.5">
+              Active memberships only; pending invitations and machine identities are excluded.
+            </div>
+          </div>
+          <div className="rounded border border-slate-200 p-3">
+            <div className="text-slate-500">Estimated monthly seat charge</div>
+            <div className="font-semibold text-slate-900 mt-1 tabular-nums">
+              {subInfo?.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.monthly_total_minor !== null
+                ? formatMinorAmount(subInfo.seat_billing.monthly_total_minor, subInfo.seat_billing.currency)
+                : "Price not configured"}
+            </div>
+            <div className="text-slate-500 mt-0.5">
+              {subInfo?.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.unit_amount_minor !== null
+                ? `${formatMinorAmount(subInfo.seat_billing.unit_amount_minor, subInfo.seat_billing.currency)} per active seat / month`
+                : "Platform operator must configure the per-seat price before a charge can be quoted."}
+            </div>
+            {subInfo?.seat_billing.over_plan_seat_limit && (
+              <div className="mt-1 text-amber-800">Current active seats exceed this plan's seat limit.</div>
+            )}
           </div>
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Monthly proposal usage ({usage?.period_key ?? "current"})</div>

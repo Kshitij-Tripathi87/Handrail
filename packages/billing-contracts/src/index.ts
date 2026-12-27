@@ -62,6 +62,17 @@ export const SubscriptionState = z.enum([
 ]);
 export type SubscriptionState = z.infer<typeof SubscriptionState>;
 
+export const SeatPriceEntrySchema = z.object({
+  /** Price in the currency's minor unit (e.g. paise for INR, cents for USD). */
+  unit_amount_minor: z.number().int().safe().positive(),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  billing_interval: z.literal("month").default("month"),
+  minimum_seats: z.number().int().positive().default(1),
+}).strict();
+export const SeatPriceCatalogSchema = z.record(SeatPriceEntrySchema);
+export type SeatPriceEntry = z.infer<typeof SeatPriceEntrySchema>;
+export type SeatPriceCatalog = z.infer<typeof SeatPriceCatalogSchema>;
+
 export interface PlanDefinition {
   plan_code: string;
   plan_version: number;
