@@ -942,6 +942,40 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(acceptWinners).toHaveLength(1);
     expect(acceptConflicts).toHaveLength(4);
 
+    // Seat admission is checked atomically at acceptance, not at invitation creation.
+    // This organization already has its owner and the accepted invitee, so a one-seat cap must reject the next member.
+    const secondInviteeSub = "pg-seat-cap-" + randomUUID();
+    const secondInviteeEmail = "seat-cap.pg@example.test";
+    const secondInviteeId = await store.upsertFederatedIdentity({
+      issuer,
+      subject: secondInviteeSub,
+      email: secondInviteeEmail,
+      emailVerified: true,
+    });
+    const secondRawToken = "hr_inv_" + randomBytes(32).toString("hex");
+    const secondTokenHash = createHash("sha256").update(secondRawToken, "utf8").digest("hex");
+    await store.createInvitationAtomic({
+      id: randomUUID(),
+      tenantId: tenantA,
+      emailNormalized: secondInviteeEmail,
+      roles: ["reviewer"],
+      tokenHash: secondTokenHash,
+      policyVersion: 1,
+      invitedByUserId: ownerUserId,
+      actorRole: "org_owner",
+      expiresAtIso: new Date(clock.nowMs() + 3600_000).toISOString(),
+      nowIso,
+    });
+    await expect(store.acceptInvitationAtomic({
+      tokenHash: secondTokenHash,
+      identityId: secondInviteeId,
+      identitySubject: secondInviteeSub,
+      verifiedEmailNormalized: secondInviteeEmail,
+      nowIso,
+      maxActiveSeatsByPlan: { shadow_pilot_v1: 1 },
+    })).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+    expect(await store.getActiveFederatedIdentityMembership(tenantA, secondInviteeId)).toBeNull();
+
     // Multi-tenant discovery via SECURITY DEFINER helper lists tenantA membership without exposing identity_accounts directly
     const discovered = await store.listIdentityOrganizations(inviteeId);
     expect(discovered.some((m) => m.tenant_id === tenantA && m.roles.includes("reviewer"))).toBe(true);
