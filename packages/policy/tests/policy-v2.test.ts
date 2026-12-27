@@ -70,6 +70,15 @@ describe("@handrail/policy v2", () => {
     expect(
       evaluateProposalPolicy({ ...base, proposedUpdates: { support_tier: "standard" } }).decision
     ).toBe("NO_OP");
+
+    // Non-zero rowCount without before-state fails closed instead of misclassifying as NO_OP
+    expect(
+      evaluateProposalPolicy({ ...base, rowCount: 1, beforeRows: [] })
+    ).toMatchObject({
+      decision: "DENY",
+      ruleId: "missing_before_state",
+      errorCode: "POLICY_DENY",
+    });
   });
 
   it("redacts sensitive columns while preserving display_columns (T22)", () => {

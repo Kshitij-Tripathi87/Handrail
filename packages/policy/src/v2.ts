@@ -192,6 +192,18 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
     };
   }
 
+  if (input.beforeRows.length === 0) {
+    return {
+      decision: "DENY",
+      reason: "Preview matched rows but supplied no before-state snapshot",
+      ruleId: "missing_before_state",
+      terminalReason: "policy_denied",
+      errorCode: "POLICY_DENY",
+      policyVersion: input.policy.version,
+      policyDigest: input.policyDigest,
+    };
+  }
+
   const hasMutation = input.beforeRows.some((row) =>
     Object.entries(input.proposedUpdates).some(([col, val]) => row[col] !== val)
   );

@@ -347,6 +347,13 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     });
 
     // Claim & complete preview to move proposal to PENDING_REVIEW
+    const sampleRedactedDiff = [
+      {
+        before: { customer_id: "cus_101", support_tier: "standard" },
+        after: { customer_id: "cus_101", support_tier: "priority" },
+        redacted_columns: ["email", "phone", "payment_reference"],
+      },
+    ];
     let assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
     while (assignment && assignment.proposal.proposal_id !== proposal.id) {
       await service.edgeCompleteWork(tenantA, {
@@ -360,7 +367,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         target_set_digest: sha256Hex(["cus_101"]),
         preview_digest: sha256Hex({ p: assignment.proposal.proposal_id }),
         policy_decision: "REQUIRE_APPROVAL",
-        redacted_diff: [],
+        redacted_diff: sampleRedactedDiff,
       });
       assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
     }
@@ -377,7 +384,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       target_set_digest: sha256Hex(["cus_101"]),
       preview_digest: previewDigest,
       policy_decision: "REQUIRE_APPROVAL",
-      redacted_diff: [],
+      redacted_diff: sampleRedactedDiff,
     });
 
     const settled = await Promise.allSettled(
