@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_PLANS } from "@handrail/billing-contracts";
 import {
   MockBillingProvider,
+  loadBillingPricingConfig,
+  quoteMonthlySeats,
   QuotaReservationManager,
   SubscriptionManager,
   UsageLedger,
@@ -10,6 +12,42 @@ import {
 
 describe("@handrail/billing Gate G5 (usage idempotency, quota races, verified webhooks, G7 separation)", () => {
   const tenantId = randomUUID();
+
+  it("calculates monthly active-human-seat pricing using integer minor units", () => {
+    const config = loadBillingPricingConfig({
+      HANDRAIL_BILLING_CURRENCY: "INR",
+      HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: "125000",
+    });
+    const quote = quoteMonthlySeats(DEFAULT_PLANS.hosted_team_v1, 3, {
+      currency: config.currency,
+      seatPriceMinor: config.monthlySeatPricesMinor.hosted_team_v1,
+    });
+    expect(quote.billing_model).toBe("per_active_human_seat");
+    expect(quote.billing_interval).toBe("month");
+    expect(quote.currency).toBe("INR");
+    expect(quote.billable_seats).toBe(3);
+    expect(quote.max_active_seats).toBe(50);
+    expect(quote.monthly_subtotal_minor).toBe(375000);
+    expect(quote.target_writes_authorized).toBe(false);
+  });
+
+  it("never interprets a missing monthly seat rate as a free plan", () => {
+    const config = loadBillingPricingConfig({ HANDRAIL_BILLING_CURRENCY: "USD" });
+    const quote = quoteMonthlySeats(DEFAULT_PLANS.shadow_pilot_v1, 2, {
+      currency: config.currency,
+      seatPriceMinor: config.monthlySeatPricesMinor.shadow_pilot_v1,
+    });
+    expect(quote.pricing_configured).toBe(false);
+    expect(quote.seat_price_minor).toBeNull();
+    expect(quote.monthly_subtotal_minor).toBeNull();
+  });
+
+  it("rejects malformed currency, negative prices and unsafe subtotal arithmetic", () => {
+    expect(() => loadBillingPricingConfig({ HANDRAIL_BILLING_CURRENCY: "US" })).toThrow(/currency/i);
+    expect(() => loadBillingPricingConfig({ HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: "-1" })).toThrow(/non-negative/i);
+    expect(() => quoteMonthlySeats(DEFAULT_PLANS.hosted_team_v1, -1, { currency: "USD", seatPriceMinor: 100 })).toThrow(/seats/i);
+    expect(() => quoteMonthlySeats(DEFAULT_PLANS.hosted_team_v1, Number.MAX_SAFE_INTEGER, { currency: "USD", seatPriceMinor: 2 })).toThrow(/subtotal/i);
+  });
 
   it("enforces idempotent usage ledger and append-only adjustment corrections", () => {
     const ledger = new UsageLedger(() => new Date("2026-12-26T12:00:00.000Z"));
