@@ -55,7 +55,10 @@ describe("@handrail/billing Gate G5 (usage idempotency, quota races, verified we
 
   it("rejects malformed currency, negative prices and unsafe subtotal arithmetic", () => {
     expect(() => loadBillingPricingConfig({ HANDRAIL_BILLING_CURRENCY: "US" })).toThrow(/currency/i);
-    expect(() => loadBillingPricingConfig({ HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: "-1" })).toThrow(/non-negative/i);
+    expect(() => loadBillingPricingConfig({
+      HANDRAIL_BILLING_CURRENCY: "USD",
+      HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: "-1",
+    })).toThrow(/non-negative/i);
     expect(() => quoteMonthlySeats(DEFAULT_PLANS.hosted_team_v1, -1, { currency: "USD", seatPriceMinor: 100 })).toThrow(/seats/i);
     expect(() => quoteMonthlySeats(DEFAULT_PLANS.hosted_team_v1, Number.MAX_SAFE_INTEGER, { currency: "USD", seatPriceMinor: 2 })).toThrow(/subtotal/i);
   });

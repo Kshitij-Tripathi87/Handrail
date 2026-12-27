@@ -785,8 +785,8 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
     h = env.harness;
     try {
       const owner = await env.oidcLogin({
-        sub: "billing-owner",
-        email: "billing-owner@acme.test",
+        sub: "org_owner",
+        email: "owner@acme.test",
         emailVerified: true,
         withMfa: true,
       });
