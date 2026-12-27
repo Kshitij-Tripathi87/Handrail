@@ -35,6 +35,8 @@ import {
   type CreateProposalAtomicResult,
   type DelegationChainRow,
   type DurableUsageEventInput,
+  type DurableTenantSubscriptionRow,
+  type DurableBillingWebhookInput,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -2586,6 +2588,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     identitySubject: string;
     verifiedEmailNormalized: string;
     nowIso: string;
+    maxActiveSeatsByPlan?: Record<string, number>;
   }): Promise<{
     invitation: OrganizationInvitationRow;
     membership: IdentityOrganizationSummary;
@@ -2602,6 +2605,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const invitationId = String(meta.invitation_id);
 
     return this.runInTenantTx(tenantId, async (client) => {
+      await client.query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
       const locked = await client.query(
         `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [tenantId, invitationId]
@@ -2639,10 +2643,25 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       const invitedRoles = parseJsonField<HumanRbacRole[]>(inv.role_keys_json);
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
 
-      const existingM = await client.query<{ id: string; user_id: string }>(
-        `SELECT id, user_id FROM identity_memberships WHERE tenant_id = $1 AND identity_id = $2`,
+      const existingM = await client.query<{ id: string; user_id: string; membership_status: string; user_status: string }>(
+        "SELECT m.id, m.user_id, m.status AS membership_status, u.status AS user_status " +
+        "FROM identity_memberships m JOIN users u ON u.tenant_id=m.tenant_id AND u.id=m.user_id " +
+        "WHERE m.tenant_id=$1 AND m.identity_id=$2",
         [tenantId, params.identityId]
       );
+      const alreadyBillable = existingM.rows[0]?.membership_status === "active" && existingM.rows[0]?.user_status === "active";
+      if (!alreadyBillable && params.maxActiveSeatsByPlan) {
+        const sub = await client.query<{ plan_code: string }>("SELECT plan_code FROM tenant_subscriptions WHERE tenant_id=$1", [tenantId]);
+        const planCode = sub.rows[0]?.plan_code ?? "shadow_pilot_v1";
+        const limit = params.maxActiveSeatsByPlan[planCode] ?? params.maxActiveSeatsByPlan.shadow_pilot_v1;
+        const total = await client.query<{ total: number }>(
+          "SELECT COUNT(DISTINCT u.id)::int AS total FROM users u " +
+          "LEFT JOIN identity_memberships m ON m.tenant_id=u.tenant_id AND m.user_id=u.id " +
+          "WHERE u.tenant_id=$1 AND u.status='active' AND COALESCE(m.status,'active')='active'", [tenantId]);
+        if (limit !== undefined && Number(total.rows[0]?.total ?? 0) >= limit) {
+          throw new HandrailError("STATE_CONFLICT", "Organization has reached its " + limit + "-seat limit on plan '" + planCode + "'");
+        }
+      }
       let userId: string;
       if (existingM.rows[0]) {
         userId = String(existingM.rows[0].user_id);
@@ -3663,6 +3682,95 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       });
 
       return { ...mapped, revoked_at: params.nowIso };
+    });
+  }
+
+
+  async getOrCreateTenantSubscription(initial: DurableTenantSubscriptionRow): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(initial.tenant_id, async (client) => {
+      await client.query(
+        "INSERT INTO tenant_subscriptions (id,tenant_id,plan_code,plan_version,state,provider,provider_subscription_id,grace_until,current_period_start,current_period_end,read_only_enforced,updated_at,billing_currency,seat_price_minor,billing_interval,last_billing_event_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (tenant_id) DO NOTHING",
+        [initial.id,initial.tenant_id,initial.plan_code,initial.plan_version,initial.state,initial.provider,initial.provider_subscription_id,initial.grace_until,initial.current_period_start,initial.current_period_end,initial.read_only_enforced,initial.updated_at,initial.billing_currency,initial.seat_price_minor,initial.billing_interval,initial.last_billing_event_at]
+      );
+      const result = await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1",[initial.tenant_id]);
+      if (!result.rows[0]) throw new HandrailError("POLICY_UNAVAILABLE","Tenant subscription could not be loaded");
+      return this.mapPgTenantSubscription(result.rows[0]);
+    });
+  }
+
+  private mapPgTenantSubscription(r: Record<string,unknown>): DurableTenantSubscriptionRow {
+    return {
+      id:String(r.id),tenant_id:String(r.tenant_id),plan_code:String(r.plan_code),plan_version:Number(r.plan_version),
+      state:String(r.state) as DurableTenantSubscriptionRow["state"],provider:String(r.provider),
+      provider_subscription_id:r.provider_subscription_id?String(r.provider_subscription_id):null,
+      grace_until:r.grace_until?new Date(String(r.grace_until)).toISOString():null,
+      current_period_start:new Date(String(r.current_period_start)).toISOString(),
+      current_period_end:new Date(String(r.current_period_end)).toISOString(),
+      billing_currency:String(r.billing_currency??"USD"),
+      seat_price_minor:r.seat_price_minor===null||r.seat_price_minor===undefined?null:Number(r.seat_price_minor),
+      billing_interval:"month",last_billing_event_at:r.last_billing_event_at?new Date(String(r.last_billing_event_at)).toISOString():null,
+      read_only_enforced:Boolean(r.read_only_enforced),target_writes_authorized:false,updated_at:new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async applyBillingWebhookAtomic(params: {event:DurableBillingWebhookInput;initialSubscription:DurableTenantSubscriptionRow;nowIso:string}): Promise<{duplicate:boolean;stale_event:boolean;subscription:DurableTenantSubscriptionRow}> {
+    const {event,initialSubscription}=params;
+    return this.runInTenantTx(event.tenant_id,async(client)=>{
+      await client.query(
+        "INSERT INTO tenant_subscriptions (id,tenant_id,plan_code,plan_version,state,provider,provider_subscription_id,grace_until,current_period_start,current_period_end,read_only_enforced,updated_at,billing_currency,seat_price_minor,billing_interval,last_billing_event_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (tenant_id) DO NOTHING",
+        [initialSubscription.id,initialSubscription.tenant_id,initialSubscription.plan_code,initialSubscription.plan_version,initialSubscription.state,initialSubscription.provider,initialSubscription.provider_subscription_id,initialSubscription.grace_until,initialSubscription.current_period_start,initialSubscription.current_period_end,initialSubscription.read_only_enforced,initialSubscription.updated_at,initialSubscription.billing_currency,initialSubscription.seat_price_minor,initialSubscription.billing_interval,initialSubscription.last_billing_event_at]
+      );
+      const locked=await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1 FOR UPDATE",[event.tenant_id]);
+      if(!locked.rows[0]) throw new HandrailError("POLICY_UNAVAILABLE","Tenant subscription could not be locked");
+      const claim=await client.query(
+        "INSERT INTO billing_webhook_dedupe(provider,provider_event_id,tenant_id,event_type,processed_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(provider,provider_event_id) DO NOTHING RETURNING provider_event_id",
+        [event.provider,event.provider_event_id,event.tenant_id,event.event_type,params.nowIso]
+      );
+      const current=this.mapPgTenantSubscription(locked.rows[0]);
+      if((claim.rowCount??0)===0) return {duplicate:true,stale_event:false,subscription:current};
+      if(current.last_billing_event_at && event.occurred_at<=current.last_billing_event_at){
+        await this.appendAudit(client,{id:randomUUID(),tenant_id:event.tenant_id,aggregate_id:event.tenant_id,event_type:"billing.webhook_stale",actor_id:"billing:"+event.provider,actor_role:"system",payload:{provider_event_id:event.provider_event_id,event_type:event.event_type},occurred_at:params.nowIso});
+        return {duplicate:false,stale_event:true,subscription:current};
+      }
+      let state=current.state;
+      let grace=current.grace_until;
+      let readOnly=current.read_only_enforced;
+      switch(event.event_type){
+        case "subscription.activated":
+        case "payment.succeeded": state="active";grace=null;readOnly=false;break;
+        case "payment.failed": state="past_due";readOnly=false;break;
+        case "subscription.grace_started": state="grace_period";grace=event.grace_until??new Date(Date.parse(params.nowIso)+7*86400000).toISOString();readOnly=false;break;
+        case "subscription.suspended":
+        case "charge.disputed":
+        case "charge.refunded": state="suspended";readOnly=true;break;
+        case "subscription.cancelled": state="cancelled";readOnly=true;break;
+      }
+      const planCode=event.plan_code??current.plan_code;
+      const planVersion=event.plan_version??current.plan_version;
+      const currency=event.plan_code?(event.billing_currency??current.billing_currency):current.billing_currency;
+      const seatPrice=event.plan_code?(event.seat_price_minor??null):current.seat_price_minor;
+      await client.query(
+        "UPDATE tenant_subscriptions SET plan_code=$1,plan_version=$2,state=$3,provider=$4,grace_until=$5,read_only_enforced=$6,billing_currency=$7,seat_price_minor=$8,last_billing_event_at=$9,updated_at=$10 WHERE tenant_id=$11",
+        [planCode,planVersion,state,event.provider,grace,readOnly,currency,seatPrice,event.occurred_at,params.nowIso,event.tenant_id]
+      );
+      await this.appendAudit(client,{id:randomUUID(),tenant_id:event.tenant_id,aggregate_id:event.tenant_id,event_type:"billing."+event.event_type,actor_id:"billing:"+event.provider,actor_role:"system",payload:{provider_event_id:event.provider_event_id,plan_code:planCode,state,billing_currency:currency,seat_price_minor:seatPrice,target_writes_authorized:false},occurred_at:params.nowIso});
+      const updated=await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1",[event.tenant_id]);
+      return {duplicate:false,stale_event:false,subscription:this.mapPgTenantSubscription(updated.rows[0])};
+    });
+  }
+
+  async expireTenantSubscriptionGrace(tenantId:string,nowIso:string):Promise<DurableTenantSubscriptionRow|null>{
+    return this.runInTenantTx(tenantId,async(client)=>{
+      await client.query("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=$2",[tenantId,nowIso]);
+      const result=await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1",[tenantId]);
+      return result.rows[0]?this.mapPgTenantSubscription(result.rows[0]):null;
+    });
+  }
+
+  async countBillableSeats(tenantId:string):Promise<number>{
+    return this.runInTenantTx(tenantId,async(client)=>{
+      const result=await client.query<{total:string}>("SELECT COUNT(DISTINCT u.id)::text AS total FROM users u LEFT JOIN identity_memberships m ON m.tenant_id=u.tenant_id AND m.user_id=u.id WHERE u.tenant_id=$1 AND u.status='active' AND COALESCE(m.status,'active')='active'",[tenantId]);
+      return Number(result.rows[0]?.total??0);
     });
   }
 
