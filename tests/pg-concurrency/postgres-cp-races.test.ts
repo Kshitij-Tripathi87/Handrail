@@ -939,6 +939,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     );
     expect(acceptWinners).toHaveLength(1);
     expect(acceptConflicts).toHaveLength(4);
+    // Owner + accepted invitee are billable; the five concurrent attempts did not create duplicate seats.
+    expect(await store.countActiveBillableSeats(tenantA)).toBe(2);
 
     // Multi-tenant discovery via SECURITY DEFINER helper lists tenantA membership without exposing identity_accounts directly
     const discovered = await store.listIdentityOrganizations(inviteeId);

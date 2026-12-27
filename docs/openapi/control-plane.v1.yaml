@@ -803,7 +803,46 @@ paths:
           required: true
           schema: { type: string, format: uuid }
       responses:
-        "200": { description: Subscription and plan state }
+        "200":
+          description: >-
+            Subscription and plan state, active tenant-local human seat count, and configured monthly
+            per-seat run-rate estimate. If no price is configured, the estimate is null and the API
+            reports price_configured=false. billing_collection_status is not_configured until a real
+            recurring payment provider and durable invoice lifecycle are deployed. Commercial status
+            never grants execution authority or enables Gate G7.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subscription, plan, seat_billing, billing_collection_status, g7_customer_writes_enabled]
+                properties:
+                  seat_billing:
+                    oneOf:
+                      - type: object
+                        required: [available, reason]
+                        properties:
+                          available: { type: boolean, enum: [false] }
+                          reason: { type: string }
+                      - type: object
+                        required: [available, pricing_model, billing_interval, active_seats, billable_seats, minimum_seats, maximum_seats, price_configured, currency, unit_amount_minor, monthly_total_minor, over_plan_seat_limit]
+                        properties:
+                          available: { type: boolean, enum: [true] }
+                          pricing_model: { type: string, const: per_active_human_seat }
+                          billing_interval: { type: string, const: month }
+                          active_seats: { type: integer, minimum: 0 }
+                          billable_seats: { type: integer, minimum: 0 }
+                          minimum_seats: { type: integer, minimum: 0 }
+                          maximum_seats: { type: integer, minimum: 1 }
+                          price_configured: { type: boolean }
+                          currency: { type: [string, "null"], pattern: "^[A-Z]{3}$" }
+                          unit_amount_minor: { type: [integer, "null"], minimum: 1 }
+                          monthly_total_minor: { type: [integer, "null"], minimum: 0 }
+                          over_plan_seat_limit: { type: boolean }
+                  billing_collection_status:
+                    type: string
+                    const: not_configured
+                  g7_customer_writes_enabled:
+                    type: boolean
   /auth/identity:
     get:
       summary: Inspect authenticated federated identity and discoverable organizations (works even before tenant selection)

@@ -718,7 +718,7 @@ export function OrganizationPage({
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Billable human seats</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {subInfo?.seat_billing.available
+              {subInfo?.seat_billing?.available
                 ? `${subInfo.seat_billing.active_seats} / ${subInfo.seat_billing.maximum_seats}`
                 : "Seat count unavailable"}
             </div>
@@ -729,16 +729,16 @@ export function OrganizationPage({
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Estimated monthly seat charge</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {subInfo?.seat_billing.available && subInfo.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.monthly_total_minor !== null
+              {subInfo?.seat_billing?.available && subInfo.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.monthly_total_minor !== null
                 ? formatMinorAmount(subInfo.seat_billing.monthly_total_minor, subInfo.seat_billing.currency)
                 : "Price not configured"}
             </div>
             <div className="text-slate-500 mt-0.5">
-              {subInfo?.seat_billing.available && subInfo.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.unit_amount_minor !== null
+              {subInfo?.seat_billing?.available && subInfo.seat_billing.price_configured && subInfo.seat_billing.currency && subInfo.seat_billing.unit_amount_minor !== null
                 ? `${formatMinorAmount(subInfo.seat_billing.unit_amount_minor, subInfo.seat_billing.currency)} per active seat / month`
                 : "Platform operator must configure the per-seat price before a charge can be quoted."}
             </div>
-            {subInfo?.seat_billing.available && subInfo.seat_billing.over_plan_seat_limit && (
+            {subInfo?.seat_billing?.available && subInfo.seat_billing.over_plan_seat_limit && (
               <div className="mt-1 text-amber-800">Current active seats exceed this plan's seat limit.</div>
             )}
           </div>
