@@ -70,6 +70,8 @@ export interface PlanDefinition {
   max_active_edges: number;
   max_active_seats: number;
   evidence_retention_days: number;
+  billing_model: "per_active_human_seat";
+  billing_interval: "month";
   /**
    * Hard architectural invariant: no commercial plan can enable Gate G7 customer target writes.
    */
@@ -85,6 +87,8 @@ export const DEFAULT_PLANS: Record<string, PlanDefinition> = {
     max_active_edges: 1,
     max_active_seats: 10,
     evidence_retention_days: 14,
+    billing_model: "per_active_human_seat",
+    billing_interval: "month",
     target_writes_authorized: false,
   },
   hosted_team_v1: {
@@ -95,6 +99,8 @@ export const DEFAULT_PLANS: Record<string, PlanDefinition> = {
     max_active_edges: 5,
     max_active_seats: 50,
     evidence_retention_days: 90,
+    billing_model: "per_active_human_seat",
+    billing_interval: "month",
     target_writes_authorized: false,
   },
   hosted_enterprise_v1: {
@@ -105,6 +111,8 @@ export const DEFAULT_PLANS: Record<string, PlanDefinition> = {
     max_active_edges: 25,
     max_active_seats: 500,
     evidence_retention_days: 365,
+    billing_model: "per_active_human_seat",
+    billing_interval: "month",
     target_writes_authorized: false,
   },
 };
@@ -120,6 +128,11 @@ export interface TenantSubscription {
   grace_until: string | null;
   current_period_start: string;
   current_period_end: string;
+  billing_currency: string;
+  /** Null means commercial pricing is not configured; it never means free. */
+  seat_price_minor: number | null;
+  billing_interval: "month";
+  last_billing_event_at: string | null;
   /** Enforced server-side: quota/billing issues degrade to safe read-only mode, never weakening safety. */
   read_only_enforced: boolean;
   /** Always false regardless of paid plan; Gate G7 is a separate signed launch decision. */

@@ -71,15 +71,17 @@ export class SubscriptionManager {
     return DEFAULT_PLANS[planCode] ?? DEFAULT_PLANS.shadow_pilot_v1;
   }
 
+  verifyWebhook(providerName: string, input: WebhookVerificationInput): VerifiedBillingWebhookEvent {
+    const adapter = this.providers.get(providerName);
+    if (!adapter) throw new HandrailError("NOT_FOUND", `Billing provider '${providerName}' is not registered`);
+    return adapter.verifyWebhook(input);
+  }
+
   processWebhook(
     providerName: string,
     input: WebhookVerificationInput
   ): { subscription: TenantSubscription; duplicate: boolean; event: VerifiedBillingWebhookEvent } {
-    const adapter = this.providers.get(providerName);
-    if (!adapter) {
-      throw new HandrailError("NOT_FOUND", `Billing provider '${providerName}' is not registered`);
-    }
-    const event = adapter.verifyWebhook(input);
+    const event = this.verifyWebhook(providerName, input);
     const dedupeKey = `${event.provider}:${event.provider_event_id}`;
     if (this.processedWebhooks.has(dedupeKey)) {
       return {
