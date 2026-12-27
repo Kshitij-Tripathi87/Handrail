@@ -12,6 +12,12 @@ Seat capacity is also enforced when a human accepts an organization invitation. 
 
 Subscription state is persisted in `tenant_subscriptions` by the PostgreSQL and SQLite stores. Verified provider webhook events are deduplicated through `billing_webhook_dedupe`; the subscription transition and durable billing audit event commit atomically. Concurrent distinct events are protected by state/version checks. Expired grace-period updates use compare-and-set so a stale replica cannot overwrite a newer event.
 
+## New-organization default plan
+
+New organizations default to `shadow_pilot_v1` to preserve the safe pilot posture. A commercial hosted deployment must explicitly set `HANDRAIL_DEFAULT_PLAN_CODE=hosted_team_v1` (or another approved plan code). Startup validates the plan code against the compiled plan catalog; an unknown plan fails closed instead of silently falling back. Existing organizations keep their persisted plan and are not changed by this setting.
+
+The pilot Control Plane Compose service passes this setting through. The sample pilot environment retains the shadow default. Selecting a commercial plan is separate from configuring its approved monthly per-seat rate.
+
 ## Price catalog
 
 The platform operator supplies monthly per-seat prices through `HANDRAIL_BILLING_PRICE_CATALOG_JSON` (or its supported `_FILE` secret-file reference). The pilot Control Plane Compose service passes the optional raw JSON environment value through. No rate is configured by default. Example syntax:

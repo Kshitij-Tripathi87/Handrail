@@ -47,6 +47,7 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
 
     const cfg = validateControlPlaneStartupConfig(validProdEnv);
     expect(cfg.isProd).toBe(true);
+    expect(cfg.defaultPlanCode).toBe("shadow_pilot_v1");
     expect(cfg.oidc?.issuer).toBe("https://idp.partner.example");
     expect(cfg.oidc?.allowProductionApprovals).toBe(false);
     expect(cfg.oidc?.allowOrganizationAdministration).toBe(false);
@@ -55,10 +56,16 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
     const hostedCfg = validateControlPlaneStartupConfig({
       ...validProdEnv,
       HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN: "true",
+      HANDRAIL_DEFAULT_PLAN_CODE: "hosted_team_v1",
       HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: " ",
     });
     expect(hostedCfg.oidc?.allowOrganizationAdministration).toBe(true);
+    expect(hostedCfg.defaultPlanCode).toBe("hosted_team_v1");
     expect(hostedCfg.oidc?.allowProductionApprovals).toBe(false);
+
+    expect(() =>
+      validateControlPlaneStartupConfig({ ...validProdEnv, HANDRAIL_DEFAULT_PLAN_CODE: "unknown_plan" })
+    ).toThrow(/HANDRAIL_DEFAULT_PLAN_CODE/);
 
     // Production observer access must never be available without an explicit IdP group allowlist
     expect(() =>

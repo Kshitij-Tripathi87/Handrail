@@ -19,6 +19,7 @@ import {
 import { buildControlPlaneApp, OutboxWakeupHub } from "./app.js";
 import type { OidcConfig } from "./oidc.js";
 import { parseSeatPriceCatalog, type SeatPriceCatalog } from "@handrail/billing";
+import { DEFAULT_PLANS } from "@handrail/billing-contracts";
 export * from "./app.js";
 export * from "./oidc.js";
 
@@ -40,6 +41,7 @@ export interface ValidatedControlPlaneConfig {
   expectedAudience?: string;
   edgeTokensByToken: Record<string, { edgeId: string; tenantId: string; environmentId: string }>;
   oidc?: OidcConfig;
+  defaultPlanCode: string;
 }
 
 function loadSigningKeys(env: NodeJS.ProcessEnv): { kid: string; privateKey: string; publicKey: string } {
@@ -124,6 +126,10 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
   if (isProd && edgeToken && /dev|local|example|placeholder|changeme/i.test(edgeToken)) {
     throw new Error("Production HANDRAIL_EDGE_TOKEN must not use a development/placeholder secret");
   }
+  const defaultPlanCode = env.HANDRAIL_DEFAULT_PLAN_CODE?.trim() || "shadow_pilot_v1";
+  if (!Object.hasOwn(DEFAULT_PLANS, defaultPlanCode)) {
+    throw new Error(`HANDRAIL_DEFAULT_PLAN_CODE references unknown plan '${defaultPlanCode}'`);
+  }
   const oidc = parseOidcConfig(env);
   if (isProd && !oidc) {
     throw new Error("HANDRAIL_OIDC_ISSUER, client ID, redirect URI and observer group allowlist are required in production");
@@ -142,6 +148,7 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
   return {
     isProd,
     seatPriceCatalog: parseSeatPriceCatalog(resolveSecretValue(env, "HANDRAIL_BILLING_PRICE_CATALOG_JSON")),
+    defaultPlanCode,
     port: Number(env.PORT ?? 3000),
     sqlitePath,
     databaseUrl: databaseUrl ?? (isProd ? undefined : "postgres://handrail:handrail@localhost:5432/handrail"),
@@ -291,6 +298,7 @@ async function main() {
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
     seatPriceCatalog: cfg.seatPriceCatalog,
+    defaultPlanCode: cfg.defaultPlanCode,
     wakeupHub,
     notificationQueue,
     invitationAcceptBaseUrl,

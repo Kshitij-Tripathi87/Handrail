@@ -145,6 +145,7 @@ export interface ControlPlaneAppOptions {
   quotaManager?: QuotaReservationManager;
   subscriptionManager?: SubscriptionManager;
   seatPriceCatalog?: SeatPriceCatalog;
+  defaultPlanCode?: string;
   notificationQueue?: EncryptedNotificationQueue;
   invitationAcceptBaseUrl?: string;
   bodyLimitBytes?: number;
@@ -163,7 +164,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const subscriptionManager = opts.subscriptionManager ?? new SubscriptionManager(nowDate);
 
   const loadTenantSubscription = async (tenantId: string) => {
-    const candidate = subscriptionManager.getOrCreateSubscription(tenantId);
+    const candidate = subscriptionManager.getOrCreateSubscription(tenantId, opts.defaultPlanCode ?? "shadow_pilot_v1");
     const persisted = opts.store.getOrCreateTenantSubscription
       ? await opts.store.getOrCreateTenantSubscription(candidate)
       : candidate;
