@@ -734,7 +734,7 @@ export function OrganizationPage({
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Estimated monthly seat subtotal</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {billingPreview?.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
+              {billingPreview && billingPreview.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
                 ? new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).format(
                     billingPreview.quote.monthly_subtotal_minor / (10 ** new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).resolvedOptions().maximumFractionDigits)
                   )
