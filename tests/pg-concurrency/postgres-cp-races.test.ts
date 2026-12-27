@@ -891,6 +891,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       [tenantA, ownerUserId, nowIso]
     );
     await store.linkFederatedIdentityToUser(tenantA, ownerId, ownerUserId);
+    const baselineActiveSeats = await store.countActiveBillableSeats(tenantA);
 
     // Profile read & update under runtime role
     const updatedProfile = await store.updateOrganizationProfile({
@@ -939,8 +940,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     );
     expect(acceptWinners).toHaveLength(1);
     expect(acceptConflicts).toHaveLength(4);
-    // Owner + accepted invitee are billable; the five concurrent attempts did not create duplicate seats.
-    expect(await store.countActiveBillableSeats(tenantA)).toBe(2);
+    // Exactly one invitation acceptance adds one active billable human; concurrent retries add no duplicate seats.
+    expect(await store.countActiveBillableSeats(tenantA)).toBe(baselineActiveSeats + 1);
 
     // Subscription defaults and verified provider events are persisted and replay-safe across replicas.
     const trialCandidate = {
