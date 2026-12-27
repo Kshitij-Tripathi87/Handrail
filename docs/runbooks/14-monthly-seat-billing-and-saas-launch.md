@@ -55,6 +55,21 @@ The preview estimates the current active membership count. It does not yet calcu
 
 The API derives the tenant from the authenticated session and verifies that the requested organization belongs to that session. Client-supplied seat counts or prices are never accepted as billing authority.
 
+## Applying the billing snapshot migration
+
+Compose `docker-entrypoint-initdb.d` scripts run only when PostgreSQL initializes an empty data directory. They do **not** update an existing persistent pilot database.
+
+For an existing PostgreSQL deployment:
+1. Put the API in maintenance/read-only mode and confirm no billing webhook is being processed.
+2. Take and verify a Control Plane database backup.
+3. Apply `db/migrations/008_billing_subscription_price_snapshot.sql` using the restricted migration-owner credential (never `handrail_cp_runtime`):
+   `psql "$CP_MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/008_billing_subscription_price_snapshot.sql`
+4. Verify that `billing_currency`, `seat_price_minor`, `billing_interval` and `last_billing_event_at` exist on `public.tenant_subscriptions`.
+5. Deploy the API and verify organization subscription and billing preview endpoints.
+6. Re-enable traffic only after schema and API checks pass.
+
+Migration 008 is additive and uses `ADD COLUMN IF NOT EXISTS`. Do not attempt a destructive down migration; restore from the verified backup if rollback is required. SQLite migration `006_billing_subscription_price_snapshot.sql` is applied once after `005_edge_credentials.sql` for local/demo databases.
+
 ## Durable subscription state
 
 PostgreSQL migration `008_billing_subscription_price_snapshot.sql` and SQLite migration `006_billing_subscription_price_snapshot.sql` add:

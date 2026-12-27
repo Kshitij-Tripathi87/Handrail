@@ -12,7 +12,7 @@ import {
   SwitchActiveOrganizationRequestSchema,
   type RbacRole,
 } from "@handrail/contracts";
-import { DEFAULT_PLANS, QuotaReservationManager, SubscriptionManager, UsageLedger, loadBillingPricingConfig, quoteMonthlySeats, type BillingPricingConfig } from "@handrail/billing";
+import { DEFAULT_PLANS, QuotaReservationManager, SubscriptionManager, UsageLedger, addOneCalendarMonthUtc, loadBillingPricingConfig, quoteMonthlySeats, type BillingPricingConfig } from "@handrail/billing";
 import { EncryptedNotificationQueue, renderInvitationEmail } from "@handrail/notifications";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
@@ -551,7 +551,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       provider_subscription_id: null,
       grace_until: null,
       current_period_start: now.toISOString(),
-      current_period_end: new Date(now.getTime() + 30 * 86400_000).toISOString(),
+      current_period_end: addOneCalendarMonthUtc(now).toISOString(),
       billing_currency: billingPricing.currency,
       seat_price_minor: billingPricing.monthlySeatPricesMinor[plan.plan_code] ?? null,
       billing_interval: "month" as const,

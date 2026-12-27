@@ -187,11 +187,19 @@ export interface OrganizationBillingPreviewInfo {
 export interface OrganizationSubscriptionInfo {
   subscription: {
     id: string;
+    tenant_id: string;
     plan_code: string;
     plan_version: number;
     state: string;
     provider: string;
+    provider_subscription_id: string | null;
     grace_until: string | null;
+    current_period_start: string;
+    current_period_end: string;
+    billing_currency: string;
+    seat_price_minor: number | null;
+    billing_interval: "month";
+    last_billing_event_at: string | null;
     read_only_enforced: boolean;
     target_writes_authorized: false;
   };

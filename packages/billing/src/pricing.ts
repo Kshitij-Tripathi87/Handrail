@@ -20,7 +20,15 @@ export interface MonthlySeatQuote {
 
 /** Price values are integer minor units. Missing prices are explicit, never treated as zero. */
 export function loadBillingPricingConfig(env: Record<string, string | undefined>): BillingPricingConfig {
-  const currency = (env.HANDRAIL_BILLING_CURRENCY?.trim() || "USD").toUpperCase();
+  const configuredCurrency = env.HANDRAIL_BILLING_CURRENCY?.trim();
+  const anySeatPriceConfigured = Object.keys(DEFAULT_PLANS).some((planCode) => {
+    const key = `HANDRAIL_PRICE_${planCode.toUpperCase()}_SEAT_MONTHLY_MINOR`;
+    return Boolean(env[key]?.trim());
+  });
+  if (anySeatPriceConfigured && !configuredCurrency) {
+    throw new Error("HANDRAIL_BILLING_CURRENCY is required when monthly seat prices are configured");
+  }
+  const currency = (configuredCurrency || "USD").toUpperCase();
   if (!/^[A-Z]{3}$/.test(currency)) throw new Error("HANDRAIL_BILLING_CURRENCY must be a three-letter ISO currency code");
   const monthlySeatPricesMinor: Record<string, number | null> = {};
   for (const planCode of Object.keys(DEFAULT_PLANS)) {
@@ -33,6 +41,14 @@ export function loadBillingPricingConfig(env: Record<string, string | undefined>
     monthlySeatPricesMinor[planCode] = amount;
   }
   return { currency, monthlySeatPricesMinor };
+}
+
+export function addOneCalendarMonthUtc(value: Date): Date {
+  if (!Number.isFinite(value.getTime())) throw new Error("Billing period start must be a valid date");
+  const year = value.getUTCFullYear();
+  const month = value.getUTCMonth() + 1;
+  const lastDayOfTargetMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month, Math.min(value.getUTCDate(), lastDayOfTargetMonth), value.getUTCHours(), value.getUTCMinutes(), value.getUTCSeconds(), value.getUTCMilliseconds()));
 }
 
 export function quoteMonthlySeats(

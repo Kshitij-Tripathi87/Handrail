@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_PLANS } from "@handrail/billing-contracts";
 import {
   MockBillingProvider,
+  addOneCalendarMonthUtc,
   loadBillingPricingConfig,
   quoteMonthlySeats,
   QuotaReservationManager,
@@ -29,6 +30,16 @@ describe("@handrail/billing Gate G5 (usage idempotency, quota races, verified we
     expect(quote.max_active_seats).toBe(50);
     expect(quote.monthly_subtotal_minor).toBe(375000);
     expect(quote.target_writes_authorized).toBe(false);
+  });
+
+  it("advances subscription periods by a calendar month and clamps month ends", () => {
+    expect(addOneCalendarMonthUtc(new Date("2027-01-31T15:30:00.000Z")).toISOString()).toBe("2027-02-28T15:30:00.000Z");
+    expect(addOneCalendarMonthUtc(new Date("2028-01-31T15:30:00.000Z")).toISOString()).toBe("2028-02-29T15:30:00.000Z");
+    expect(addOneCalendarMonthUtc(new Date("2027-12-31T15:30:00.000Z")).toISOString()).toBe("2028-01-31T15:30:00.000Z");
+  });
+
+  it("requires an explicit currency whenever a price is configured", () => {
+    expect(() => loadBillingPricingConfig({ HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: "125000" })).toThrow(/currency is required/i);
   });
 
   it("never interprets a missing monthly seat rate as a free plan", () => {
