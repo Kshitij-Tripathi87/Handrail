@@ -31,6 +31,12 @@ import {
   type SessionInfo,
 } from "./api";
 
+function formatMinorCurrency(amountMinor: number, currency: string): string {
+  const formatter = new Intl.NumberFormat(undefined, { style: "currency", currency });
+  const fractionDigits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+  return formatter.format(amountMinor / 10 ** fractionDigits);
+}
+
 const HUMAN_ROLE_OPTIONS = ["auditor", "reviewer", "policy_admin", "security_admin", "org_owner"] as const;
 
 export function OrganizationPage({
@@ -734,9 +740,10 @@ export function OrganizationPage({
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Estimated monthly seat subtotal</div>
             <div className="font-semibold text-slate-900 mt-1 tabular-nums">
-              {billingPreview && billingPreview.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
-                ? new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).format(
-                    billingPreview.quote.monthly_subtotal_minor / (10 ** new Intl.NumberFormat(undefined, { style: "currency", currency: billingPreview.quote.currency }).resolvedOptions().maximumFractionDigits)
+              {billingPreview?.quote.pricing_configured && billingPreview.quote.monthly_subtotal_minor !== null
+                ? formatMinorCurrency(
+                    billingPreview.quote.monthly_subtotal_minor ?? 0,
+                    billingPreview.quote.currency
                   )
                 : "Pricing not configured"}
             </div>

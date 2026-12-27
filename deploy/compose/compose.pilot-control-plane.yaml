@@ -25,6 +25,7 @@ services:
       - ../../db/migrations/005_organization_lifecycle_and_discovery.sql:/docker-entrypoint-initdb.d/005_organization_lifecycle_and_discovery.sql:ro
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
       - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
+      - ../../db/migrations/008_billing_subscription_price_snapshot.sql:/docker-entrypoint-initdb.d/008_billing_subscription_price_snapshot.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
       interval: 10s
@@ -69,6 +70,10 @@ services:
       HANDRAIL_OIDC_ROLE_CLAIM: ${HANDRAIL_OIDC_ROLE_CLAIM:-groups}
       HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS: ${HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS:-}
       HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN: ${HANDRAIL_OIDC_ALLOW_ORGANIZATION_ADMIN:-false}
+      HANDRAIL_BILLING_CURRENCY: ${HANDRAIL_BILLING_CURRENCY:-USD}
+      HANDRAIL_PRICE_SHADOW_PILOT_V1_SEAT_MONTHLY_MINOR: ${HANDRAIL_PRICE_SHADOW_PILOT_V1_SEAT_MONTHLY_MINOR:-}
+      HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR: ${HANDRAIL_PRICE_HOSTED_TEAM_V1_SEAT_MONTHLY_MINOR:-}
+      HANDRAIL_PRICE_HOSTED_ENTERPRISE_V1_SEAT_MONTHLY_MINOR: ${HANDRAIL_PRICE_HOSTED_ENTERPRISE_V1_SEAT_MONTHLY_MINOR:-}
     secrets:
       - cp_database_url
       - cp_cookie_secret
