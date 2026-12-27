@@ -474,6 +474,7 @@ describe("@handrail/web Review Console", () => {
             verified_email: "alex.chen@veridian.demo",
             active_tenant_id: null,
             mfa_verified: true,
+            synthetic_demo_mfa: true,
             auth_method: "oidc",
             organizations: [],
           }),
@@ -489,6 +490,7 @@ describe("@handrail/web Review Console", () => {
     render(<App initialEntries={["/"]} />);
     await waitFor(() => {
       expect(screen.getByText(/Welcome to Handrail/i)).toBeTruthy();
+      expect(screen.getByText(/Synthetic demo MFA \(non-production\)/i)).toBeTruthy();
       expect(screen.getByRole("heading", { name: /Create a new organization/i })).toBeTruthy();
       expect(screen.getByRole("heading", { name: /Accept an invitation/i })).toBeTruthy();
       expect((screen.getByPlaceholderText("hr_inv_...") as HTMLInputElement).value).toBe(syntheticInviteToken);

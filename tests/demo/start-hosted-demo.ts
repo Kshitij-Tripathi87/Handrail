@@ -27,6 +27,11 @@ import {
   openControlPlaneSqlite,
   SqliteControlPlaneStore,
 } from "@handrail/proposal-domain";
+import {
+  computeSyntheticDatasetDigest,
+  EXPECTED_SYNTHETIC_DATASET_DIGEST,
+  resetSyntheticSqliteTarget,
+} from "../support/synthetic-demo-fixture.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const WEB_DIST = resolve(ROOT, "apps/web/dist");
@@ -144,15 +149,14 @@ async function main() {
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));
   const nowIso = new Date().toISOString();
-  const seedCustomer = targetDb.prepare(
-    `INSERT INTO customers (customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-  seedCustomer.run("cus_101", "Northstar Enterprise", "standard", "cfo@northstar.test", "+1-555-0101", "pay_901", 1, nowIso);
-  seedCustomer.run("cus_102", "Vanguard Retail", "standard", "ops@vanguard.test", "+1-555-0102", "pay_902", 1, nowIso);
-  seedCustomer.run("cus_103", "Harbor Health", "priority", "it@harbor.test", "+1-555-0103", "pay_903", 1, nowIso);
-  seedCustomer.run("cus_104", "Summit Freight", "standard", "eng@summit.test", "+1-555-0104", "pay_904", 1, nowIso);
-  seedCustomer.run("cus_105", "Redwood Bio", "standard", "sec@redwood.test", "+1-555-0105", "pay_905", 1, nowIso);
+  const resetDemoTarget = () =>
+    resetSyntheticSqliteTarget(targetDb, {
+      nodeEnv: process.env.NODE_ENV ?? "development",
+      deploymentMode: "local-dev",
+      allowSyntheticReset: true,
+      sqlitePath: targetDbPath,
+    });
+  resetDemoTarget();
 
   const kp = generateKeyPairSync("ed25519", {
     publicKeyEncoding: { type: "spki", format: "pem" },
@@ -449,7 +453,13 @@ async function main() {
           iat: nowSec,
           exp: nowSec + 300,
           auth_time: nowSec,
-          amr: record.withMfa ? ["pwd", "mfa"] : ["pwd"],
+          amr: record.withMfa ? ["pwd", "mfa", "synthetic_demo_mfa"] : ["pwd"],
+          ...(record.withMfa
+            ? {
+                acr: "urn:handrail:synthetic-demo-mfa",
+                handrail_demo_synthetic_mfa: true,
+              }
+            : {}),
           email: record.email,
           email_verified: record.emailVerified,
         },
@@ -745,8 +755,8 @@ async function main() {
           sub: "alex.chen@veridian.demo",
           email: "alex.chen@veridian.demo",
           mfa: "true",
-          badge: "First-Login Onboarding",
-          desc: "Verified email + fresh MFA, no existing tenant membership. Lands on Onboarding Gate to create a brand-new organization.",
+          badge: "First-Login · Synthetic demo MFA",
+          desc: "Verified synthetic email + Synthetic demo MFA (non-production), zero existing orgs. Lands on Onboarding Gate.",
         },
         {
           id: "maya",
@@ -754,7 +764,7 @@ async function main() {
           sub: "maya.lin@northstar.demo",
           email: "maya.lin@northstar.demo",
           mfa: "true",
-          badge: "org_owner, reviewer",
+          badge: "org_owner · Synthetic demo MFA",
           desc: "Active in Northstar FinOps and Meridian Logistics. Full org console, invites, Edge enrollment, and org switcher.",
         },
         {
@@ -763,8 +773,8 @@ async function main() {
           sub: "devon.brooks@northstar.demo",
           email: "devon.brooks@northstar.demo",
           mfa: "true",
-          badge: "reviewer",
-          desc: "Approves, rejects, and undoes proposals in synthetic-demo with verified MFA.",
+          badge: "reviewer · Synthetic demo MFA",
+          desc: "Approves, rejects, and undoes synthetic proposals with Synthetic demo MFA (non-production).",
         },
         {
           id: "priya",
@@ -772,7 +782,7 @@ async function main() {
           sub: "priya.nair@northstar.demo",
           email: "priya.nair@northstar.demo",
           mfa: "false",
-          badge: "auditor (read-only)",
+          badge: "auditor (read-only · no MFA)",
           desc: "Read-only partner observer with zero write, approval, or admin controls.",
         },
       ];
@@ -809,9 +819,12 @@ async function main() {
 </head>
 <body style="margin:0;background:#f8fafc;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;padding:32px 16px">
   <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 1px 3px rgba(15,23,42,.06)">
-    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#1d4ed8">Local OIDC Identity Provider (PKCE S256 + RS256)</div>
+    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#1d4ed8">Local Synthetic Demo OIDC Provider (PKCE S256 + RS256)</div>
     <h1 style="margin:6px 0 8px;font-size:20px">Sign in to Handrail Control Plane</h1>
-    <p style="margin:0 0 18px;font-size:13px;color:#475569">Select a verified federated identity to issue a signed RS256 OIDC ID token and return to Handrail.</p>
+    <div style="margin:0 0 14px;padding:10px 12px;border-radius:8px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.45">
+      <strong>Synthetic demo MFA</strong> — Simulated local demo identity assurance only. Tokens carry <code>urn:handrail:synthetic-demo-mfa</code> and are rejected by production MFA checks (<code>NODE_ENV=production</code>) and never enable Gate G7 customer writes.
+    </div>
+    <p style="margin:0 0 18px;font-size:13px;color:#475569">Select a local synthetic identity to issue a signed RS256 demo ID token and return to Handrail.</p>
     <div style="display:grid;gap:10px">${cardsHtml}</div>
     <hr style="border:none;border-top:1px solid #e2e8f0;margin:18px 0" />
     <form method="POST" action="/demo-idp/authorize/submit" style="display:grid;gap:8px">
@@ -865,18 +878,57 @@ async function main() {
     }
 
     if (req.method === "GET" && urlPath === "/demo/status") {
-      const customers = targetDb
-        .prepare(`SELECT customer_id, support_tier, version FROM customers ORDER BY customer_id ASC`)
-        .all() as Array<{ customer_id: string; support_tier: string; version: number }>;
+      const fullCustomers = targetDb
+        .prepare(
+          `SELECT customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at
+           FROM customers ORDER BY customer_id ASC`
+        )
+        .all() as Array<Record<string, unknown>>;
+      const customers = fullCustomers.map((c) => ({
+        customer_id: String(c.customer_id),
+        support_tier: String(c.support_tier),
+        version: Number(c.version),
+      }));
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(
         JSON.stringify({
           enabled: true,
           organization_name: "Northstar FinOps",
+          mfa_label: "Synthetic demo MFA",
+          dataset_digest: computeSyntheticDatasetDigest(fullCustomers),
+          baseline_digest: EXPECTED_SYNTHETIC_DATASET_DIGEST,
           personas,
           target_customers: customers,
         })
       );
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/demo/reset-target") {
+      try {
+        const result = resetDemoTarget();
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(
+          JSON.stringify({
+            reset: true,
+            customer_count: result.rows.length,
+            receipts_cleared: result.receiptsCleared,
+            dataset_digest: result.datasetDigest,
+            target_customers: result.rows.map((c) => ({
+              customer_id: c.customer_id,
+              support_tier: c.support_tier,
+              version: c.version,
+            })),
+          })
+        );
+      } catch (e) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { code: "FORBIDDEN", message: e instanceof Error ? e.message : "Reset denied" },
+          })
+        );
+      }
       return;
     }
 
@@ -981,25 +1033,33 @@ async function main() {
     const healthRes = await fetch(`${baseUrl}/health`);
     const authConfigRes = await fetch(`${baseUrl}/auth/config`);
     const idpRes = await fetch(`${baseUrl}/demo-idp/.well-known/openid-configuration`);
+    const idpAuthRes = await fetch(`${baseUrl}/demo-idp/authorize?state=s1&nonce=n1&code_challenge=c1`);
     const demoRes = await fetch(`${baseUrl}/demo/status`);
+    const resetRes = await fetch(`${baseUrl}/demo/reset-target`, { method: "POST" });
     const htmlRes = await fetch(`${baseUrl}/`);
     const healthJson = (await healthRes.json()) as { status: string };
     const authConfigJson = (await authConfigRes.json()) as { oidc_enabled: boolean };
     const idpJson = (await idpRes.json()) as { issuer: string };
-    const demoJson = (await demoRes.json()) as { enabled: boolean; personas: unknown[] };
+    const idpAuthHtml = await idpAuthRes.text();
+    const demoJson = (await demoRes.json()) as { enabled: boolean; personas: unknown[]; dataset_digest: string };
+    const resetJson = (await resetRes.json()) as { reset: boolean; customer_count: number; dataset_digest: string };
     const htmlText = await htmlRes.text();
     if (
       healthJson.status !== "ok" ||
       !authConfigJson.oidc_enabled ||
       idpJson.issuer !== demoIssuer ||
+      !idpAuthHtml.includes("Synthetic demo MFA") ||
       !demoJson.enabled ||
       demoJson.personas.length !== 3 ||
+      !resetJson.reset ||
+      resetJson.customer_count !== 5 ||
+      resetJson.dataset_digest !== EXPECTED_SYNTHETIC_DATASET_DIGEST ||
       !htmlText.includes("Handrail")
     ) {
       await shutdown();
       throw new Error("Smoke verification failed");
     }
-    console.log("Smoke check PASSED: Control Plane, Demo OIDC IdP, Edge Gateways, Web Console, and Demo Personas healthy.");
+    console.log("Smoke check PASSED: Control Plane, Synthetic Demo OIDC IdP, Guarded Reset, Edge Gateways, and Web Console healthy.");
     await shutdown();
     process.exit(0);
   }

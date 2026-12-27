@@ -107,8 +107,15 @@ export function OnboardingGate({
         <p className="text-xs text-slate-600">
           Signed in as <code className="text-slate-900">{identity.subject}</code>
           {identity.verified_email ? ` (${identity.verified_email})` : ""} | MFA:{" "}
-          <strong>{identity.mfa_verified ? "Verified" : "Not verified"}</strong>. Tenant scope is never inferred from
-          email domain — choose an existing membership, accept an invitation, or provision a new isolated organization.
+          <strong>
+            {identity.synthetic_demo_mfa
+              ? "Synthetic demo MFA (non-production)"
+              : identity.mfa_verified
+              ? "Verified"
+              : "Not verified"}
+          </strong>
+          . Tenant scope is never inferred from email domain — choose an existing membership, accept an invitation, or
+          provision a new isolated organization.
         </p>
       </div>
 

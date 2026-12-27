@@ -289,6 +289,23 @@ function OverviewPage({
     }
   };
 
+  const resetSyntheticDemoTarget = async () => {
+    setDemoBusy(true);
+    setDemoNotice(null);
+    setErr(null);
+    try {
+      const res = await consoleApi.resetDemoTarget();
+      setDemoNotice(
+        `Reset ${res.customer_count} synthetic customers (cus_101–cus_105); cleared ${res.receipts_cleared} receipt(s). Digest: ${res.dataset_digest.slice(0, 12)}`
+      );
+      await Promise.all([loadOverview(), onRefreshDemo()]);
+    } catch (e: unknown) {
+      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Target reset failed");
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
   const count = (st: ProposalState) => proposals.filter((p) => p.status === st).length;
   const shadowCount = proposals.filter((p) => p.mode === "shadow").length;
   const reconCount = proposals.filter((p) => p.reconciliation_required).length;
@@ -367,16 +384,29 @@ function OverviewPage({
               >
                 Send no-op proposal
               </button>
+              <button
+                type="button"
+                disabled={demoBusy}
+                onClick={() => void resetSyntheticDemoTarget()}
+                className="rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+              >
+                Reset synthetic target
+              </button>
             </div>
           </div>
           {demoStatus.target_customers.length > 0 && (
-            <div className="flex flex-wrap gap-2 text-xs font-mono text-sky-950">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-sky-950">
               <span className="text-sky-800 font-sans font-medium">Disposable target rows:</span>
               {demoStatus.target_customers.map((c) => (
                 <span key={c.customer_id} className="rounded bg-white border border-sky-200 px-2 py-0.5">
                   {c.customer_id}={c.support_tier} (v{c.version})
                 </span>
               ))}
+              {demoStatus.dataset_digest && (
+                <span className="text-[11px] text-slate-600">
+                  sha256:{demoStatus.dataset_digest.slice(0, 12)}
+                </span>
+              )}
             </div>
           )}
         </section>
@@ -1962,8 +1992,14 @@ function SettingsPage({
         <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-sm">
           <div>
             Signed in as <strong>{session.subject}</strong> — Role:{" "}
-            <span className="font-mono">{(session.roles ?? [session.role]).join(", ")}</span> — MFA Verified:{" "}
-            <strong>{session.mfa_verified ? "Yes" : "No"}</strong>
+            <span className="font-mono">{(session.roles ?? [session.role]).join(", ")}</span> — MFA Assurance:{" "}
+            <strong>
+              {session.synthetic_demo_mfa || (demoStatus?.enabled && session.mfa_verified)
+                ? "Synthetic demo MFA (non-production)"
+                : session.mfa_verified
+                ? "Verified via IdP"
+                : "Not verified"}
+            </strong>
           </div>
           <button
             type="button"

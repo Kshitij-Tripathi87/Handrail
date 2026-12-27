@@ -30,6 +30,7 @@ export interface SessionInfo {
   role: string;
   roles?: string[];
   mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
   auth_method?: "local_dev" | "oidc";
   subject: string;
 }
@@ -41,6 +42,7 @@ export interface IdentitySessionInfo {
   verified_email: string | null;
   active_tenant_id: string | null;
   mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
   auth_method?: "local_dev" | "oidc";
   organizations: IdentityOrganizationInfo[];
 }
@@ -350,6 +352,9 @@ export interface DemoPersona {
 export interface DemoStatusInfo {
   enabled: boolean;
   organization_name: string;
+  mfa_label?: string;
+  dataset_digest?: string;
+  baseline_digest?: string;
   personas: DemoPersona[];
   target_customers: Array<{ customer_id: string; support_tier: string; version: number }>;
 }
@@ -661,4 +666,12 @@ export const consoleApi = {
       { scenario, ...(proposalId ? { proposal_id: proposalId } : {}) },
       false
     ),
+  resetDemoTarget: () =>
+    requestJson<{
+      reset: boolean;
+      customer_count: number;
+      receipts_cleared: number;
+      dataset_digest: string;
+      target_customers: Array<{ customer_id: string; support_tier: string; version: number }>;
+    }>("POST", "/demo/reset-target", {}, false),
 };

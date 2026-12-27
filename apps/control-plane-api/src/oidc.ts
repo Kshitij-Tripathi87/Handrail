@@ -21,6 +21,8 @@ import {
 import { HandrailError, type RbacRole } from "@handrail/contracts";
 
 const ALLOWED_ALGS = new Set(["RS256", "ES256", "EdDSA"]);
+export const SYNTHETIC_DEMO_MFA_ACR = "urn:handrail:synthetic-demo-mfa";
+export const SYNTHETIC_DEMO_MFA_CLAIM = "handrail_demo_synthetic_mfa";
 export interface OidcConfig {
   issuer: string;
   clientId: string;
@@ -73,6 +75,7 @@ export interface VerifiedOidcPrincipal {
   tenantId: string;
   role: RbacRole;
   mfaVerifiedViaIdp: boolean;
+  syntheticDemoMfa: boolean;
   groups: string[];
   email?: string;
   emailVerified: boolean;
@@ -363,9 +366,14 @@ export class OidcClient {
     const amrList = Array.isArray(payload.amr)
       ? payload.amr.filter((v): v is string => typeof v === "string").map((v) => v.toLowerCase())
       : [];
+    const isSyntheticDemoMfa =
+      payload[SYNTHETIC_DEMO_MFA_CLAIM] === true ||
+      payload.acr === SYNTHETIC_DEMO_MFA_ACR ||
+      amrList.includes("synthetic_demo_mfa");
     const hasMfaAmr = amrList.includes("mfa");
     const hasMfaAcr =
       typeof payload.acr === "string" &&
+      payload.acr !== SYNTHETIC_DEMO_MFA_ACR &&
       Boolean(this.config.allowedMfaAcrValues?.includes(payload.acr));
     const maxMfaAgeMs = (this.config.maxMfaAgeSeconds ?? 900) * 1000;
     const authTimeValid =
@@ -373,7 +381,9 @@ export class OidcClient {
       Number.isFinite(payload.auth_time) &&
       nowMs - payload.auth_time * 1000 <= maxMfaAgeMs &&
       payload.auth_time * 1000 <= nowMs + 60_000;
-    const mfaVerifiedViaIdp = (hasMfaAmr || hasMfaAcr) && authTimeValid;
+    // Synthetic demo MFA NEVER satisfies production IdP MFA verification (HR-D12-006).
+    const productionMode = process.env.NODE_ENV === "production";
+    const mfaVerifiedViaIdp = !(productionMode && isSyntheticDemoMfa) && (hasMfaAmr || hasMfaAcr) && authTimeValid;
 
     return {
       sub: payload.sub,
@@ -381,6 +391,7 @@ export class OidcClient {
       // Shadow pilot strictly grants read-only auditor role from OIDC federation.
       role: "auditor",
       mfaVerifiedViaIdp,
+      syntheticDemoMfa: isSyntheticDemoMfa,
       groups,
       email: typeof payload.email === "string" ? payload.email : undefined,
       emailVerified: payload.email_verified === true,

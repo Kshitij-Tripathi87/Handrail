@@ -17,13 +17,15 @@
     "test:chaos": "vitest run chaos",
     "test:pilot": "vitest run pilot-shadow/pilot-shadow.test.ts",
     "test:hosted-mvp": "vitest run integration/hosted-mvp-gates.test.ts",
+    "test:day2": "vitest run integration/day2-synthetic-demo-determinism.test.ts",
     "test:pg-readonly": "vitest run pilot-shadow/postgres-readonly.test.ts",
     "test:pg-concurrency": "vitest run pg-concurrency/postgres-cp-races.test.ts",
     "test:browser": "vitest run e2e/console.browser.test.ts",
     "test:load": "vitest run performance/shadow-api-load.test.ts",
     "stress:smoke": "tsx performance/run-stress-suite.ts --profile=ci-smoke",
     "stress:pilot": "tsx performance/run-stress-suite.ts --profile=pilot-gate",
-    "demo:live": "tsx demo/start-hosted-demo.ts"
+    "demo:live": "tsx demo/start-hosted-demo.ts",
+    "demo:reset": "tsx demo/reset-synthetic-target.ts"
   },
   "dependencies": {
     "@handrail/action-contracts": "workspace:*",

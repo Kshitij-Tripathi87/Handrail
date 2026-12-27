@@ -114,6 +114,7 @@ interface HumanSession {
   roles?: RbacRole[];
   mfaVerified?: boolean;
   mfaVerifiedViaIdp?: boolean;
+  syntheticDemoMfa?: boolean;
   mfaVerifiedAtMs?: number;
   authMethod?: "local_dev" | "oidc";
   subject?: string;
@@ -294,6 +295,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const maxMfaAgeMs = (opts.oidc.maxMfaAgeSeconds ?? 900) * 1000;
       const mfaVerifiedAtMs = sess.mfaVerifiedAtMs;
       const freshIdpMfa = Boolean(
+        !sess.syntheticDemoMfa &&
         sess.mfaVerifiedViaIdp &&
         Number.isSafeInteger(mfaVerifiedAtMs) &&
         (mfaVerifiedAtMs ?? Number.MAX_SAFE_INTEGER) <= nowMs + 60_000 &&
@@ -735,6 +737,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       roles: sessionTenantId ? sessionRoles : undefined,
       mfaVerified: principal.mfaVerifiedViaIdp,
       mfaVerifiedViaIdp: principal.mfaVerifiedViaIdp,
+      syntheticDemoMfa: principal.syntheticDemoMfa,
       mfaVerifiedAtMs: principal.mfaVerifiedAtMs,
       authMethod: "oidc",
       subject: principal.sub,
@@ -759,6 +762,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         role: sessionPayload.role ?? null,
         roles: sessionPayload.roles ?? [],
         mfa_verified: sessionPayload.mfaVerifiedViaIdp,
+        synthetic_demo_mfa: Boolean(sessionPayload.syntheticDemoMfa),
         auth_method: "oidc",
         subject: sessionPayload.subject,
       };
@@ -778,6 +782,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       verified_email: identity.verifiedEmail,
       active_tenant_id: req.cpSession.tenantId ?? null,
       mfa_verified: identity.mfaVerifiedViaIdp,
+      synthetic_demo_mfa: Boolean(req.cpSession.syntheticDemoMfa),
       auth_method: req.cpSession.authMethod ?? "local_dev",
       organizations,
     };
@@ -792,6 +797,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       role: human.role,
       roles: human.roles,
       mfa_verified: human.mfaVerified,
+      synthetic_demo_mfa: Boolean(req.cpSession.syntheticDemoMfa),
       auth_method: req.cpSession.authMethod ?? "local_dev",
       subject: req.cpSession.subject ?? human.id,
     };

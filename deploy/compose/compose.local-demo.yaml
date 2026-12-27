@@ -34,6 +34,7 @@ services:
       POSTGRES_DB: crm_target
     volumes:
       - ../../db/target/002_customers_pg.sql:/docker-entrypoint-initdb.d/002_customers_pg.sql:ro
+      - ../../db/target/004_synthetic_demo_seed_pg.sql:/docker-entrypoint-initdb.d/004_synthetic_demo_seed_pg.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_target -d crm_target"]
       interval: 5s
