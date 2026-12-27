@@ -2954,7 +2954,7 @@ export class ControlPlaneService {
     const nowIso = now.toISOString();
     const expiresAt = new Date(now.getTime() + parsed.data.ttl_days * 86_400_000).toISOString();
     const generated = generateEdgeToken();
-    const edgeId = `edge_${randomUUID().slice(0, 12)}`;
+    const edgeId = randomUUID();
     // Shadow-only environments ALWAYS enforce shadow_only=true on enrolled Edge credentials.
     const effectiveShadowOnly = !env.write_enabled ? true : parsed.data.shadow_only;
 
