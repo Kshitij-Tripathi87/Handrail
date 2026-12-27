@@ -1375,9 +1375,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         [params.tenantId]
       );
       const subscription = subscriptionResult.rows[0];
-      const subscriptionBlocked = Boolean(
-        subscription && subscriptionBlocksNewWork(subscription, params.nowIso)
-      );
+      const subscriptionBlocked =
+        subscription !== undefined && subscriptionBlocksNewWork(subscription, params.nowIso);
 
       // Lock Order Tier 2: environments shared lock (prevents concurrent kill-switch/shadow race)
       const envRes = await client.query<{ write_enabled: boolean; kill_switch_state: boolean }>(

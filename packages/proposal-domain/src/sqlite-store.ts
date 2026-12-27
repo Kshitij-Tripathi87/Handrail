@@ -1274,9 +1274,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           .prepare(`SELECT state, read_only_enforced, grace_until, current_period_end
                    FROM tenant_subscriptions WHERE tenant_id = ?`)
           .get(params.tenantId) as Record<string, unknown> | undefined;
-        subscriptionBlocked = Boolean(
-          subscription && subscriptionBlocksNewWork(subscription, params.nowIso)
-        );
+        subscriptionBlocked =
+          subscription !== undefined && subscriptionBlocksNewWork(subscription, params.nowIso);
       }
       const orderClause = this.hasV2Schema ? "o.priority DESC, o.created_at ASC" : "o.created_at ASC";
       const candidate = this.db
