@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign } from "node:crypto";
 import { MockBillingProvider, SubscriptionManager, UsageLedger } from "@handrail/billing";
 import { buildControlPlaneApp, type OidcConfig } from "@handrail/control-plane-api";
 import { EncryptedNotificationQueue, InMemoryNotificationProvider } from "@handrail/notifications";
