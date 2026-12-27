@@ -183,7 +183,7 @@ function subscriptionBlocksNewWork(
   row: Record<string, unknown>,
   nowIso: string
 ): boolean {
-  if (row.read_only_enforced === true) return true;
+  if (row.read_only_enforced === true || row.read_only_enforced === 1 || row.read_only_enforced === "1") return true;
   const now = Date.parse(nowIso);
   if (!Number.isFinite(now)) return true;
   const state = String(row.state ?? "");
