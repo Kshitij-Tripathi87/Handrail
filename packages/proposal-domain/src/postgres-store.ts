@@ -35,6 +35,9 @@ import {
   type CreateProposalAtomicResult,
   type DelegationChainRow,
   type DurableUsageEventInput,
+  type TenantSubscriptionPersistenceRow,
+  type ApplyVerifiedBillingWebhookInput,
+  type ApplyVerifiedBillingWebhookResult,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -60,6 +63,19 @@ import {
 
 function parseJsonField<T>(val: unknown): T {
   return typeof val === "string" ? (JSON.parse(val) as T) : (val as T);
+}
+
+function mapPgTenantSubscription(r: Record<string, unknown>): TenantSubscriptionPersistenceRow {
+  return {
+    id: String(r.id), tenant_id: String(r.tenant_id), plan_code: String(r.plan_code),
+    plan_version: Number(r.plan_version), state: String(r.state) as TenantSubscriptionPersistenceRow["state"],
+    provider: String(r.provider), provider_subscription_id: r.provider_subscription_id ? String(r.provider_subscription_id) : null,
+    grace_until: r.grace_until ? new Date(String(r.grace_until)).toISOString() : null,
+    current_period_start: new Date(String(r.current_period_start)).toISOString(),
+    current_period_end: new Date(String(r.current_period_end)).toISOString(),
+    read_only_enforced: Boolean(r.read_only_enforced), target_writes_authorized: false,
+    updated_at: new Date(String(r.updated_at)).toISOString(),
+  };
 }
 
 function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
@@ -3680,6 +3696,101 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         [tenantId]
       );
       return Number(res.rows[0]?.active_seats ?? 0);
+    });
+  }
+
+  async getOrCreateTenantSubscription(candidate: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow> {
+    return this.runInTenantTx(candidate.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO tenant_subscriptions (
+           id, tenant_id, plan_code, plan_version, state, provider, provider_subscription_id,
+           grace_until, current_period_start, current_period_end, read_only_enforced, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [candidate.id,candidate.tenant_id,candidate.plan_code,candidate.plan_version,candidate.state,candidate.provider,
+         candidate.provider_subscription_id,candidate.grace_until,candidate.current_period_start,candidate.current_period_end,
+         candidate.read_only_enforced,candidate.updated_at]
+      );
+      const res = await client.query(`SELECT * FROM tenant_subscriptions WHERE tenant_id = $1`, [candidate.tenant_id]);
+      if (!res.rows[0]) throw new HandrailError("INTERNAL_ERROR", "Tenant subscription row was not created or found");
+      return mapPgTenantSubscription(res.rows[0]);
+    });
+  }
+
+  async saveTenantSubscriptionAtomic(subscription: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow> {
+    return this.runInTenantTx(subscription.tenant_id, async (client) => {
+      const res = await client.query(
+        `INSERT INTO tenant_subscriptions (
+           id, tenant_id, plan_code, plan_version, state, provider, provider_subscription_id,
+           grace_until, current_period_start, current_period_end, read_only_enforced, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           plan_code=EXCLUDED.plan_code, plan_version=EXCLUDED.plan_version, state=EXCLUDED.state,
+           provider=EXCLUDED.provider, provider_subscription_id=EXCLUDED.provider_subscription_id,
+           grace_until=EXCLUDED.grace_until, current_period_start=EXCLUDED.current_period_start,
+           current_period_end=EXCLUDED.current_period_end, read_only_enforced=EXCLUDED.read_only_enforced,
+           updated_at=EXCLUDED.updated_at
+         RETURNING *`,
+        [subscription.id,subscription.tenant_id,subscription.plan_code,subscription.plan_version,subscription.state,
+         subscription.provider,subscription.provider_subscription_id,subscription.grace_until,subscription.current_period_start,
+         subscription.current_period_end,subscription.read_only_enforced,subscription.updated_at]
+      );
+      return mapPgTenantSubscription(res.rows[0]);
+    });
+  }
+
+  async applyVerifiedBillingWebhookAtomic(params: ApplyVerifiedBillingWebhookInput): Promise<ApplyVerifiedBillingWebhookResult> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      // Dedupe first: a replay must return the canonical row even though its expected version is now stale.
+      const dedupe = await client.query(
+        `INSERT INTO billing_webhook_dedupe (provider, provider_event_id, tenant_id, event_type, processed_at)
+         VALUES ($1,$2,$3,$4,now())
+         ON CONFLICT (provider, provider_event_id) DO NOTHING
+         RETURNING provider_event_id`,
+        [params.provider,params.providerEventId,params.tenantId,params.eventType]
+      );
+      if ((dedupe.rowCount ?? 0) === 0) {
+        const current = await client.query(`SELECT * FROM tenant_subscriptions WHERE tenant_id = $1`, [params.tenantId]);
+        return { duplicate: true, subscription: current.rows[0] ? mapPgTenantSubscription(current.rows[0]) : null };
+      }
+
+      // Serialize distinct events per tenant and reject stale reads from another replica.
+      const locked = await client.query(
+        `SELECT state, updated_at FROM tenant_subscriptions WHERE tenant_id = $1 FOR UPDATE`,
+        [params.tenantId]
+      );
+      const lockedRow = locked.rows[0];
+      if (lockedRow) {
+        const lockedUpdatedAt = new Date(String(lockedRow.updated_at)).toISOString();
+        if (String(lockedRow.state) !== params.fromState || lockedUpdatedAt !== params.expectedUpdatedAt) {
+          throw new HandrailError("STATE_CONFLICT", "Subscription changed concurrently; retry the verified billing event");
+        }
+      }
+
+      const sub = params.subscription;
+      const saved = await client.query(
+        `INSERT INTO tenant_subscriptions (
+           id, tenant_id, plan_code, plan_version, state, provider, provider_subscription_id,
+           grace_until, current_period_start, current_period_end, read_only_enforced, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           plan_code=EXCLUDED.plan_code, plan_version=EXCLUDED.plan_version, state=EXCLUDED.state,
+           provider=EXCLUDED.provider, provider_subscription_id=EXCLUDED.provider_subscription_id,
+           grace_until=EXCLUDED.grace_until, current_period_start=EXCLUDED.current_period_start,
+           current_period_end=EXCLUDED.current_period_end, read_only_enforced=EXCLUDED.read_only_enforced,
+           updated_at=EXCLUDED.updated_at
+         RETURNING *`,
+        [sub.id,sub.tenant_id,sub.plan_code,sub.plan_version,sub.state,sub.provider,sub.provider_subscription_id,
+         sub.grace_until,sub.current_period_start,sub.current_period_end,sub.read_only_enforced,sub.updated_at]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(), tenant_id: params.tenantId, aggregate_id: params.tenantId,
+        event_type: `billing.${params.eventType}`, actor_id: `billing:${params.provider}`, actor_role: "system",
+        payload: { provider: params.provider, provider_event_id: params.providerEventId, from_state: params.fromState,
+          to_state: sub.state, plan_code: sub.plan_code, target_writes_authorized: false },
+        occurred_at: params.occurredAt,
+      });
+      return { duplicate: false, subscription: mapPgTenantSubscription(saved.rows[0]) };
     });
   }
 

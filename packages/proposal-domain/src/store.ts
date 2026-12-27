@@ -70,6 +70,22 @@ export interface DurableUsageEventInput {
   adjustment_reason?: string | null;
 }
 
+export interface TenantSubscriptionPersistenceRow {
+  id: string; tenant_id: string; plan_code: string; plan_version: number;
+  state: "trialing" | "active" | "past_due" | "grace_period" | "suspended" | "cancelled";
+  provider: string; provider_subscription_id: string | null; grace_until: string | null;
+  current_period_start: string; current_period_end: string; read_only_enforced: boolean;
+  readonly target_writes_authorized: false; updated_at: string;
+}
+export interface ApplyVerifiedBillingWebhookInput {
+  tenantId: string; provider: string; providerEventId: string; eventType: string;
+  occurredAt: string; fromState: TenantSubscriptionPersistenceRow["state"];
+  expectedUpdatedAt: string; subscription: TenantSubscriptionPersistenceRow;
+}
+export interface ApplyVerifiedBillingWebhookResult {
+  duplicate: boolean; subscription: TenantSubscriptionPersistenceRow | null;
+}
+
 export interface UserRow {
   id: string;
   tenant_id: string;
@@ -548,6 +564,9 @@ export interface ControlPlaneStore {
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
   /** Counts active human seats for exactly this tenant; excludes pending invitations and machines. */
   countActiveBillableSeats?(tenantId: string): Promise<number>;
+  getOrCreateTenantSubscription?(candidate: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow>;
+  saveTenantSubscriptionAtomic?(subscription: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow>;
+  applyVerifiedBillingWebhookAtomic?(params: ApplyVerifiedBillingWebhookInput): Promise<ApplyVerifiedBillingWebhookResult>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;

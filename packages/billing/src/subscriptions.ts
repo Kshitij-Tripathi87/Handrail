@@ -71,22 +71,38 @@ export class SubscriptionManager {
     return DEFAULT_PLANS[planCode] ?? DEFAULT_PLANS.shadow_pilot_v1;
   }
 
-  processWebhook(
-    providerName: string,
-    input: WebhookVerificationInput
-  ): { subscription: TenantSubscription; duplicate: boolean; event: VerifiedBillingWebhookEvent } {
+  verifyWebhook(providerName: string, input: WebhookVerificationInput): VerifiedBillingWebhookEvent {
     const adapter = this.providers.get(providerName);
     if (!adapter) {
       throw new HandrailError("NOT_FOUND", `Billing provider '${providerName}' is not registered`);
     }
-    const event = adapter.verifyWebhook(input);
+    return adapter.verifyWebhook(input);
+  }
+
+  /** Replaces the local cache with the database-canonical subscription for this tenant. */
+  replaceSubscription(subscription: TenantSubscription): void {
+    this.subscriptions.set(subscription.tenant_id, { ...subscription });
+  }
+
+  /** Pure state transition used after a provider adapter has cryptographically verified the event. */
+  transitionVerifiedWebhook(current: TenantSubscription, event: VerifiedBillingWebhookEvent): TenantSubscription {
+    return this.applyTransition(current, event);
+  }
+
+  processWebhook(
+    providerName: string,
+    input: WebhookVerificationInput
+  ): { subscription: TenantSubscription; duplicate: boolean; event: VerifiedBillingWebhookEvent } {
+    return this.processVerifiedWebhook(this.verifyWebhook(providerName, input));
+  }
+
+  /** In-memory compatibility path used by isolated tests; hosted deployments persist via ControlPlaneStore. */
+  processVerifiedWebhook(
+    event: VerifiedBillingWebhookEvent
+  ): { subscription: TenantSubscription; duplicate: boolean; event: VerifiedBillingWebhookEvent } {
     const dedupeKey = `${event.provider}:${event.provider_event_id}`;
     if (this.processedWebhooks.has(dedupeKey)) {
-      return {
-        subscription: this.getOrCreateSubscription(event.tenant_id),
-        duplicate: true,
-        event,
-      };
+      return { subscription: this.getOrCreateSubscription(event.tenant_id), duplicate: true, event };
     }
 
     const current = this.getOrCreateSubscription(event.tenant_id);

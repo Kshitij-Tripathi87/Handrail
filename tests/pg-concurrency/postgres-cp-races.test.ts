@@ -942,6 +942,48 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     // Owner + accepted invitee are billable; the five concurrent attempts did not create duplicate seats.
     expect(await store.countActiveBillableSeats(tenantA)).toBe(2);
 
+    // Subscription defaults and verified provider events are persisted and replay-safe across replicas.
+    const trialCandidate = {
+      id: randomUUID(),
+      tenant_id: tenantA,
+      plan_code: "hosted_team_v1",
+      plan_version: 1,
+      state: "trialing" as const,
+      provider: "none",
+      provider_subscription_id: null,
+      grace_until: null,
+      current_period_start: nowIso,
+      current_period_end: new Date(clock.nowMs() + 30 * 24 * 3600_000).toISOString(),
+      read_only_enforced: false,
+      target_writes_authorized: false as const,
+      updated_at: nowIso,
+    };
+    const trial = await store.getOrCreateTenantSubscription(trialCandidate);
+    expect(trial.state).toBe("trialing");
+    const activated = {
+      ...trial,
+      state: "active" as const,
+      provider: "mock",
+      updated_at: new Date(clock.nowMs() + 1000).toISOString(),
+    };
+    const billingEvent = {
+      tenantId: tenantA,
+      provider: "mock",
+      providerEventId: "evt-" + randomUUID(),
+      eventType: "subscription.activated",
+      occurredAt: new Date(clock.nowMs() + 1000).toISOString(),
+      fromState: trial.state,
+      expectedUpdatedAt: trial.updated_at,
+      subscription: activated,
+    };
+    const appliedBillingEvent = await store.applyVerifiedBillingWebhookAtomic(billingEvent);
+    expect(appliedBillingEvent.duplicate).toBe(false);
+    expect(appliedBillingEvent.subscription?.state).toBe("active");
+    const replayedBillingEvent = await store.applyVerifiedBillingWebhookAtomic(billingEvent);
+    expect(replayedBillingEvent.duplicate).toBe(true);
+    expect(replayedBillingEvent.subscription?.state).toBe("active");
+    expect((await store.getOrCreateTenantSubscription(trialCandidate)).state).toBe("active");
+
     // Multi-tenant discovery via SECURITY DEFINER helper lists tenantA membership without exposing identity_accounts directly
     const discovered = await store.listIdentityOrganizations(inviteeId);
     expect(discovered.some((m) => m.tenant_id === tenantA && m.roles.includes("reviewer"))).toBe(true);

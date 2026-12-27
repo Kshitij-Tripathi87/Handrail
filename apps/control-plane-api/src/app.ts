@@ -161,6 +161,21 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
   const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
   const subscriptionManager = opts.subscriptionManager ?? new SubscriptionManager(nowDate);
+
+  const loadTenantSubscription = async (tenantId: string) => {
+    const candidate = subscriptionManager.getOrCreateSubscription(tenantId);
+    const persisted = opts.store.getOrCreateTenantSubscription
+      ? await opts.store.getOrCreateTenantSubscription(candidate)
+      : candidate;
+    subscriptionManager.replaceSubscription(persisted);
+    const swept = subscriptionManager.sweepExpiredGracePeriods(tenantId);
+    if (swept.updated_at !== persisted.updated_at && opts.store.saveTenantSubscriptionAtomic) {
+      const saved = await opts.store.saveTenantSubscriptionAtomic(swept);
+      subscriptionManager.replaceSubscription(saved);
+      return saved;
+    }
+    return swept;
+  };
   const app = Fastify({
     bodyLimit: opts.bodyLimitBytes ?? 65_536,
     logger: opts.logger
@@ -1670,7 +1685,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const human = await requireHuman(req);
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
-    const sub = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
+    const sub = await loadTenantSubscription(human.tenantId);
     const plan = subscriptionManager.getPlan(sub.plan_code);
     const periodKey = new Date(clockNow()).toISOString().slice(0, 7);
     const periodStartIso = `${periodKey}-01T00:00:00.000Z`;
@@ -1702,7 +1717,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const human = await requireHuman(req);
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
-    const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
+    const subscription = await loadTenantSubscription(human.tenantId);
     const plan = subscriptionManager.getPlan(subscription.plan_code);
     const activeSeats = opts.store.countActiveBillableSeats
       ? await opts.store.countActiveBillableSeats(human.tenantId)
@@ -1732,8 +1747,30 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       for (const [k, v] of Object.entries(req.headers)) {
         headers[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
       }
-      const res = subscriptionManager.processWebhook(provider, { rawBody, headers });
-      if (!res.duplicate && opts.store.appendTenantAuditEvent) {
+      const event = subscriptionManager.verifyWebhook(provider, { rawBody, headers });
+      let res: ReturnType<SubscriptionManager["processVerifiedWebhook"]>;
+      let auditPersisted = false;
+      if (opts.store.getOrCreateTenantSubscription && opts.store.applyVerifiedBillingWebhookAtomic) {
+        const current = await loadTenantSubscription(event.tenant_id);
+        const next = subscriptionManager.transitionVerifiedWebhook(current, event);
+        const applied = await opts.store.applyVerifiedBillingWebhookAtomic({
+          tenantId: event.tenant_id,
+          provider: event.provider,
+          providerEventId: event.provider_event_id,
+          eventType: event.event_type,
+          occurredAt: event.occurred_at,
+          fromState: current.state,
+          expectedUpdatedAt: current.updated_at,
+          subscription: next,
+        });
+        const canonical = applied.subscription ?? current;
+        subscriptionManager.replaceSubscription(canonical);
+        res = { subscription: canonical, duplicate: applied.duplicate, event };
+        auditPersisted = true;
+      } else {
+        res = subscriptionManager.processVerifiedWebhook(event);
+      }
+      if (!auditPersisted && !res.duplicate && opts.store.appendTenantAuditEvent) {
         try {
           await opts.store.appendTenantAuditEvent({
             id: randomUUID(),
