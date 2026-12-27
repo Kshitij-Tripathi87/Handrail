@@ -931,6 +931,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
           identitySubject: inviteeSub,
           verifiedEmailNormalized: inviteeEmail,
           nowIso,
+          maxActiveSeats: baselineActiveSeats + 1,
         })
       )
     );
@@ -941,6 +942,43 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(acceptWinners).toHaveLength(1);
     expect(acceptConflicts).toHaveLength(4);
     // Exactly one invitation acceptance adds one active billable human; concurrent retries add no duplicate seats.
+    expect(await store.countActiveBillableSeats(tenantA)).toBe(baselineActiveSeats + 1);
+
+    // Pending invitations are not billable, but acceptance must fail once the active-seat cap is full.
+    const secondInviteeSub = "pg-invitee-cap-" + randomUUID();
+    const secondInviteeEmail = "seat-cap-" + randomUUID() + "@example.test";
+    const secondInviteeId = await store.upsertFederatedIdentity({
+      issuer,
+      subject: secondInviteeSub,
+      email: secondInviteeEmail,
+      emailVerified: true,
+    });
+    const secondToken = "hr_inv_" + randomBytes(32).toString("hex");
+    const secondTokenHash = createHash("sha256").update(secondToken, "utf8").digest("hex");
+    await store.createInvitationAtomic({
+      id: randomUUID(),
+      tenantId: tenantA,
+      emailNormalized: secondInviteeEmail,
+      roles: ["reviewer"],
+      tokenHash: secondTokenHash,
+      policyVersion: 1,
+      invitedByUserId: ownerUserId,
+      actorRole: "org_owner",
+      expiresAtIso: new Date(clock.nowMs() + 3600_000).toISOString(),
+      nowIso,
+    });
+    expect(await store.lookupInvitationTenantIdByTokenHash(secondTokenHash)).toBe(tenantA);
+    expect(await store.countActiveBillableSeats(tenantA)).toBe(baselineActiveSeats + 1);
+    await expect(
+      store.acceptInvitationAtomic({
+        tokenHash: secondTokenHash,
+        identityId: secondInviteeId,
+        identitySubject: secondInviteeSub,
+        verifiedEmailNormalized: secondInviteeEmail,
+        nowIso,
+        maxActiveSeats: baselineActiveSeats + 1,
+      })
+    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
     expect(await store.countActiveBillableSeats(tenantA)).toBe(baselineActiveSeats + 1);
 
     // Subscription defaults and verified provider events are persisted and replay-safe across replicas.

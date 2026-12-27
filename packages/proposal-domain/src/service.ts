@@ -2369,7 +2369,8 @@ export class ControlPlaneService {
 
   async acceptInvitation(
     identity: { identityId: string; subject: string; verifiedEmail?: string | null },
-    rawBody: unknown
+    rawBody: unknown,
+    resolveMaxActiveSeats?: (tenantId: string) => Promise<number>
   ) {
     const parsed = AcceptInvitationRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -2385,12 +2386,22 @@ export class ControlPlaneService {
       throw new HandrailError("FORBIDDEN", "A verified identity email is required to accept an organization invitation");
     }
     const tokenHash = createHash("sha256").update(parsed.data.token.trim(), "utf8").digest("hex");
+    let maxActiveSeats: number | undefined;
+    if (resolveMaxActiveSeats) {
+      if (!this.store.lookupInvitationTenantIdByTokenHash) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Seat entitlement lookup is unavailable");
+      }
+      const tenantId = await this.store.lookupInvitationTenantIdByTokenHash(tokenHash);
+      if (!tenantId) throw new HandrailError("NOT_FOUND", "Invitation token is invalid or unavailable");
+      maxActiveSeats = await resolveMaxActiveSeats(tenantId);
+    }
     return this.store.acceptInvitationAtomic({
       tokenHash,
       identityId: identity.identityId,
       identitySubject: identity.subject,
       verifiedEmailNormalized: verifiedEmail.trim().toLowerCase(),
       nowIso: this.now().toISOString(),
+      ...(maxActiveSeats !== undefined ? { maxActiveSeats } : {}),
     });
   }
 

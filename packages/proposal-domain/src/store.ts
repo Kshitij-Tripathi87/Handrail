@@ -657,12 +657,15 @@ export interface ControlPlaneStore {
     limit?: number,
     nowIso?: string
   ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }>;
+  lookupInvitationTenantIdByTokenHash?(tokenHash: string): Promise<string | null>;
   acceptInvitationAtomic?(params: {
     tokenHash: string;
     identityId: string;
     identitySubject: string;
     verifiedEmailNormalized: string;
     nowIso: string;
+    /** Effective max active seats for this tenant's current subscription; enforced in the acceptance transaction. */
+    maxActiveSeats?: number;
   }): Promise<{
     invitation: OrganizationInvitationRow;
     membership: IdentityOrganizationSummary;

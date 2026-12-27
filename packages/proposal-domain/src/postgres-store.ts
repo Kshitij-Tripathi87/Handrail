@@ -2596,12 +2596,21 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async lookupInvitationTenantIdByTokenHash(tokenHash: string): Promise<string | null> {
+    const lookup = await this.pool.query(
+      `SELECT tenant_id FROM public.handrail_lookup_invitation_by_hash($1)`,
+      [tokenHash]
+    );
+    return lookup.rows[0]?.tenant_id ? String(lookup.rows[0].tenant_id) : null;
+  }
+
   async acceptInvitationAtomic(params: {
     tokenHash: string;
     identityId: string;
     identitySubject: string;
     verifiedEmailNormalized: string;
     nowIso: string;
+    maxActiveSeats?: number;
   }): Promise<{
     invitation: OrganizationInvitationRow;
     membership: IdentityOrganizationSummary;
@@ -2655,10 +2664,45 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       const invitedRoles = parseJsonField<HumanRbacRole[]>(inv.role_keys_json);
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
 
-      const existingM = await client.query<{ id: string; user_id: string }>(
-        `SELECT id, user_id FROM identity_memberships WHERE tenant_id = $1 AND identity_id = $2`,
+      const existingM = await client.query<{
+        id: string;
+        user_id: string;
+        membership_status: string;
+        user_status: string;
+      }>(
+        `SELECT m.id, m.user_id, m.status AS membership_status, u.status AS user_status
+         FROM identity_memberships m
+         INNER JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+         WHERE m.tenant_id = $1 AND m.identity_id = $2`,
         [tenantId, params.identityId]
       );
+      const alreadyBillable = existingM.rows[0]?.membership_status === "active" &&
+        existingM.rows[0]?.user_status === "active";
+      if (params.maxActiveSeats !== undefined &&
+          (!Number.isSafeInteger(params.maxActiveSeats) || params.maxActiveSeats < 0)) {
+        throw new HandrailError("INVALID_REQUEST", "Subscription seat limit is invalid");
+      }
+      if (params.maxActiveSeats === 0) {
+        throw new HandrailError("STATE_CONFLICT", "This organization cannot accept new memberships while its subscription is suspended or cancelled.");
+      }
+      if (!alreadyBillable && params.maxActiveSeats !== undefined) {
+        // Serialize different invitation acceptances for the same tenant before reading capacity.
+        await client.query(`SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, [tenantId]);
+        const count = await client.query<{ active_seats: string }>(
+          `SELECT COUNT(*)::text AS active_seats
+           FROM identity_memberships m
+           INNER JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+           WHERE m.tenant_id = $1 AND m.status = 'active' AND u.status = 'active'`,
+          [tenantId]
+        );
+        const activeSeats = Number(count.rows[0]?.active_seats ?? 0);
+        if (params.maxActiveSeats === 0 || activeSeats >= params.maxActiveSeats) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `This organization has reached its ${params.maxActiveSeats} active-seat limit. Ask an organization owner to upgrade the plan or free a seat before accepting this invitation.`
+          );
+        }
+      }
       let userId: string;
       if (existingM.rows[0]) {
         userId = String(existingM.rows[0].user_id);

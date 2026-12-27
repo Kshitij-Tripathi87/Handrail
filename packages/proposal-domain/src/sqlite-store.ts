@@ -2748,12 +2748,21 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     };
   }
 
+  async lookupInvitationTenantIdByTokenHash(tokenHash: string): Promise<string | null> {
+    if (!this.hasIdentitySchema) return null;
+    const row = this.db
+      .prepare(`SELECT tenant_id FROM organization_invitations WHERE token_hash = ?`)
+      .get(tokenHash) as { tenant_id?: string } | undefined;
+    return row?.tenant_id ? String(row.tenant_id) : null;
+  }
+
   async acceptInvitationAtomic(params: {
     tokenHash: string;
     identityId: string;
     identitySubject: string;
     verifiedEmailNormalized: string;
     nowIso: string;
+    maxActiveSeats?: number;
   }): Promise<{
     invitation: OrganizationInvitationRow;
     membership: IdentityOrganizationSummary;
@@ -2795,10 +2804,42 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       const invitedRoles = JSON.parse(String(inv.role_keys_json)) as HumanRbacRole[];
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
 
-      // Reuse existing membership/user for this identity in this tenant, or create a new local user principal
+      // Reuse existing membership/user for this identity in this tenant, or create a new local user principal.
       const existingMembership = this.db
-        .prepare(`SELECT id, user_id, status FROM identity_memberships WHERE tenant_id = ? AND identity_id = ?`)
-        .get(tenantId, params.identityId) as { id: string; user_id: string; status: string } | undefined;
+        .prepare(
+          `SELECT m.id, m.user_id, m.status, u.status AS user_status
+           FROM identity_memberships m
+           INNER JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+           WHERE m.tenant_id = ? AND m.identity_id = ?`
+        )
+        .get(tenantId, params.identityId) as
+          | { id: string; user_id: string; status: string; user_status: string }
+          | undefined;
+      const alreadyBillable = existingMembership?.status === "active" && existingMembership.user_status === "active";
+      if (params.maxActiveSeats !== undefined &&
+          (!Number.isSafeInteger(params.maxActiveSeats) || params.maxActiveSeats < 0)) {
+        throw new HandrailError("INVALID_REQUEST", "Subscription seat limit is invalid");
+      }
+      if (params.maxActiveSeats === 0) {
+        throw new HandrailError("STATE_CONFLICT", "This organization cannot accept new memberships while its subscription is suspended or cancelled.");
+      }
+      if (!alreadyBillable && params.maxActiveSeats !== undefined) {
+        const count = this.db
+          .prepare(
+            `SELECT COUNT(*) AS active_seats
+             FROM identity_memberships m
+             INNER JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+             WHERE m.tenant_id = ? AND m.status = 'active' AND u.status = 'active'`
+          )
+          .get(tenantId) as { active_seats?: number } | undefined;
+        const activeSeats = Number(count?.active_seats ?? 0);
+        if (params.maxActiveSeats === 0 || activeSeats >= params.maxActiveSeats) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `This organization has reached its ${params.maxActiveSeats} active-seat limit. Ask an organization owner to upgrade the plan or free a seat before accepting this invitation.`
+          );
+        }
+      }
 
       let userId: string;
       if (existingMembership) {

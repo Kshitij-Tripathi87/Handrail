@@ -1475,7 +1475,12 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
           subject: identity.subject,
           verifiedEmail: identity.verifiedEmail,
         },
-        req.body
+        req.body,
+        async (tenantId) => {
+          const subscription = await loadTenantSubscription(tenantId);
+          if (subscription.state === "suspended" || subscription.state === "cancelled") return 0;
+          return subscriptionManager.getPlan(subscription.plan_code).max_active_seats;
+        }
       );
 
       // Bind the newly accepted organization into the signed session immediately.
