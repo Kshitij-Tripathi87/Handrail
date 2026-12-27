@@ -565,7 +565,7 @@ export interface ControlPlaneStore {
   /** Counts active human seats for exactly this tenant; excludes pending invitations and machines. */
   countActiveBillableSeats?(tenantId: string): Promise<number>;
   getOrCreateTenantSubscription?(candidate: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow>;
-  saveTenantSubscriptionAtomic?(subscription: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow>;
+  saveTenantSubscriptionAtomic?(subscription: TenantSubscriptionPersistenceRow, expectedUpdatedAt: string): Promise<TenantSubscriptionPersistenceRow>;
   applyVerifiedBillingWebhookAtomic?(params: ApplyVerifiedBillingWebhookInput): Promise<ApplyVerifiedBillingWebhookResult>;
   setKillSwitchAtomic(params: {
     tenantId: string;

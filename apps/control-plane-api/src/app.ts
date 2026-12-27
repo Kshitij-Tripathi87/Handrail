@@ -170,7 +170,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     subscriptionManager.replaceSubscription(persisted);
     const swept = subscriptionManager.sweepExpiredGracePeriods(tenantId);
     if (swept.updated_at !== persisted.updated_at && opts.store.saveTenantSubscriptionAtomic) {
-      const saved = await opts.store.saveTenantSubscriptionAtomic(swept);
+      const saved = await opts.store.saveTenantSubscriptionAtomic(swept, persisted.updated_at);
       subscriptionManager.replaceSubscription(saved);
       return saved;
     }

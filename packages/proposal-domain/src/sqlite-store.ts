@@ -3918,25 +3918,23 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async saveTenantSubscriptionAtomic(subscription: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow> {
+  async saveTenantSubscriptionAtomic(
+    subscription: TenantSubscriptionPersistenceRow,
+    expectedUpdatedAt: string
+  ): Promise<TenantSubscriptionPersistenceRow> {
     if (!this.hasBillingSchema) throw new HandrailError("POLICY_UNAVAILABLE", "Billing schema is unavailable");
     return this.runInTx(() => {
       this.db.prepare(
-        `INSERT INTO tenant_subscriptions (
-           id, tenant_id, plan_code, plan_version, state, provider, provider_subscription_id,
-           grace_until, current_period_start, current_period_end, read_only_enforced, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id) DO UPDATE SET
-           plan_code=excluded.plan_code, plan_version=excluded.plan_version, state=excluded.state,
-           provider=excluded.provider, provider_subscription_id=excluded.provider_subscription_id,
-           grace_until=excluded.grace_until, current_period_start=excluded.current_period_start,
-           current_period_end=excluded.current_period_end, read_only_enforced=excluded.read_only_enforced,
-           updated_at=excluded.updated_at`
-      ).run(subscription.id,subscription.tenant_id,subscription.plan_code,subscription.plan_version,subscription.state,
-        subscription.provider,subscription.provider_subscription_id,subscription.grace_until,subscription.current_period_start,
-        subscription.current_period_end,subscription.read_only_enforced ? 1 : 0,subscription.updated_at);
+        `UPDATE tenant_subscriptions SET
+           plan_code=?, plan_version=?, state=?, provider=?, provider_subscription_id=?, grace_until=?,
+           current_period_start=?, current_period_end=?, read_only_enforced=?, updated_at=?
+         WHERE tenant_id=? AND updated_at=?`
+      ).run(subscription.plan_code,subscription.plan_version,subscription.state,subscription.provider,
+        subscription.provider_subscription_id,subscription.grace_until,subscription.current_period_start,
+        subscription.current_period_end,subscription.read_only_enforced ? 1 : 0,subscription.updated_at,
+        subscription.tenant_id,expectedUpdatedAt);
       const row=this.db.prepare("SELECT * FROM tenant_subscriptions WHERE tenant_id = ?").get(subscription.tenant_id) as Record<string,unknown>|undefined;
-      if(!row) throw new HandrailError("INTERNAL_ERROR","Tenant subscription row was not saved or found");
+      if(!row) throw new HandrailError("NOT_FOUND","Tenant subscription disappeared during conditional update");
       return mapSqliteTenantSubscription(row);
     });
   }

@@ -1021,6 +1021,12 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     const replayedBillingEvent = await store.applyVerifiedBillingWebhookAtomic(billingEvent);
     expect(replayedBillingEvent.duplicate).toBe(true);
     expect(replayedBillingEvent.subscription?.state).toBe("active");
+    const staleSweep = await store.saveTenantSubscriptionAtomic({
+      ...trial,
+      state: "past_due",
+      updated_at: new Date(clock.nowMs() + 2000).toISOString(),
+    }, trial.updated_at);
+    expect(staleSweep.state).toBe("active");
     expect((await store.getOrCreateTenantSubscription(trialCandidate)).state).toBe("active");
 
     // Multi-tenant discovery via SECURITY DEFINER helper lists tenantA membership without exposing identity_accounts directly

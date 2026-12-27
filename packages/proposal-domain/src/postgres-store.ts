@@ -3761,25 +3761,26 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async saveTenantSubscriptionAtomic(subscription: TenantSubscriptionPersistenceRow): Promise<TenantSubscriptionPersistenceRow> {
+  async saveTenantSubscriptionAtomic(
+    subscription: TenantSubscriptionPersistenceRow,
+    expectedUpdatedAt: string
+  ): Promise<TenantSubscriptionPersistenceRow> {
     return this.runInTenantTx(subscription.tenant_id, async (client) => {
       const res = await client.query(
-        `INSERT INTO tenant_subscriptions (
-           id, tenant_id, plan_code, plan_version, state, provider, provider_subscription_id,
-           grace_until, current_period_start, current_period_end, read_only_enforced, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-         ON CONFLICT (tenant_id) DO UPDATE SET
-           plan_code=EXCLUDED.plan_code, plan_version=EXCLUDED.plan_version, state=EXCLUDED.state,
-           provider=EXCLUDED.provider, provider_subscription_id=EXCLUDED.provider_subscription_id,
-           grace_until=EXCLUDED.grace_until, current_period_start=EXCLUDED.current_period_start,
-           current_period_end=EXCLUDED.current_period_end, read_only_enforced=EXCLUDED.read_only_enforced,
-           updated_at=EXCLUDED.updated_at
+        `UPDATE tenant_subscriptions SET
+           plan_code=$1, plan_version=$2, state=$3, provider=$4, provider_subscription_id=$5,
+           grace_until=$6, current_period_start=$7, current_period_end=$8, read_only_enforced=$9, updated_at=$10
+         WHERE tenant_id=$11 AND updated_at=$12::timestamptz
          RETURNING *`,
-        [subscription.id,subscription.tenant_id,subscription.plan_code,subscription.plan_version,subscription.state,
-         subscription.provider,subscription.provider_subscription_id,subscription.grace_until,subscription.current_period_start,
-         subscription.current_period_end,subscription.read_only_enforced,subscription.updated_at]
+        [subscription.plan_code,subscription.plan_version,subscription.state,subscription.provider,
+         subscription.provider_subscription_id,subscription.grace_until,subscription.current_period_start,
+         subscription.current_period_end,subscription.read_only_enforced,subscription.updated_at,
+         subscription.tenant_id,expectedUpdatedAt]
       );
-      return mapPgTenantSubscription(res.rows[0]);
+      if (res.rows[0]) return mapPgTenantSubscription(res.rows[0]);
+      const current = await client.query(`SELECT * FROM tenant_subscriptions WHERE tenant_id=$1`, [subscription.tenant_id]);
+      if (!current.rows[0]) throw new HandrailError("NOT_FOUND", "Tenant subscription disappeared during conditional update");
+      return mapPgTenantSubscription(current.rows[0]);
     });
   }
 
