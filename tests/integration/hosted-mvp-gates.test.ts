@@ -437,6 +437,28 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       expect(replayWh.statusCode).toBe(200);
       expect(replayWh.json().duplicate).toBe(true);
 
+      // The signed transition and webhook dedupe survive a fresh database read, independent of process cache.
+      const persistedSubscription = await h.store.getOrCreateTenantSubscription!({
+        id: randomUUID(),
+        tenant_id: h.tenantAId,
+        plan_code: "shadow_pilot_v1",
+        plan_version: 1,
+        state: "trialing",
+        provider: "none",
+        provider_subscription_id: null,
+        grace_until: null,
+        current_period_start: h.clock.nowIso(),
+        current_period_end: new Date(h.clock.nowMs() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+        read_only_enforced: false,
+        target_writes_authorized: false,
+        updated_at: h.clock.nowIso(),
+      });
+      expect(persistedSubscription.state).toBe("active");
+      expect(persistedSubscription.plan_code).toBe("hosted_enterprise_v1");
+      expect(h.cpDb.prepare(
+        "SELECT COUNT(*) AS event_count FROM billing_webhook_dedupe WHERE provider = ? AND provider_event_id = ?"
+      ).get("mock", "wh-ent-1")).toMatchObject({ event_count: 1 });
+
       // Usage endpoint shows metered proposal; subscription shows G7 strictly disabled
       const usageRes = await env.app.inject({
         method: "GET",
@@ -454,6 +476,11 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       });
       expect(subRes.statusCode).toBe(200);
       expect(subRes.json().g7_customer_writes_enabled).toBe(false);
+      expect(subRes.json().billing_collection_status).toBe("not_configured");
+      expect(subRes.json().seat_billing.available).toBe(true);
+      expect(subRes.json().seat_billing.active_seats).toBe(1);
+      expect(subRes.json().seat_billing.price_configured).toBe(false);
+      expect(subRes.json().seat_billing.monthly_total_minor).toBeNull();
 
       // Even on Enterprise plan with org_owner + fresh MFA, target approval remains blocked by Gate G7
       const g7Blocked = await env.app.inject({
