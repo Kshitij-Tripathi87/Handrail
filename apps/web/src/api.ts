@@ -177,20 +177,22 @@ export interface OrganizationSubscriptionInfo {
     evidence_retention_days: number;
     target_writes_authorized: false;
   };
-  seat_billing: {
-    available: true;
-    pricing_model: "per_active_human_seat";
-    billing_interval: "month";
-    active_seats: number;
-    billable_seats: number;
-    minimum_seats: number;
-    maximum_seats: number;
-    price_configured: boolean;
-    currency: string | null;
-    unit_amount_minor: number | null;
-    monthly_total_minor: number | null;
-    over_plan_seat_limit: boolean;
-  };
+  seat_billing:
+    | { available: false; reason: string }
+    | {
+        available: true;
+        pricing_model: "per_active_human_seat";
+        billing_interval: "month";
+        active_seats: number;
+        billable_seats: number;
+        minimum_seats: number;
+        maximum_seats: number;
+        price_configured: boolean;
+        currency: string | null;
+        unit_amount_minor: number | null;
+        monthly_total_minor: number | null;
+        over_plan_seat_limit: boolean;
+      };
   billing_collection_status: "not_configured";
   g7_customer_writes_enabled: boolean;
 }

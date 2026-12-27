@@ -1706,12 +1706,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const plan = subscriptionManager.getPlan(subscription.plan_code);
     const activeSeats = opts.store.countActiveBillableSeats
       ? await opts.store.countActiveBillableSeats(human.tenantId)
-      : 0;
-    const seatBilling = quoteMonthlySeatPrice(plan, activeSeats, opts.seatPriceCatalog ?? {});
+      : null;
+    const seatBilling = activeSeats === null
+      ? { available: false as const, reason: "This store cannot provide a verified active-seat count." }
+      : { available: true as const, ...quoteMonthlySeatPrice(plan, activeSeats, opts.seatPriceCatalog ?? {}) };
     return {
       subscription,
       plan,
-      seat_billing: { available: true as const, ...seatBilling },
+      seat_billing: seatBilling,
       billing_collection_status: "not_configured" as const,
       billing_audit: subscriptionManager.listAudit(human.tenantId),
       g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
