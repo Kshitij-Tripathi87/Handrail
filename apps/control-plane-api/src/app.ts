@@ -1739,8 +1739,12 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
       monthly_proposal_quota: plan.monthly_proposal_quota,
-      committed_proposals: totals["proposal.submitted"] ?? 0,
+      committed_proposals: Math.max(
+        quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
+        totals["proposal.submitted"] ?? 0
+      ),
       totals_by_metric: totals,
+      recent_events: usageLedger.listByTenant(human.tenantId).slice(-50),
       target_writes_authorized: false,
     };
   });
@@ -1752,11 +1756,13 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const subscription = await getDurableSubscription(human.tenantId);
     const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
     const monthly_seat_quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor);
+    const auditPage = await opts.service.listOrganizationAudit(human, id, undefined, 50);
     return {
       subscription,
       plan,
       monthly_seat_quote,
       billing_provider_configured: subscription.provider !== "none",
+      billing_audit: auditPage.events.filter((event) => event.event_type.startsWith("billing.")),
       g7_customer_writes_enabled: false,
     };
   });

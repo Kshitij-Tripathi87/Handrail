@@ -42,7 +42,11 @@ export class SubscriptionManager {
     this.providers.set(adapter.name, adapter);
   }
 
-  getOrCreateSubscription(tenantId: string, defaultPlanCode = "shadow_pilot_v1"): TenantSubscription {
+  getOrCreateSubscription(
+    tenantId: string,
+    defaultPlanCode = "shadow_pilot_v1",
+    pricing: { currency?: string; seatPriceMinor?: number | null } = {}
+  ): TenantSubscription {
     const existing = this.subscriptions.get(tenantId);
     if (existing) return { ...existing };
     const plan = DEFAULT_PLANS[defaultPlanCode] ?? DEFAULT_PLANS.shadow_pilot_v1;
@@ -59,6 +63,10 @@ export class SubscriptionManager {
       grace_until: null,
       current_period_start: nowDate.toISOString(),
       current_period_end: periodEnd,
+      billing_currency: pricing.currency ?? "USD",
+      seat_price_minor: pricing.seatPriceMinor ?? null,
+      billing_interval: "month",
+      last_billing_event_at: null,
       read_only_enforced: false,
       target_writes_authorized: false,
       updated_at: nowDate.toISOString(),

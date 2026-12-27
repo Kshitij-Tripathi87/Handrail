@@ -3728,7 +3728,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
       const current=this.mapPgTenantSubscription(locked.rows[0]);
       if((claim.rowCount??0)===0) return {duplicate:true,stale_event:false,subscription:current};
-      if(current.last_billing_event_at && event.occurred_at<=current.last_billing_event_at){
+      if(current.last_billing_event_at && Date.parse(event.occurred_at) <= Date.parse(current.last_billing_event_at)){
         await this.appendAudit(client,{id:randomUUID(),tenant_id:event.tenant_id,aggregate_id:event.tenant_id,event_type:"billing.webhook_stale",actor_id:"billing:"+event.provider,actor_role:"system",payload:{provider_event_id:event.provider_event_id,event_type:event.event_type},occurred_at:params.nowIso});
         return {duplicate:false,stale_event:true,subscription:current};
       }
@@ -3761,7 +3761,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async expireTenantSubscriptionGrace(tenantId:string,nowIso:string):Promise<DurableTenantSubscriptionRow|null>{
     return this.runInTenantTx(tenantId,async(client)=>{
-      await client.query("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=$2",[tenantId,nowIso]);
+      const expired = await client.query("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=$2 RETURNING plan_code",[tenantId,nowIso]);
+      if ((expired.rowCount ?? 0) > 0) {
+        await this.appendAudit(client,{id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.grace_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:expired.rows[0].plan_code,read_only_enforced:true},occurred_at:nowIso});
+      }
       const result=await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1",[tenantId]);
       return result.rows[0]?this.mapPgTenantSubscription(result.rows[0]):null;
     });

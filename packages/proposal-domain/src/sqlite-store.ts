@@ -3874,7 +3874,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       const claim=this.db.prepare("INSERT OR IGNORE INTO billing_webhook_dedupe(provider,provider_event_id,tenant_id,event_type,processed_at) VALUES(?,?,?,?,?)").run(event.provider,event.provider_event_id,event.tenant_id,event.event_type,params.nowIso);
       const current=this.mapSqliteTenantSubscription(raw);
       if(Number(claim.changes)===0) return {duplicate:true,stale_event:false,subscription:current};
-      if(current.last_billing_event_at && event.occurred_at<=current.last_billing_event_at){
+      if(current.last_billing_event_at && Date.parse(event.occurred_at) <= Date.parse(current.last_billing_event_at)){
         this.appendAuditSync({id:randomUUID(),tenant_id:event.tenant_id,aggregate_id:event.tenant_id,event_type:"billing.webhook_stale",actor_id:"billing:"+event.provider,actor_role:"system",payload:{provider_event_id:event.provider_event_id,event_type:event.event_type},occurred_at:params.nowIso});
         return {duplicate:false,stale_event:true,subscription:current};
       }
@@ -3906,7 +3906,11 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   async expireTenantSubscriptionGrace(tenantId:string,nowIso:string):Promise<DurableTenantSubscriptionRow|null>{
     if(!this.hasBillingSchema)return null;
     return this.runInTx(()=>{
-      this.db.prepare("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=1,updated_at=? WHERE tenant_id=? AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=?").run(nowIso,tenantId,nowIso);
+      const expired = this.db.prepare("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=1,updated_at=? WHERE tenant_id=? AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=?").run(nowIso,tenantId,nowIso);
+      if (Number(expired.changes) > 0) {
+        const current = this.db.prepare("SELECT plan_code FROM tenant_subscriptions WHERE tenant_id=?").get(tenantId) as {plan_code:string};
+        this.appendAuditSync({id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.grace_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:current.plan_code,read_only_enforced:true},occurred_at:nowIso});
+      }
       const row=this.db.prepare("SELECT * FROM tenant_subscriptions WHERE tenant_id=?").get(tenantId) as Record<string,unknown>|undefined;
       return row?this.mapSqliteTenantSubscription(row):null;
     });
