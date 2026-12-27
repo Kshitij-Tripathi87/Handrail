@@ -25,6 +25,10 @@ const {
 const db = openControlPlaneSqlite(":memory:");
 db.exec(readFileSync(resolve(ROOT, "db/sqlite/001_control_plane.sql"), "utf8"));
 db.exec(readFileSync(resolve(ROOT, "db/sqlite/002_backend_scale_and_harness.sql"), "utf8"));
+db.exec(readFileSync(resolve(ROOT, "db/sqlite/003_production_identity_and_lifecycle.sql"), "utf8"));
+db.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
+db.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
+db.exec(readFileSync(resolve(ROOT, "db/sqlite/006_billing_subscription_price_snapshot.sql"), "utf8"));
 
 const store = new SqliteControlPlaneStore(db);
 const kp = generateKeyPairSync("ed25519", {
