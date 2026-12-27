@@ -15,6 +15,7 @@
 import { createHash, generateKeyPairSync, randomUUID, sign as cryptoSign } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -249,7 +250,7 @@ export async function runBlackBoxProbe(cfg: BlackBoxProbeConfig): Promise<Signed
   return receipt;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const primaryUrl = process.env.HANDRAIL_PROBE_PRIMARY_URL;
   const tenantAToken = process.env.HANDRAIL_PROBE_TENANT_A_TOKEN;
   if (!primaryUrl || !tenantAToken) {

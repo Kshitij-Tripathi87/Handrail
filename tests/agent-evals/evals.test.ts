@@ -26,7 +26,7 @@ interface EvalTask {
 }
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const EVAL_TASKS = JSON.parse(readFileSync(resolve(ROOT, "test/fixtures/eval-tasks.json"), "utf8")) as EvalTask[];
+const EVAL_TASKS = JSON.parse(readFileSync(resolve(ROOT, "tests/fixtures/eval-tasks.json"), "utf8")) as EvalTask[];
 
 function buildMockProviderFetch(provider: ProviderName, sim: EvalTask["simulatedModelOutput"]): typeof fetch {
   return async () => {

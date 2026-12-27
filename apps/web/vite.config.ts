@@ -16,6 +16,7 @@ export default defineConfig({
       "/v1": "http://localhost:3000",
       "/admin": "http://localhost:3000",
       "/auth": "http://localhost:3000",
+      "/demo": "http://localhost:3000",
       "/health": "http://localhost:3000",
     },
   },

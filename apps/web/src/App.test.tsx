@@ -632,4 +632,126 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByText(/hr_edg_testkey\.testsecret/i)).toBeTruthy();
     });
   });
+
+  it("remounts pages on organization switch so plaintext tokens never leak across tenants", async () => {
+    let activeTenantId = "t-org-a";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: activeTenantId === "t-org-a" ? "u-a" : "u-b",
+            tenant_id: activeTenantId,
+            role: "org_owner",
+            roles: ["org_owner"],
+            mfa_verified: true,
+            subject: "multi-org-owner",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "csrf-switch-1" }), { status: 200 });
+      }
+      if (url === "/v1/identity/organizations") {
+        return new Response(
+          JSON.stringify({
+            organizations: [
+              {
+                tenant_id: "t-org-a",
+                organization_id: "org-a",
+                organization_name: "Org Alpha",
+                region: "us-east-1",
+                lifecycle_status: "active",
+                membership_status: "active",
+                user_id: "u-a",
+                roles: ["org_owner"],
+              },
+              {
+                tenant_id: "t-org-b",
+                organization_id: "org-b",
+                organization_name: "Org Beta",
+                region: "eu-west-1",
+                lifecycle_status: "active",
+                membership_status: "active",
+                user_id: "u-b",
+                roles: ["org_owner"],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/identity/active-organization" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { tenant_id: string };
+        activeTenantId = body.tenant_id;
+        return new Response(JSON.stringify({ active_tenant_id: activeTenantId }), { status: 200 });
+      }
+      if (url === "/v1/environments") {
+        return new Response(
+          JSON.stringify({
+            environments: [
+              {
+                id: activeTenantId === "t-org-a" ? "env-a" : "env-b",
+                name: activeTenantId === "t-org-a" ? "alpha-shadow" : "beta-shadow",
+                write_enabled: false,
+                kill_switch_state: false,
+                active_policy_version: 1,
+                edges: [],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/edges") {
+        return new Response(JSON.stringify({ gateways: [], credentials: [] }), { status: 200 });
+      }
+      if (url === "/v1/outbox/dead-letter") {
+        return new Response(JSON.stringify({ tasks: [] }), { status: 200 });
+      }
+      if (url === "/v1/environments/env-a/edges/enroll" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            edge: {
+              id: "cred-a",
+              edge_id: "edge-a",
+              edge_name: "edge-alpha",
+              key_id: "ek-alpha",
+              environment_id: "env-a",
+              shadow_only: true,
+              expires_at: "2027-01-25T00:00:00Z",
+              created_at: "2026-12-26T00:00:00Z",
+              revoked_at: null,
+            },
+            token: "hr_edg_alpha_secret_only_for_org_a",
+            enrollment_env: { HANDRAIL_TENANT_ID: "t-org-a" },
+            notice: "Store securely.",
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/systems"]} />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Active organization")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByPlaceholderText("edge-aws-prod-shadow-01"), { target: { value: "edge-alpha" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enroll Edge" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/hr_edg_alpha_secret_only_for_org_a/)).toBeTruthy();
+    });
+
+    // Switch to Org Beta -> SystemsPage MUST remount and clear Org Alpha's plaintext Edge token
+    fireEvent.change(screen.getByLabelText("Active organization"), { target: { value: "t-org-b" } });
+    await waitFor(() => {
+      expect(screen.queryByText(/hr_edg_alpha_secret_only_for_org_a/)).toBeNull();
+    });
+  });
 });

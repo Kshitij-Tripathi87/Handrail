@@ -43,12 +43,10 @@ async function postJson(
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    clearTimeout(timer);
     const data = (await res.json().catch(() => null)) as unknown;
     return { ok: res.ok, status: res.status, data };
-  } catch (err) {
+  } finally {
     clearTimeout(timer);
-    throw err;
   }
 }
 
@@ -173,13 +171,13 @@ export function createProviderAdapter(cfg: HttpProviderConfig): ModelProviderAda
     async proposeIntent(input: ModelPromptInput): Promise<NormalizedIntentResult> {
       const req = buildProviderPayload(cfg.provider, cfg.model, input);
       const authHeaders: Record<string, string> = {};
-      let targetUrl = `${baseUrl}${req.path}`;
+      const targetUrl = `${baseUrl}${req.path}`;
 
       if (cfg.apiKey) {
         if (cfg.provider === "anthropic") {
           authHeaders["x-api-key"] = cfg.apiKey;
         } else if (cfg.provider === "gemini") {
-          targetUrl = `${targetUrl}?key=${encodeURIComponent(cfg.apiKey)}`;
+          authHeaders["x-goog-api-key"] = cfg.apiKey;
         } else {
           authHeaders["Authorization"] = `Bearer ${cfg.apiKey}`;
         }

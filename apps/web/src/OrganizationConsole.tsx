@@ -129,6 +129,16 @@ export function OrganizationPage({
   }, [session]);
 
   useEffect(() => {
+    const hash = window.location.hash || "";
+    const match = /token=(hr_inv_[0-9a-f]+)/i.exec(hash);
+    if (match?.[1]) {
+      setAcceptToken(match[1]);
+      // Scrub one-time invitation token from the browser URL bar immediately after reading.
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }, []);
+
+  useEffect(() => {
     void loadAll();
   }, [loadAll]);
 

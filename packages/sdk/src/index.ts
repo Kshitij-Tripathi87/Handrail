@@ -183,7 +183,8 @@ export class HandrailClient {
 
     try {
       const headers: Record<string, string> = {
-        "Content-Type": "application/json",
+        Accept: rawText ? "text/plain" : "application/json",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         ...(this.cookie ? { Cookie: this.cookie } : {}),
         ...(this.csrfToken ? { "x-csrf-token": this.csrfToken } : {}),
@@ -195,7 +196,6 @@ export class HandrailClient {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errData = (await res.json().catch(() => null)) as unknown;
@@ -218,9 +218,8 @@ export class HandrailClient {
         return (await res.text()) as T;
       }
       return (await res.json()) as T;
-    } catch (err) {
+    } finally {
       clearTimeout(timer);
-      throw err;
     }
   }
 
@@ -356,7 +355,11 @@ export class HandrailClient {
     while (Date.now() < deadline) {
       const current = await this.getChangeStatus(proposalId);
       const st = current.proposal.status;
-      if (st === "APPLIED" || TERMINAL_PROPOSAL_STATES.has(st)) {
+      if (
+        st === "APPLIED" ||
+        TERMINAL_PROPOSAL_STATES.has(st) ||
+        (current.proposal.mode === "shadow" && st === "PROPOSED" && current.snapshot !== null)
+      ) {
         return current;
       }
       await new Promise((r) => setTimeout(r, intervalMs));

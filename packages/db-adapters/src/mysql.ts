@@ -165,7 +165,7 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
       faultInjector?: FaultInjector
     ): Promise<ApplyOutcome> {
       const conn = await pool.getConnection();
-      let committed = false;
+      let commitAttempted = false;
       try {
         await verifyIndexCoverage(conn, plan);
         await conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
@@ -244,8 +244,8 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         await conn.commit();
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
 
@@ -256,10 +256,10 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
           changedCount: check.rowsToMutate.length,
         };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           await conn.rollback().catch(() => undefined);
         }
-        if (committed) throw err;
+        if (commitAttempted) throw err;
         if (err instanceof HandrailError) {
           return { status: "FAILED", errorCode: err.code, message: err.message };
         }
@@ -282,9 +282,16 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
       if (plan.undoMode === "none") {
         return { status: "FAILED", errorCode: "UNDO_NOT_ALLOWED", message: "Undo is disabled for this action" };
       }
+      if (plan.executionMode === "stored_function") {
+        return {
+          status: "FAILED",
+          errorCode: "UNDO_NOT_ALLOWED",
+          message: "Stored function actions cannot use direct table undo",
+        };
+      }
 
       const conn = await pool.getConnection();
-      let committed = false;
+      let commitAttempted = false;
       try {
         await conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
         await conn.beginTransaction();
@@ -335,16 +342,16 @@ export function createMysqlAdapter(pool: Pool): DatabaseAdapter {
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         await conn.commit();
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
         return { status: "UNDONE", receipt, restoredCount: check.restores.length };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           await conn.rollback().catch(() => undefined);
         }
-        if (committed) throw err;
+        if (commitAttempted) throw err;
         return { status: "FAILED", errorCode: "INTERNAL_ERROR", message: (err as Error).message };
       } finally {
         conn.release();

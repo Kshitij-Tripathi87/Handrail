@@ -30,13 +30,22 @@ export class MockBillingProvider implements BillingProviderAdapter {
   }
 
   verifyWebhook(input: WebhookVerificationInput): VerifiedBillingWebhookEvent {
-    const sig = input.headers["x-handrail-billing-signature"];
-    const tsRaw = input.headers["x-handrail-billing-timestamp"];
+    let sig: string | undefined;
+    let tsRaw: string | undefined;
+    for (const [k, v] of Object.entries(input.headers)) {
+      const lower = k.toLowerCase();
+      if (lower === "x-handrail-billing-signature") sig = v;
+      else if (lower === "x-handrail-billing-timestamp") tsRaw = v;
+    }
     if (!sig || !tsRaw) {
       throw new HandrailError("UNAUTHENTICATED", "Missing billing webhook signature or timestamp header");
     }
-    const tsSec = Number.parseInt(tsRaw, 10);
-    if (!Number.isFinite(tsSec) || Math.abs(this.now().getTime() - tsSec * 1000) > this.maxSkewMs) {
+    const trimmedTs = tsRaw.trim();
+    if (!/^\d{1,12}$/.test(trimmedTs)) {
+      throw new HandrailError("UNAUTHENTICATED", "Billing webhook timestamp is stale or invalid");
+    }
+    const tsSec = Number.parseInt(trimmedTs, 10);
+    if (!Number.isSafeInteger(tsSec) || Math.abs(this.now().getTime() - tsSec * 1000) > this.maxSkewMs) {
       throw new HandrailError("UNAUTHENTICATED", "Billing webhook timestamp is stale or invalid");
     }
     const expected = this.signPayload(input.rawBody, tsSec);

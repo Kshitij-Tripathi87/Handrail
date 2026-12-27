@@ -184,7 +184,7 @@ export const ActionEventSchema = z.object({
   seq: z.number().int().positive(),
   eventType: z.string(),
   payload: z.record(z.any()),
-  prevDigest: z.string().optional(),
+  prevDigest: z.string().nullable().optional(),
   eventDigest: z.string().optional(),
   createdAt: z.string().datetime(),
 });
@@ -234,6 +234,9 @@ export function isCanonicalErrorJson(v: unknown): v is { error: { code: ErrorCod
 export function canonicalizeJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return canonicalizeJson((value as { toJSON(): unknown }).toJSON());
   }
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;

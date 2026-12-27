@@ -69,6 +69,10 @@ function sha256Hex(v: unknown): string {
   return createHash("sha256").update(canonicalizeJson(v), "utf8").digest("hex");
 }
 
+/** Deterministic RFC-4122 sentinel UUIDs for non-human actors written to UUID columns in PostgreSQL. */
+const POLICY_AUTO_APPROVER_UUID = "00000000-0000-4000-8000-000000000001";
+const EDGE_SYSTEM_ACTOR_UUID = "00000000-0000-4000-8000-000000000002";
+
 export interface ControlPlaneConfig {
   signingKid: string;
   signingPrivateKeyPem: string;
@@ -343,6 +347,16 @@ export class ControlPlaneService {
     }
     const req = parsed.data;
 
+    const scopedActions = agent.scopes
+      .filter((s) => s.startsWith("action:"))
+      .map((s) => s.slice("action:".length));
+    if (scopedActions.length > 0 && !scopedActions.includes(req.action_name)) {
+      throw new HandrailError(
+        "ACTION_NOT_ALLOWED",
+        `Agent token scopes do not allow action '${req.action_name}'`
+      );
+    }
+
     if (agent.allowedActions && !agent.allowedActions.includes(req.action_name)) {
       throw new HandrailError(
         "ACTION_NOT_ALLOWED",
@@ -489,9 +503,19 @@ export class ControlPlaneService {
     return { duplicate: false, proposal };
   }
 
-  async getProposalDetails(tenantId: string, proposalId: string) {
+  async getProposalDetails(
+    tenantId: string,
+    proposalId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const proposal = await this.store.getProposal(tenantId, proposalId);
     if (!proposal) {
+      throw new HandrailError("NOT_FOUND", "Proposal not found");
+    }
+    if (
+      agentScope &&
+      (proposal.agent_id !== agentScope.agentId || proposal.environment_id !== agentScope.environmentId)
+    ) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
     const [snapshot, approval, executions, attempts, compensations, environment] = await Promise.all([
@@ -524,9 +548,19 @@ export class ControlPlaneService {
     return this.store.listProposals(tenantId, status);
   }
 
-  async getProposalEvents(tenantId: string, proposalId: string) {
+  async getProposalEvents(
+    tenantId: string,
+    proposalId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const proposal = await this.store.getProposal(tenantId, proposalId);
     if (!proposal) {
+      throw new HandrailError("NOT_FOUND", "Proposal not found");
+    }
+    if (
+      agentScope &&
+      (proposal.agent_id !== agentScope.agentId || proposal.environment_id !== agentScope.environmentId)
+    ) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
     const rows = await this.store.getAuditEvents(tenantId, proposalId);
@@ -536,7 +570,7 @@ export class ControlPlaneService {
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
-      prevDigest: r.prev_hash ?? undefined,
+      prevDigest: r.prev_hash,
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
@@ -552,10 +586,17 @@ export class ControlPlaneService {
     tenantId: string,
     proposalId: string,
     cursor?: number,
-    limit?: number
+    limit?: number,
+    agentScope?: { agentId: string; environmentId: string }
   ) {
     const proposal = await this.store.getProposal(tenantId, proposalId);
     if (!proposal) {
+      throw new HandrailError("NOT_FOUND", "Proposal not found");
+    }
+    if (
+      agentScope &&
+      (proposal.agent_id !== agentScope.agentId || proposal.environment_id !== agentScope.environmentId)
+    ) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
     const full = await this.store.getAuditEvents(tenantId, proposalId);
@@ -565,7 +606,7 @@ export class ControlPlaneService {
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
-      prevDigest: r.prev_hash ?? undefined,
+      prevDigest: r.prev_hash,
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
@@ -713,7 +754,7 @@ export class ControlPlaneService {
 
     const proposal = await this.store.getProposal(human.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
-    await this.assertOrganizationActiveForOperations(human.tenantId, "request undo");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "reject proposals");
 
     const now = this.now();
     assertValidTransition({
@@ -766,11 +807,19 @@ export class ControlPlaneService {
   }
 
   async cancelProposal(
-    actor: { tenantId: string; id: string; role: "agent" | "security_admin" },
+    actor: { tenantId: string; id: string; role: "agent" | "security_admin"; environmentId?: string },
     proposalId: string
   ) {
     const proposal = await this.store.getProposal(actor.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    if (actor.role === "agent") {
+      if (
+        proposal.agent_id !== actor.id ||
+        (actor.environmentId && proposal.environment_id !== actor.environmentId)
+      ) {
+        throw new HandrailError("FORBIDDEN", "Agent can only cancel its own proposals in its bound environment");
+      }
+    }
 
     const terminalReason = actor.role === "agent" ? "requester_cancelled" : "admin_cancelled";
     assertValidTransition({
@@ -809,6 +858,9 @@ export class ControlPlaneService {
   async requestApply(agent: AuthenticatedAgent, proposalId: string) {
     const proposal = await this.store.getProposal(agent.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
+    if (proposal.agent_id !== agent.id || proposal.environment_id !== agent.environmentId) {
+      throw new HandrailError("FORBIDDEN", "Agent can only apply its own proposals in its bound environment");
+    }
     await this.assertOrganizationActiveForOperations(agent.tenantId, "dispatch execution");
 
     const env = await this.store.getEnvironmentById(agent.tenantId, proposal.environment_id);
@@ -819,8 +871,23 @@ export class ControlPlaneService {
       throw new HandrailError("KILL_SWITCH_ACTIVE", "Kill switch is active");
     }
 
-    const activePolicy = await this.store.getActivePolicyVersion(agent.tenantId, proposal.environment_id);
+    if (proposal.status === "APPLYING" || proposal.status === "APPLIED") {
+      return { proposal_id: proposalId, status: proposal.status };
+    }
+
     const now = this.now();
+    assertValidTransition({
+      from: proposal.status,
+      trigger: "DISPATCH_APPLY",
+      to: "APPLYING",
+      actorRole: "system",
+      actorId: agent.id,
+      mode: proposal.mode,
+      expiresAt: new Date(proposal.expires_at),
+      now,
+    });
+
+    const activePolicy = await this.store.getActivePolicyVersion(agent.tenantId, proposal.environment_id);
     if (!activePolicy || activePolicy.version !== proposal.policy_version) {
       await this.store.transitionProposalAtomic({
         tenantId: agent.tenantId,
@@ -843,21 +910,6 @@ export class ControlPlaneService {
       });
       throw new HandrailError("DIGEST_MISMATCH", "Policy version changed after approval; re-propose required");
     }
-
-    if (proposal.status === "APPLYING" || proposal.status === "APPLIED") {
-      return { proposal_id: proposalId, status: proposal.status };
-    }
-
-    assertValidTransition({
-      from: proposal.status,
-      trigger: "DISPATCH_APPLY",
-      to: "APPLYING",
-      actorRole: "system",
-      actorId: agent.id,
-      mode: proposal.mode,
-      expiresAt: new Date(proposal.expires_at),
-      now,
-    });
 
     const approval = await this.store.getLatestApproval(agent.tenantId, proposalId);
     if (!approval || approval.decision !== "approved" || approval.consumed_at !== null) {
@@ -989,7 +1041,7 @@ export class ControlPlaneService {
 
     const proposal = await this.store.getProposal(human.tenantId, proposalId);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
-    await this.assertOrganizationActiveForOperations(human.tenantId, "request undo");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "reconcile proposals");
 
     assertValidTransition({
       from: proposal.status,
@@ -1206,9 +1258,16 @@ export class ControlPlaneService {
     return run;
   }
 
-  async getAgentRunDetails(tenantId: string, runId: string) {
+  async getAgentRunDetails(
+    tenantId: string,
+    runId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const run = await this.store.getAgentRun(tenantId, runId);
     if (!run) throw new HandrailError("NOT_FOUND", "Agent run not found");
+    if (agentScope && (run.agent_id !== agentScope.agentId || run.environment_id !== agentScope.environmentId)) {
+      throw new HandrailError("NOT_FOUND", "Agent run not found");
+    }
     const [steps, latestCheckpoint, trajectory] = await Promise.all([
       this.store.listAgentSteps(tenantId, runId),
       this.store.getLatestAgentCheckpoint(tenantId, runId),
@@ -1222,8 +1281,16 @@ export class ControlPlaneService {
     };
   }
 
-  async listAgentRuns(tenantId: string, limit = 50): Promise<AgentRunRow[]> {
-    return this.store.listAgentRuns(tenantId, limit);
+  async listAgentRuns(
+    tenantId: string,
+    limit = 50,
+    agentScope?: { agentId: string; environmentId: string }
+  ): Promise<AgentRunRow[]> {
+    const rows = await this.store.listAgentRuns(tenantId, limit);
+    if (!agentScope) return rows;
+    return rows.filter(
+      (r) => r.agent_id === agentScope.agentId && r.environment_id === agentScope.environmentId
+    );
   }
 
   async transitionAgentRun(
@@ -1236,10 +1303,17 @@ export class ControlPlaneService {
       usage?: AgentRunUsage;
       cancelRequested?: boolean;
       lastError?: string | null;
+      agentScope?: { agentId: string; environmentId: string };
     }
   ): Promise<AgentRunRow> {
     const run = await this.store.getAgentRun(tenantId, runId);
     if (!run) throw new HandrailError("NOT_FOUND", "Agent run not found");
+    if (
+      opts?.agentScope &&
+      (run.agent_id !== opts.agentScope.agentId || run.environment_id !== opts.agentScope.environmentId)
+    ) {
+      throw new HandrailError("NOT_FOUND", "Agent run not found");
+    }
     assertValidAgentRunTransition(run.status, trigger, nextStatus);
     const updatedAt = this.now().toISOString();
     await this.store.updateAgentRun({
@@ -1257,13 +1331,24 @@ export class ControlPlaneService {
     return refreshed;
   }
 
-  async pauseAgentRun(tenantId: string, runId: string) {
-    return this.transitionAgentRun(tenantId, runId, "PAUSE", "paused");
+  async pauseAgentRun(
+    tenantId: string,
+    runId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
+    return this.transitionAgentRun(tenantId, runId, "PAUSE", "paused", { agentScope });
   }
 
-  async resumeAgentRun(tenantId: string, runId: string) {
+  async resumeAgentRun(
+    tenantId: string,
+    runId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const run = await this.store.getAgentRun(tenantId, runId);
     if (!run) throw new HandrailError("NOT_FOUND", "Agent run not found");
+    if (agentScope && (run.agent_id !== agentScope.agentId || run.environment_id !== agentScope.environmentId)) {
+      throw new HandrailError("NOT_FOUND", "Agent run not found");
+    }
     if (this.now() >= new Date(run.expires_at)) {
       await this.transitionAgentRun(tenantId, runId, "EXPIRE", "expired", {
         lastError: "Agent run wall-clock deadline expired before resume",
@@ -1273,9 +1358,17 @@ export class ControlPlaneService {
     return this.transitionAgentRun(tenantId, runId, "RESUME", "running");
   }
 
-  async cancelAgentRun(tenantId: string, runId: string, reason?: string) {
+  async cancelAgentRun(
+    tenantId: string,
+    runId: string,
+    reason?: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const run = await this.store.getAgentRun(tenantId, runId);
     if (!run) throw new HandrailError("NOT_FOUND", "Agent run not found");
+    if (agentScope && (run.agent_id !== agentScope.agentId || run.environment_id !== agentScope.environmentId)) {
+      throw new HandrailError("NOT_FOUND", "Agent run not found");
+    }
     if (run.status === "cancelling") {
       return this.transitionAgentRun(tenantId, runId, "FINISH_CANCEL", "failed", {
         cancelRequested: true,
@@ -1371,15 +1464,50 @@ export class ControlPlaneService {
     return { delegation: safeRow, token: generated.token };
   }
 
-  async listDelegations(tenantId: string) {
+  async listDelegations(
+    tenantId: string,
+    agentScope?: { agentId: string; environmentId: string }
+  ) {
     const rows = await this.store.listDelegations(tenantId);
-    return rows.map(({ token_hash: _omitted, ...safe }) => {
+    const filtered = agentScope
+      ? rows.filter(
+          (r) => r.root_agent_id === agentScope.agentId && r.environment_id === agentScope.environmentId
+        )
+      : rows;
+    return filtered.map(({ token_hash: _omitted, ...safe }) => {
       void _omitted;
       return safe;
     });
   }
 
-  async revokeDelegation(tenantId: string, delegationId: string) {
+  async revokeDelegation(
+    tenantId: string,
+    delegationId: string,
+    callerAgent?: AuthenticatedAgent
+  ) {
+    if (callerAgent) {
+      const all = await this.store.listDelegations(tenantId);
+      const target = all.find((d) => d.id === delegationId);
+      if (!target || target.root_agent_id !== callerAgent.id || target.environment_id !== callerAgent.environmentId) {
+        throw new HandrailError("NOT_FOUND", "Delegation not found or already revoked");
+      }
+      if (callerAgent.delegationId) {
+        // Sub-agents may only revoke themselves or their strict descendants, never parent/sibling delegations.
+        const byId = new Map(all.map((d) => [d.id, d]));
+        let cursor: DelegationChainRow | undefined = target;
+        let isSelfOrDescendant = false;
+        while (cursor) {
+          if (cursor.id === callerAgent.delegationId) {
+            isSelfOrDescendant = true;
+            break;
+          }
+          cursor = cursor.parent_delegation_id ? byId.get(cursor.parent_delegation_id) : undefined;
+        }
+        if (!isSelfOrDescendant) {
+          throw new HandrailError("FORBIDDEN", "Delegated agent cannot revoke parent or sibling delegations");
+        }
+      }
+    }
     const revokedIds = await this.store.revokeDelegationCascade(
       tenantId,
       delegationId,
@@ -1546,7 +1674,8 @@ export class ControlPlaneService {
     tenantId: string,
     environmentId: string,
     edgeId: string,
-    leaseTtlMs = 30_000
+    leaseTtlMs = 30_000,
+    shadowOnly = false
   ): Promise<EdgeTaskAssignment | null> {
     if (!edgeId) throw new HandrailError("INVALID_REQUEST", "Edge identity is required to claim work");
     const env = await this.store.getEnvironmentById(tenantId, environmentId);
@@ -1556,6 +1685,7 @@ export class ControlPlaneService {
     if (env.kill_switch_state) {
       throw new HandrailError("KILL_SWITCH_ACTIVE", "Environment kill switch is active; no new Edge work may be claimed");
     }
+    const boundedLeaseTtlMs = Math.min(300_000, Math.max(5_000, Number.isFinite(leaseTtlMs) ? leaseTtlMs : 30_000));
     const now = this.now();
     const leaseId = randomUUID();
     const leaseToken = randomBytes(16).toString("base64url");
@@ -1565,16 +1695,17 @@ export class ControlPlaneService {
       edgeId,
       leaseId,
       leaseToken,
-      leaseExpiresAtIso: new Date(now.getTime() + leaseTtlMs).toISOString(),
+      leaseExpiresAtIso: new Date(now.getTime() + boundedLeaseTtlMs).toISOString(),
       nowIso: now.toISOString(),
+      shadowOnly,
     });
     if (!claimed) return null;
 
     const { outbox, proposal, approval } = claimed;
-    if (!env.write_enabled && outbox.task_type !== "PREVIEW") {
+    if ((!env.write_enabled || shadowOnly) && outbox.task_type !== "PREVIEW") {
       throw new HandrailError(
         "FORBIDDEN",
-        `Environment '${env.name}' is locked to shadow-only mode; '${outbox.task_type}' dispatch is forbidden`
+        `Environment '${env.name}' or Edge credential is locked to shadow-only mode; '${outbox.task_type}' dispatch is forbidden`
       );
     }
     const unsigned = {
@@ -1586,7 +1717,7 @@ export class ControlPlaneService {
       lease_token: leaseToken,
       epoch: outbox.epoch,
       task_type: outbox.task_type,
-      expires_at: outbox.lease_expires_at ?? new Date(now.getTime() + leaseTtlMs).toISOString(),
+      expires_at: outbox.lease_expires_at ?? new Date(now.getTime() + boundedLeaseTtlMs).toISOString(),
       proposal: {
         proposal_id: proposal.id,
         agent_id: proposal.agent_id,
@@ -1614,13 +1745,28 @@ export class ControlPlaneService {
     };
   }
 
-  async edgeAckTask(tenantId: string, leaseId: string, rawBody: unknown) {
+  async edgeAckTask(
+    tenantId: string,
+    leaseId: string,
+    rawBody: unknown,
+    edgeContext?: { edgeId: string; environmentId: string }
+  ) {
     const parsed = EdgeTaskAckRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", "Invalid task ack payload", parsed.error.issues);
     }
+    if (edgeContext) {
+      const outbox = await this.store.getOutboxByLease(tenantId, leaseId);
+      if (
+        !outbox ||
+        outbox.delivery_state !== "leased" ||
+        outbox.environment_id !== edgeContext.environmentId
+      ) {
+        throw new HandrailError("FORBIDDEN", "Edge cannot acknowledge a lease outside its bound environment");
+      }
+    }
     const now = this.now();
-    const ttlMs = parsed.data.lease_ttl_ms ?? 30_000;
+    const ttlMs = Math.min(300_000, Math.max(5_000, parsed.data.lease_ttl_ms ?? 30_000));
     const res = await this.store.heartbeatOutboxLease({
       tenantId,
       leaseId,
@@ -1641,17 +1787,38 @@ export class ControlPlaneService {
     };
   }
 
-  async edgeCompleteWork(tenantId: string, payload: EdgeWorkCompletionPayload) {
+  async edgeCompleteWork(
+    tenantId: string,
+    payload: EdgeWorkCompletionPayload,
+    edgeContext?: { edgeId: string; environmentId: string; shadowOnly?: boolean }
+  ) {
     const outbox: OutboxEventRow | null = await this.store.getOutboxByLease(tenantId, payload.lease_id);
     if (!outbox) {
       throw new HandrailError("NOT_FOUND", "Unknown lease_id");
+    }
+    if (outbox.delivery_state !== "leased") {
+      throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
+    }
+    if (outbox.proposal_id !== payload.proposal_id || outbox.task_type !== payload.task_type) {
+      throw new HandrailError("FORBIDDEN", "Completion payload does not match leased proposal_id or task_type");
+    }
+    if (edgeContext) {
+      if (outbox.environment_id !== edgeContext.environmentId) {
+        throw new HandrailError("FORBIDDEN", "Edge cannot complete a lease belonging to another environment");
+      }
+      if (edgeContext.shadowOnly && payload.task_type !== "PREVIEW") {
+        throw new HandrailError("FORBIDDEN", "Shadow-only Edge credential cannot complete mutation tasks");
+      }
     }
 
     const proposal = await this.store.getProposal(tenantId, payload.proposal_id);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
 
-    // Epoch + lease_token fencing: reject stale lease unless target receipt provides reconciliation evidence
-    if ((payload.epoch < outbox.epoch || (payload.lease_token && outbox.lease_token && payload.lease_token !== outbox.lease_token)) && !payload.receipt) {
+    // Epoch + mandatory lease_token fencing: reject missing or mismatched lease_token/epoch
+    // unless a target execution receipt provides post-commit reconciliation evidence on APPLY/RECONCILE/UNDO.
+    const canBypassFenceWithReceipt = payload.task_type !== "PREVIEW" && Boolean(payload.receipt);
+    const tokenMismatch = Boolean(outbox.lease_token && payload.lease_token !== outbox.lease_token);
+    if ((payload.epoch < outbox.epoch || tokenMismatch) && !canBypassFenceWithReceipt) {
       throw new HandrailError("STATE_CONFLICT", "Stale lease epoch or token rejected by fencing check");
     }
 
@@ -1757,7 +1924,16 @@ export class ControlPlaneService {
         created_at: nowIso,
       };
 
-      const effectiveDecision = payload.policy_decision ?? policyEval.decision;
+      // Control Plane deterministic policy evaluation is authoritative:
+      // Edge may only narrow (DENY / NO_OP / REQUIRE_APPROVAL), never escalate to ALLOW.
+      const effectiveDecision: "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "NO_OP" =
+        policyEval.decision === "DENY" || payload.policy_decision === "DENY"
+          ? "DENY"
+          : policyEval.decision === "NO_OP" || payload.policy_decision === "NO_OP"
+          ? "NO_OP"
+          : policyEval.decision === "REQUIRE_APPROVAL" || payload.policy_decision === "REQUIRE_APPROVAL"
+          ? "REQUIRE_APPROVAL"
+          : "ALLOW";
       const previewAttemptOk = {
         leaseId: payload.lease_id,
         status: "completed" as const,
@@ -1869,7 +2045,7 @@ export class ControlPlaneService {
         };
         const autoArtifact = this.signApprovalArtifact({
           proposal: updatedProposal,
-          reviewerId: "policy_auto_non_prod",
+          reviewerId: POLICY_AUTO_APPROVER_UUID,
           now,
           expiresAt: proposal.expires_at,
         });
@@ -1888,7 +2064,7 @@ export class ControlPlaneService {
             tenant_id: tenantId,
             proposal_id: proposal.id,
             decision: "approved",
-            reviewer_id: "policy_auto_non_prod",
+            reviewer_id: POLICY_AUTO_APPROVER_UUID,
             exact_preview_digest: payload.preview_digest ?? "",
             policy_version: proposal.policy_version,
             artifact_json: autoArtifact as unknown as Record<string, unknown>,
@@ -1940,6 +2116,51 @@ export class ControlPlaneService {
     }
 
     if (payload.task_type === "APPLY" || payload.task_type === "RECONCILE") {
+      if (payload.task_type === "RECONCILE" && proposal.status === "UNDO_PENDING") {
+        const nextStatus = payload.outcome === "UNDONE" && payload.receipt ? "UNDONE" : "FAILED";
+        await this.store.transitionProposalAtomic({
+          tenantId,
+          proposalId: proposal.id,
+          expectedRevision: proposal.revision,
+          nextStatus,
+          reconciliationRequired: false,
+          updatedAt: nowIso,
+          completeLeaseId: payload.lease_id,
+          attemptUpdate: {
+            leaseId: payload.lease_id,
+            status: nextStatus === "UNDONE" ? "completed" : "failed",
+            verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
+            targetReceiptDigest: payload.receipt?.effectDigest ?? null,
+            errorCode: nextStatus === "UNDONE" ? null : payload.error_code ?? "INTERNAL_ERROR",
+            finishedAt: nowIso,
+          },
+          compensation: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            proposal_id: proposal.id,
+            status: nextStatus,
+            changed_columns: [],
+            undo_digest: payload.receipt?.effectDigest ?? null,
+            blocked_reason: nextStatus === "FAILED" ? payload.message ?? "Reconciliation confirmed no undo receipt" : null,
+            actor_id: EDGE_SYSTEM_ACTOR_UUID,
+            created_at: nowIso,
+          },
+          event: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: nextStatus === "UNDONE" ? "proposal.reconciled_undone" : "proposal.reconciled_undo_failed",
+            actor_id: "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              receipt_id: payload.receipt?.receiptId ?? null,
+              message: payload.message ?? "",
+            },
+            occurred_at: nowIso,
+          },
+        });
+        return { proposal_id: proposal.id, status: nextStatus };
+      }
       if (proposal.status !== "APPLYING") {
         return { proposal_id: proposal.id, status: proposal.status };
       }
@@ -2152,7 +2373,7 @@ export class ControlPlaneService {
           changed_columns: [],
           undo_digest: payload.receipt?.effectDigest ?? null,
           blocked_reason: payload.outcome === "UNDO_BLOCKED" ? payload.message ?? "Later edit detected" : null,
-          actor_id: "edge_gateway",
+          actor_id: EDGE_SYSTEM_ACTOR_UUID,
           created_at: nowIso,
         },
         event: {
@@ -2433,6 +2654,13 @@ export class ControlPlaneService {
     }
     if (!this.store.updateMemberStatusAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Member storage is unavailable");
+    }
+    if (this.store.getMemberById) {
+      const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+      if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
+      if (target.roles.includes("org_owner") && !hasAuthenticatedHumanRole(human, "org_owner")) {
+        throw new HandrailError("FORBIDDEN", "Only an org_owner can suspend, revoke, or reactivate an org_owner");
+      }
     }
     const member = await this.store.updateMemberStatusAtomic({
       tenantId: human.tenantId,

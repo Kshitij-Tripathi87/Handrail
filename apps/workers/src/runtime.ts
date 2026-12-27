@@ -7,9 +7,13 @@ export interface WorkersRuntimeOptions {
   telemetry?: HandrailTelemetry;
   now?: () => Date;
   sweepIntervalMs?: number;
+  evidenceVerifyIntervalMs?: number;
   reconcileRetryDelayMs?: number;
   staleReservationTtlMs?: number;
   rateLimitRetentionMs?: number;
+  keepProcessAlive?: boolean;
+  onError?: (err: unknown) => void;
+  onEvidenceTamper?: (brokenAggregates: string[]) => void;
 }
 
 export interface WorkerTickReport {
@@ -30,12 +34,17 @@ export class WorkersRuntime {
   private readonly telemetry?: HandrailTelemetry;
   private readonly now: () => Date;
   private readonly sweepIntervalMs: number;
+  private readonly evidenceVerifyIntervalMs: number;
   private readonly reconcileRetryDelayMs: number;
   private readonly staleReservationTtlMs: number;
   private readonly rateLimitRetentionMs: number;
+  private readonly keepProcessAlive: boolean;
+  private readonly onError?: (err: unknown) => void;
+  private readonly onEvidenceTamper?: (brokenAggregates: string[]) => void;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private lastEvidenceCheckMs = 0;
   private inflightTick: Promise<WorkerTickReport> | null = null;
 
   constructor(opts: WorkersRuntimeOptions) {
@@ -43,9 +52,13 @@ export class WorkersRuntime {
     this.telemetry = opts.telemetry;
     this.now = opts.now ?? (() => new Date());
     this.sweepIntervalMs = opts.sweepIntervalMs ?? 5_000;
+    this.evidenceVerifyIntervalMs = opts.evidenceVerifyIntervalMs ?? 60_000;
     this.reconcileRetryDelayMs = opts.reconcileRetryDelayMs ?? 5_000;
     this.staleReservationTtlMs = opts.staleReservationTtlMs ?? 120_000;
     this.rateLimitRetentionMs = opts.rateLimitRetentionMs ?? 3_600_000;
+    this.keepProcessAlive = Boolean(opts.keepProcessAlive);
+    this.onError = opts.onError;
+    this.onEvidenceTamper = opts.onEvidenceTamper;
   }
 
   async runSweeperOnce(): Promise<{ acquired: boolean; expiredProposals: number; reconciliationQueued: number }> {
@@ -134,7 +147,7 @@ export class WorkersRuntime {
             seq: r.sequence,
             eventType: r.event_type,
             payload: r.payload,
-            prevDigest: r.prev_hash ?? undefined,
+            prevDigest: r.prev_hash,
             eventDigest: r.digest,
             createdAt: r.occurred_at,
           }));
@@ -147,10 +160,15 @@ export class WorkersRuntime {
       }
       return { verifiedAggregates, brokenAggregates };
     });
+    const broken = lockRes.result?.brokenAggregates ?? [];
+    if (broken.length > 0) {
+      this.telemetry?.incLabeled("handrail_evidence_tamper_detected_total", { plane: "workers" }, broken.length);
+      this.onEvidenceTamper?.(broken);
+    }
     return {
       acquired: lockRes.acquired,
       verifiedAggregates: lockRes.result?.verifiedAggregates ?? 0,
-      brokenAggregates: lockRes.result?.brokenAggregates ?? [],
+      brokenAggregates: broken,
     };
   }
 
@@ -168,12 +186,21 @@ export class WorkersRuntime {
     return { acquired: lockRes.acquired, rateLimitBucketsDeleted: lockRes.result ?? 0 };
   }
 
-  async runOnce(): Promise<WorkerTickReport> {
+  async runOnce(options: { forceEvidenceVerify?: boolean } = {}): Promise<WorkerTickReport> {
+    const nowMs = this.now().getTime();
+    const shouldVerifyEvidence =
+      options.forceEvidenceVerify ??
+      (this.lastEvidenceCheckMs === 0 || nowMs - this.lastEvidenceCheckMs >= this.evidenceVerifyIntervalMs);
+    if (shouldVerifyEvidence) {
+      this.lastEvidenceCheckMs = nowMs;
+    }
     const [sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention] = await Promise.all([
       this.runSweeperOnce(),
       this.runCoordinatorOnce(),
       this.runBudgetReconcilerOnce(),
-      this.runEvidenceVerifierOnce(),
+      shouldVerifyEvidence
+        ? this.runEvidenceVerifierOnce()
+        : Promise.resolve({ acquired: false, verifiedAggregates: 0, brokenAggregates: [] }),
       this.runRetentionOnce(),
     ]);
     return { sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention };
@@ -185,8 +212,8 @@ export class WorkersRuntime {
     const tick = () => {
       if (!this.running || this.inflightTick) return;
       this.inflightTick = this.runOnce()
-        .catch(() => {
-          // Swallow transient errors in background loop; next tick retries cleanly.
+        .catch((err) => {
+          this.onError?.(err);
           return {
             sweeper: { acquired: false, expiredProposals: 0, reconciliationQueued: 0 },
             runCoordinator: { acquired: false, expiredRuns: 0 },
@@ -200,7 +227,9 @@ export class WorkersRuntime {
         });
     };
     this.timer = setInterval(tick, this.sweepIntervalMs);
-    this.timer.unref?.();
+    if (!this.keepProcessAlive) {
+      this.timer.unref?.();
+    }
     tick();
   }
 

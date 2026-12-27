@@ -67,12 +67,12 @@ export interface FirewallEvaluation {
 }
 
 export async function evaluateToolCallWithFirewall(input: FirewallEvaluateInput): Promise<FirewallEvaluation> {
-  const nowMs = input.nowMs ?? Date.now();
   const maxRepairs = Math.min(2, Math.max(0, input.maxRepairAttempts ?? 2));
 
-  // Verify short-lived per-step capability grant if attached
-  if (input.capability) {
-    if (nowMs >= input.capability.expiresAtMs) {
+  const checkCapability = (toolName?: string): FirewallEvaluation | null => {
+    if (!input.capability) return null;
+    const currentNowMs = input.nowMs ?? Date.now();
+    if (currentNowMs >= input.capability.expiresAtMs) {
       return {
         result: {
           status: "REFUSED",
@@ -81,12 +81,12 @@ export async function evaluateToolCallWithFirewall(input: FirewallEvaluateInput)
           code: "AUTHORITY_ESCALATION_BLOCKED",
           reason: `Step capability grant '${input.capability.grantId}' has expired`,
         },
-        repairAttemptsUsed: 0,
+        repairAttemptsUsed: repairsUsed,
         blockedByFirewall: true,
       };
     }
-    if (input.toolName) {
-      const normalizedTool = normalizeConfusableIdentifier(input.toolName);
+    if (toolName) {
+      const normalizedTool = normalizeConfusableIdentifier(toolName);
       const allowedSet = new Set(input.capability.allowedTools.map(normalizeConfusableIdentifier));
       if (!allowedSet.has(normalizedTool)) {
         return {
@@ -95,14 +95,15 @@ export async function evaluateToolCallWithFirewall(input: FirewallEvaluateInput)
             provider: input.provider,
             model: input.model,
             code: "AUTHORITY_ESCALATION_BLOCKED",
-            reason: `Tool '${input.toolName}' is not permitted by step capability grant '${input.capability.grantId}'`,
+            reason: `Tool '${toolName}' is not permitted by step capability grant '${input.capability.grantId}'`,
           },
-          repairAttemptsUsed: 0,
+          repairAttemptsUsed: repairsUsed,
           blockedByFirewall: true,
         };
       }
     }
-  }
+    return null;
+  };
 
   const effectiveAllowedActions = input.capability
     ? input.allowedActions.filter((a) => input.capability!.allowedActions.includes(a.action))
@@ -113,6 +114,9 @@ export async function evaluateToolCallWithFirewall(input: FirewallEvaluateInput)
   let repairsUsed = 0;
 
   while (true) {
+    const capBlocked = checkCapability(currentToolName);
+    if (capBlocked) return capBlocked;
+
     const normalized = normalizeModelToolOutput({
       provider: input.provider,
       model: input.model,

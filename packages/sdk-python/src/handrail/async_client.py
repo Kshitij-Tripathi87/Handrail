@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 import httpx
 
 from .client import _raise_for_handrail_error
@@ -93,7 +94,8 @@ class AsyncHandrailClient:
         return ProposeChangeResponse.model_validate(data)
 
     async def get_change_status(self, proposal_id: str) -> ChangeStatusResponse:
-        data = await self._request("GET", f"/v1/change-proposals/{proposal_id}")
+        pid = quote(proposal_id, safe="")
+        data = await self._request("GET", f"/v1/change-proposals/{pid}")
         return ChangeStatusResponse.model_validate(data)
 
     async def get_proposal_events(
@@ -103,24 +105,48 @@ class AsyncHandrailClient:
         cursor: int | None = None,
         limit: int | None = None,
     ) -> ProposalEventsResponse:
+        pid = quote(proposal_id, safe="")
         params: dict[str, Any] = {}
         if cursor is not None:
             params["cursor"] = cursor
         if limit is not None:
             params["limit"] = limit
         data = await self._request(
-            "GET", f"/v1/change-proposals/{proposal_id}/events", params=params or None
+            "GET", f"/v1/change-proposals/{pid}/events", params=params or None
         )
         return ProposalEventsResponse.model_validate(data)
+
+    async def apply_change(self, proposal_id: str) -> dict[str, Any]:
+        pid = quote(proposal_id, safe="")
+        return await self._request("POST", f"/v1/change-proposals/{pid}/apply", json={})
+
+    async def cancel_change(self, proposal_id: str) -> dict[str, Any]:
+        pid = quote(proposal_id, safe="")
+        return await self._request("POST", f"/v1/change-proposals/{pid}/cancel", json={})
 
     async def create_agent_run(self, request: CreateAgentRunRequest) -> AgentRunRecord:
         data = await self._request("POST", "/v1/agent-runs", json=request.model_dump(exclude_none=True))
         return AgentRunRecord.model_validate(data["run"])
 
+    async def get_agent_run(self, run_id: str) -> dict[str, Any]:
+        rid = quote(run_id, safe="")
+        return await self._request("GET", f"/v1/agent-runs/{rid}")
+
+    async def pause_agent_run(self, run_id: str) -> AgentRunRecord:
+        rid = quote(run_id, safe="")
+        data = await self._request("POST", f"/v1/agent-runs/{rid}/pause", json={})
+        return AgentRunRecord.model_validate(data["run"])
+
+    async def resume_agent_run(self, run_id: str) -> AgentRunRecord:
+        rid = quote(run_id, safe="")
+        data = await self._request("POST", f"/v1/agent-runs/{rid}/resume", json={})
+        return AgentRunRecord.model_validate(data["run"])
+
     async def cancel_agent_run(self, run_id: str, reason: str | None = None) -> AgentRunRecord:
+        rid = quote(run_id, safe="")
         data = await self._request(
             "POST",
-            f"/v1/agent-runs/{run_id}/cancel",
+            f"/v1/agent-runs/{rid}/cancel",
             json={"reason": reason} if reason else {},
         )
         return AgentRunRecord.model_validate(data["run"])
@@ -134,4 +160,5 @@ class AsyncHandrailClient:
         return [DelegationRecord.model_validate(item) for item in data.get("delegations", [])]
 
     async def revoke_delegation(self, delegation_id: str) -> dict[str, Any]:
-        return await self._request("POST", f"/v1/agents/delegations/{delegation_id}/revoke", json={})
+        did = quote(delegation_id, safe="")
+        return await self._request("POST", f"/v1/agents/delegations/{did}/revoke", json={})

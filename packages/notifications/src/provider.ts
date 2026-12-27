@@ -32,8 +32,54 @@ function extractDomain(email: string): string {
   return at > 0 ? email.slice(at + 1).toLowerCase() : "unknown";
 }
 
-const PRIVATE_RELAY_HOST_RE =
-  /^(127\.|10\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|localhost$|::1$|fe80:|fc|fd)/i;
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+function isBlockedRelayHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, "").replace(/\.+$/, "").split("%")[0].toLowerCase();
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "::" ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:0" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    /^fe[89ab][0-9a-f]:/.test(host) ||
+    /^f[cd][0-9a-f]{2}:/.test(host) ||
+    /^ff[0-9a-f]{2}:/.test(host) ||
+    host.startsWith("64:ff9b:")
+  ) {
+    return true;
+  }
+  if (host.startsWith("::ffff:")) {
+    const rest = host.slice(7);
+    if (rest.includes(".")) return isBlockedIpv4(rest);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1], 16);
+      const lo = Number.parseInt(hexMatch[2], 16);
+      return isBlockedIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    return true;
+  }
+  return isBlockedIpv4(host);
+}
 
 /**
  * Operational HTTPS Email Relay provider (Postmark / Resend / SendGrid / customer mail relay).
@@ -61,12 +107,15 @@ export class HttpRelayNotificationProvider implements NotificationProvider {
     now?: () => Date;
   }) {
     const parsed = new URL(options.endpointUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (parsed.username || parsed.password) {
+      throw new Error("Notification relay URL must not embed credentials");
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
     const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
     if (parsed.protocol !== "https:" && !(options.allowHttpLoopback && isLoopback && parsed.protocol === "http:")) {
       throw new Error("Notification relay endpoint must use HTTPS");
     }
-    if (!options.allowHttpLoopback && PRIVATE_RELAY_HOST_RE.test(host)) {
+    if (!options.allowHttpLoopback && isBlockedRelayHost(host)) {
       throw new Error(`Notification relay host '${host}' is blocked by SSRF policy`);
     }
     this.endpointUrl = parsed.toString();
@@ -109,6 +158,7 @@ export class HttpRelayNotificationProvider implements NotificationProvider {
         method: "POST",
         headers,
         body: payload,
+        redirect: "error",
         signal: ac.signal,
       });
       if (!res.ok) {

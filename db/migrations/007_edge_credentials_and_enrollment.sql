@@ -37,6 +37,7 @@ RETURNS TABLE (
   shadow_only boolean,
   expires_at timestamptz,
   revoked_at timestamptz,
+  created_by_user_id uuid,
   created_at timestamptz
 )
 LANGUAGE sql
@@ -55,6 +56,7 @@ AS $$
     c.shadow_only,
     c.expires_at,
     c.revoked_at,
+    c.created_by_user_id,
     c.created_at
   FROM public.edge_credentials AS c
   WHERE c.key_id = p_key_id

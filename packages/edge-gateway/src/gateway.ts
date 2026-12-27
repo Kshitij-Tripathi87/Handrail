@@ -186,12 +186,24 @@ export class EdgeGateway {
       reg.register(def);
     }
 
-    // Persist the highest accepted signed policy version so a restart cannot accept an older
-    // but still-validly-signed bundle replayed by a stale or compromised control-plane path.
-    this.localStore.acceptBundleWatermark(parsed.bundle_version, sha256Canonical(parsed));
+    // Persist the highest accepted signed policy version watermark hashed strictly over
+    // immutable policy content (excluding volatile issued_at / expires_at / revocation list / signature)
+    // so routine periodic bundle refreshes at the same bundle_version succeed while conflicting
+    // policy mutations at an already-accepted version are rejected.
+    const immutableContentDigest = sha256Canonical({
+      schema_version: parsed.schema_version,
+      tenant_id: parsed.tenant_id,
+      environment_id: parsed.environment_id,
+      bundle_version: parsed.bundle_version,
+      action_definitions: parsed.action_definitions,
+      policy_versions: parsed.policy_versions,
+    });
+    this.localStore.acceptBundleWatermark(parsed.bundle_version, immutableContentDigest);
 
+    const nowIso = this.now().toISOString();
+    this.localStore.purgeExpiredPreimages(nowIso);
     for (const agentId of parsed.revoked_agent_ids) {
-      this.localStore.persistAgentRevocation(agentId, this.now().toISOString());
+      this.localStore.persistAgentRevocation(agentId, nowIso);
       this.revokedAgentIds.add(agentId);
     }
     this.cachedBundle = parsed;
@@ -254,8 +266,21 @@ export class EdgeGateway {
         await this.client.completeWork(payload);
         this.localStore.removeOutbox(item.id);
         flushed += 1;
-      } catch {
-        this.localStore.bumpOutboxAttempt(item.id);
+      } catch (err) {
+        const isPermanentRejection =
+          (err instanceof HandrailError &&
+            (err.code === "NOT_FOUND" ||
+              err.code === "STATE_CONFLICT" ||
+              err.code === "FORBIDDEN" ||
+              err.code === "INVALID_REQUEST")) ||
+          (err instanceof Error && /\bHTTP (400|403|404|409)\b/.test(err.message));
+        if (isPermanentRejection) {
+          // Control Plane definitively rejected this stale or superseded lease completion;
+          // drop from local outbox instead of retrying forever.
+          this.localStore.removeOutbox(item.id);
+        } else {
+          this.localStore.bumpOutboxAttempt(item.id);
+        }
       }
     }
     return flushed;
@@ -263,6 +288,8 @@ export class EdgeGateway {
 
   async sendHeartbeat(): Promise<void> {
     const bundle = await this.ensureFreshBundle();
+    const nowIso = this.now().toISOString();
+    this.localStore.purgeExpiredPreimages(nowIso);
     const hb = await this.client.heartbeat({
       edge_id: this.config.edgeId,
       tenant_id: this.config.tenantId,
@@ -270,13 +297,11 @@ export class EdgeGateway {
       bundle_version: bundle.bundle_version,
       local_kill_switch: this.localKillSwitch,
       pending_outbox_count: this.localStore.listOutbox().length,
-      sent_at: this.now().toISOString(),
+      sent_at: nowIso,
     });
-    if (hb.kill_switch_active) {
-      this.localKillSwitch = true;
-    }
+    this.localKillSwitch = Boolean(hb.kill_switch_active);
     for (const agentId of hb.revoked_agent_ids) {
-      this.localStore.persistAgentRevocation(agentId, this.now().toISOString());
+      this.localStore.persistAgentRevocation(agentId, nowIso);
       this.revokedAgentIds.add(agentId);
     }
   }
@@ -636,28 +661,43 @@ export class EdgeGateway {
           }
         }
       } else {
-        // RECONCILE
-        const receipt = await runTarget(() =>
-          adapter.readReceipt(lease.proposalId, "apply", lease.requestDigest, this.faultInjector)
+        // RECONCILE: inspect undo receipt first so UNDO_PENDING reconciliation distinguishes
+        // a committed compensation from the original apply receipt.
+        const undoReceipt = await runTarget(() =>
+          adapter.readReceipt(lease.proposalId, "undo", lease.requestDigest, this.faultInjector)
         );
-        completion = receipt
-          ? {
-              lease_id: assignment.lease_id,
-              epoch: assignment.epoch,
-              proposal_id: lease.proposalId,
-              task_type: "RECONCILE",
-              outcome: "APPLIED",
-              receipt,
-            }
-          : {
-              lease_id: assignment.lease_id,
-              epoch: assignment.epoch,
-              proposal_id: lease.proposalId,
-              task_type: "RECONCILE",
-              outcome: "FAILED",
-              error_code: "INTERNAL_ERROR",
-              message: "Reconciliation confirmed no target execution receipt exists",
-            };
+        if (undoReceipt) {
+          completion = {
+            lease_id: assignment.lease_id,
+            epoch: assignment.epoch,
+            proposal_id: lease.proposalId,
+            task_type: "RECONCILE",
+            outcome: "UNDONE",
+            receipt: undoReceipt,
+          };
+        } else {
+          const applyReceipt = await runTarget(() =>
+            adapter.readReceipt(lease.proposalId, "apply", lease.requestDigest, this.faultInjector)
+          );
+          completion = applyReceipt
+            ? {
+                lease_id: assignment.lease_id,
+                epoch: assignment.epoch,
+                proposal_id: lease.proposalId,
+                task_type: "RECONCILE",
+                outcome: "APPLIED",
+                receipt: applyReceipt,
+              }
+            : {
+                lease_id: assignment.lease_id,
+                epoch: assignment.epoch,
+                proposal_id: lease.proposalId,
+                task_type: "RECONCILE",
+                outcome: "FAILED",
+                error_code: "INTERNAL_ERROR",
+                message: "Reconciliation confirmed no target execution receipt exists",
+              };
+        }
       }
     } catch (err) {
       const code = err instanceof HandrailError ? err.code : "INTERNAL_ERROR";

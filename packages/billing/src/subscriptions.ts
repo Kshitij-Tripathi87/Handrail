@@ -32,6 +32,7 @@ export interface BillingAuditRecord {
  */
 export class SubscriptionManager {
   private readonly subscriptions = new Map<string, TenantSubscription>();
+  private readonly disputedTenants = new Set<string>();
   private readonly processedWebhooks = new Set<string>();
   private readonly auditTrail: BillingAuditRecord[] = [];
   private readonly providers = new Map<string, BillingProviderAdapter>();
@@ -116,7 +117,23 @@ export class SubscriptionManager {
 
     switch (event.event_type) {
       case "subscription.activated":
+        if (current.state === "cancelled" || this.disputedTenants.has(current.tenant_id)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Subscription in '${current.state}' state (or under active dispute) cannot be reactivated via webhook`
+          );
+        }
+        nextState = "active";
+        graceUntil = null;
+        readOnly = false;
+        break;
       case "payment.succeeded":
+        if (current.state === "cancelled" || this.disputedTenants.has(current.tenant_id)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Subscription in '${current.state}' state (or under active dispute) cannot be reactivated by payment.succeeded`
+          );
+        }
         nextState = "active";
         graceUntil = null;
         readOnly = false;
@@ -131,6 +148,10 @@ export class SubscriptionManager {
         readOnly = false;
         break;
       case "charge.disputed":
+        this.disputedTenants.add(current.tenant_id);
+        nextState = "suspended";
+        readOnly = true;
+        break;
       case "subscription.suspended":
         nextState = "suspended";
         readOnly = true;

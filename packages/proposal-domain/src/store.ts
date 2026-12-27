@@ -770,6 +770,7 @@ export interface ControlPlaneStore {
     tenantId: string;
     environmentId: string;
     edgeId?: string;
+    shadowOnly?: boolean;
     leaseId: string;
     leaseToken?: string;
     leaseExpiresAtIso: string;

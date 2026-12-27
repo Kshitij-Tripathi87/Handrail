@@ -12,13 +12,30 @@ spec:
   # Zero inbound connections permitted into the customer Edge Gateway
   ingress: []
   egress:
-    - ports:
+    - to:
+        {{- range .Values.networkPolicy.controlPlaneCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
         - protocol: TCP
           port: 443
+    - to:
+        {{- range .Values.networkPolicy.targetDatabaseCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
         - protocol: TCP
           port: 5432
         - protocol: TCP
           port: 3306
-    - ports:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 14 }}
+      ports:
         - protocol: UDP
+          port: 53
+        - protocol: TCP
           port: 53

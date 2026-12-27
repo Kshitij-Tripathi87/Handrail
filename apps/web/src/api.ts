@@ -409,7 +409,7 @@ export const consoleApi = {
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
   login: (tenantId: string, username: string, password: string) =>
     requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }),
-  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}),
+  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
   listProposals: (status?: ProposalState) =>
     requestJson<{ proposals: ProposalSummary[] }>(
       "GET",

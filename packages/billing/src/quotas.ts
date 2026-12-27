@@ -66,6 +66,12 @@ export class QuotaReservationManager {
     if (!Number.isFinite(actualQuantity) || actualQuantity < 0) {
       throw new HandrailError("INVALID_REQUEST", "Settled quantity must be non-negative");
     }
+    if (actualQuantity > r.reserved_quantity) {
+      throw new HandrailError(
+        "INVALID_REQUEST",
+        `Settled quantity (${actualQuantity}) cannot exceed reserved quantity (${r.reserved_quantity})`
+      );
+    }
     r.status = "settled";
     r.settled_quantity = actualQuantity;
     r.settled_at = this.now().toISOString();

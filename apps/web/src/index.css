@@ -33,13 +33,6 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Status colors must always be paired with textual labels */
-.status-verified { color: #137a4b; }
-.status-failed { color: #b91c1c; }
-.status-shadow { color: #0f5e9c; }
-.status-pending { color: #b45309; }
-.status-unknown { color: #516278; }
-
 /* Visible keyboard focus rings */
 :focus-visible {
   outline: 2px solid var(--accent-control);

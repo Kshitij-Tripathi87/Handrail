@@ -18,13 +18,8 @@ function sha256(val: unknown): string {
   return createHash("sha256").update(canonicalizeJson(val), "utf8").digest("hex");
 }
 
-function isPrivateOrBlockedIp(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-  if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1" || normalized.startsWith("fe80:") || normalized.startsWith("fc") || normalized.startsWith("fd")) {
-    return true;
-  }
-  const v4 = normalized.startsWith("::ffff:") ? normalized.slice(7) : normalized;
-  const parts = v4.split(".").map((p) => Number.parseInt(p, 10));
+function isPrivateOrBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) {
     return false;
   }
@@ -34,7 +29,36 @@ function isPrivateOrBlockedIp(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast & reserved
   return false;
+}
+
+function isPrivateOrBlockedIp(ip: string): boolean {
+  const normalized = ip.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
+  if (
+    normalized === "::" ||
+    normalized === "::1" ||
+    normalized === "0:0:0:0:0:0:0:0" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    /^fe[89ab][0-9a-f]:/.test(normalized) ||
+    /^f[cd][0-9a-f]{2}:/.test(normalized) ||
+    /^ff[0-9a-f]{2}:/.test(normalized) ||
+    normalized.startsWith("64:ff9b:")
+  ) {
+    return true;
+  }
+  if (normalized.startsWith("::ffff:")) {
+    const rest = normalized.slice(7);
+    if (rest.includes(".")) return isPrivateOrBlockedIpv4(rest);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1], 16);
+      const lo = Number.parseInt(hexMatch[2], 16);
+      return isPrivateOrBlockedIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    return true;
+  }
+  return isPrivateOrBlockedIpv4(normalized);
 }
 
 export async function assertSafeConnectorUrl(
@@ -58,13 +82,13 @@ export async function assertSafeConnectorUrl(
   if (url.username || url.password) {
     throw new HandrailError("FORBIDDEN", "Connector URL must not embed credentials");
   }
-  const host = url.hostname.toLowerCase();
-  const allowed = new Set(allowedHosts.map((h) => h.toLowerCase()));
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const allowed = new Set(allowedHosts.map((h) => h.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase()));
   if (!allowed.has(host)) {
     throw new HandrailError("FORBIDDEN", `Connector target host '${host}' is not in the explicit allowlist`);
   }
   if (!allowLoopback) {
-    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal") || host.endsWith(".local")) {
       throw new HandrailError("FORBIDDEN", `Connector host '${host}' is blocked by SSRF policy`);
     }
     if (isIP(host)) {
@@ -203,6 +227,7 @@ export class HttpActionConnector implements ActionConnector {
         method,
         headers,
         body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       const data = ((await res.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;

@@ -12,8 +12,12 @@ spec:
       labels:
         app: handrail-edge-gateway
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -27,15 +31,17 @@ spec:
               drop: ["ALL"]
           envFrom:
             - secretRef:
-                name: handrail-edge-secrets
+                name: {{ .Values.secretName | default "handrail-edge-secrets" }}
           env:
             - name: NODE_ENV
               value: "production"
+            - name: HANDRAIL_EDGE_SHADOW_ONLY
+              value: {{ ternary "true" "false" .Values.controlPlane.shadowOnly | quote }}
             - name: HANDRAIL_CONTROL_PLANE_URL
               value: "{{ .Values.controlPlane.url }}"
             - name: HANDRAIL_ENVIRONMENT_NAME
               value: "{{ .Values.controlPlane.environmentName }}"
-            - name: HANDRAIL_POLL_INTERVAL_MS
+            - name: HANDRAIL_EDGE_POLL_MS
               value: "{{ .Values.controlPlane.pollIntervalMs }}"
             - name: HANDRAIL_POLICY_BUNDLE_MAX_AGE_SECONDS
               value: "{{ .Values.controlPlane.policyBundleMaxAgeSeconds }}"
@@ -43,13 +49,34 @@ spec:
               value: "{{ .Values.targetDatabase.engine }}"
             - name: HANDRAIL_DB_CONNECTION_NAME
               value: "{{ .Values.targetDatabase.connectionName }}"
+            - name: HANDRAIL_DB_CA_FILE
+              value: "/etc/handrail/certs/{{ .Values.targetDatabase.caKey | default "ca.pem" }}"
             - name: HANDRAIL_EDGE_LOCAL_DB
               value: "/var/lib/handrail-edge/edge-local.sqlite"
           volumeMounts:
             - name: edge-state
               mountPath: /var/lib/handrail-edge
+            - name: target-db-ca
+              mountPath: /etc/handrail/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
         - name: edge-state
+          {{- if and .Values.persistence.enabled .Values.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim }}
+          {{- else if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: handrail-edge-state
+          {{- else }}
           emptyDir: {}
+          {{- end }}
+        - name: target-db-ca
+          configMap:
+            name: {{ .Values.targetDatabase.caConfigMapName | default "handrail-target-db-ca" }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: "64Mi"

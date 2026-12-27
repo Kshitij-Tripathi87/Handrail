@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Pool as PgPool } from "pg";
 import mysql from "mysql2/promise";
 import { createMysqlAdapter, createPostgresAdapter, createSqliteAdapter, openSqliteConnection, type DatabaseAdapter } from "@handrail/db-adapters";
@@ -127,10 +128,10 @@ export function validateEdgeRuntimeConfig(env: NodeJS.ProcessEnv): ValidatedEdge
   const preimageKeyHex = readSecretEnv(env, "HANDRAIL_PREIMAGE_KEY_HEX", !shadowOnly);
   let preimageKeyBuf: Buffer;
   if (preimageKeyHex) {
-    preimageKeyBuf = Buffer.from(preimageKeyHex, "hex");
-    if (preimageKeyBuf.length !== 32) {
-      throw new Error("HANDRAIL_PREIMAGE_KEY_HEX must be 64 hex chars (32 bytes for AES-256-GCM)");
+    if (!/^[0-9a-f]{64}$/i.test(preimageKeyHex)) {
+      throw new Error("HANDRAIL_PREIMAGE_KEY_HEX must be exactly 64 hex characters (32 bytes for AES-256-GCM)");
     }
+    preimageKeyBuf = Buffer.from(preimageKeyHex, "hex");
     if (isProd && /^0123456789abcdef/i.test(preimageKeyHex)) {
       throw new Error("Production HANDRAIL_PREIMAGE_KEY_HEX must not use the demo default key");
     }
@@ -190,8 +191,9 @@ async function main() {
   } = cfg;
 
   let adapter: DatabaseAdapter;
+  let closeTargetConnection: () => Promise<void> = async () => undefined;
   if (engine === "postgres") {
-    const pool = new PgPool({
+    const pgPool = new PgPool({
       connectionString: dbUrl,
       ...(process.env.NODE_ENV === "production"
         ? { ssl: { ca: readFileSync(dbCaFile!, "utf8"), rejectUnauthorized: true } }
@@ -202,18 +204,24 @@ async function main() {
       query_timeout: 15_000,
       max: 5,
     });
-    adapter = createPostgresAdapter(pool);
+    adapter = createPostgresAdapter(pgPool);
+    closeTargetConnection = () => pgPool.end();
   } else if (engine === "mysql") {
-    const pool = mysql.createPool({ uri: dbUrl });
-    adapter = createMysqlAdapter(pool);
+    const mysqlPool = mysql.createPool({ uri: dbUrl });
+    adapter = createMysqlAdapter(mysqlPool);
+    closeTargetConnection = () => mysqlPool.end();
   } else {
     const db = openSqliteConnection(dbUrl);
     adapter = createSqliteAdapter(db);
+    closeTargetConnection = async () => {
+      db.close();
+    };
   }
 
   const localStore = new EdgeLocalStore(localDbPath);
+  const controlPlaneTimeoutMs = 15_000;
 
-  const httpPost = async <T>(path: string, body: unknown): Promise<T> => {
+  const httpPost = async <T>(path: string, body: unknown, timeoutMs = controlPlaneTimeoutMs): Promise<T> => {
     const res = await fetch(`${controlPlaneUrl}${path}`, {
       method: "POST",
       headers: {
@@ -221,6 +229,7 @@ async function main() {
         Authorization: `Bearer ${edgeToken}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       throw new Error(`Control Plane HTTP ${res.status} on ${path}`);
@@ -232,6 +241,7 @@ async function main() {
     async getKeys() {
       const res = await fetch(`${controlPlaneUrl}/edge/v1/keys`, {
         headers: { Authorization: `Bearer ${edgeToken}` },
+        signal: AbortSignal.timeout(controlPlaneTimeoutMs),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} fetching /edge/v1/keys`);
       return (await res.json()) as Record<string, string>;
@@ -246,10 +256,12 @@ async function main() {
       return httpPost("/edge/v1/heartbeat", payload);
     },
     async claimWork(req) {
+      const waitTimeoutMs = Math.max(controlPlaneTimeoutMs, (req.wait_ms ?? claimWaitMs) + 15_000);
       const res = await fetch(`${controlPlaneUrl}/edge/v1/work/claim`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${edgeToken}` },
         body: JSON.stringify(req),
+        signal: AbortSignal.timeout(waitTimeoutMs),
       });
       if (res.status === 204) return null;
       if (!res.ok) throw new Error(`HTTP ${res.status} claiming work`);
@@ -293,6 +305,7 @@ async function main() {
 
   const shutdown = async () => {
     const res = await pool.stop();
+    await closeTargetConnection().catch(() => undefined);
     localStore.close();
     console.log(JSON.stringify({ ts: new Date().toISOString(), edgeId, event: "shutdown", ...res }));
     process.exit(0);
@@ -303,7 +316,7 @@ async function main() {
   await pool.start();
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

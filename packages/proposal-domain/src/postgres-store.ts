@@ -1306,6 +1306,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     environmentId: string;
     edgeId?: string;
+    shadowOnly?: boolean;
     leaseId: string;
     leaseToken?: string;
     leaseExpiresAtIso: string;
@@ -1320,6 +1321,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
       const env = envRes.rows[0];
       if (!env || env.kill_switch_state) return null;
+      const allowWriteTasks = Boolean(env.write_enabled) && !params.shadowOnly;
 
       // Lock Order Tier 4: outbox_events SKIP LOCKED (queue claiming only, ADR-009)
       const claimRes = await client.query(
@@ -1340,7 +1342,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           params.tenantId,
           params.environmentId,
           params.nowIso,
-          env.write_enabled,
+          allowWriteTasks,
         ]
       );
       const obRow = claimRes.rows[0];
@@ -2564,11 +2566,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return this.runInTenantTx(tenantId, async (client) => {
       const res = cursor
         ? await client.query(
-            `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id > $2 ORDER BY created_at DESC, id ASC LIMIT $3`,
+            `SELECT * FROM organization_invitations WHERE tenant_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3`,
             [tenantId, cursor, safeLimit + 1]
           )
         : await client.query(
-            `SELECT * FROM organization_invitations WHERE tenant_id = $1 ORDER BY created_at DESC, id ASC LIMIT $2`,
+            `SELECT * FROM organization_invitations WHERE tenant_id = $1 ORDER BY id ASC LIMIT $2`,
             [tenantId, safeLimit + 1]
           );
       const hasMore = res.rows.length > safeLimit;
@@ -2774,6 +2776,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     nowIso: string,
     excludeUserId?: string
   ): Promise<number> {
+    // Serialize concurrent owner revocations/role changes per tenant to prevent last-owner race.
+    await client.query(`SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, [tenantId]);
     const res = excludeUserId
       ? await client.query<{ c: string }>(
           `SELECT COUNT(DISTINCT r.user_id) AS c

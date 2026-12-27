@@ -11,6 +11,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { ProposalDetailResponse, ProposalEventRow, SessionInfo } from "./api";
+import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "./lib/rbac";
 
 type StageState = "done" | "active" | "blocked" | "skipped" | "pending";
 
@@ -186,7 +187,9 @@ export function ExecutionInspector({
   const eventList = Array.isArray(eventsData?.events) ? eventsData.events : [];
   const stages = buildStages(detail, chainValid);
 
-  const isObserver = session.role === "auditor";
+  const isObserver = isReadOnlyObserver(session);
+  const allowReview = canReviewProposals(session);
+  const allowReconcile = canReconcileProposals(session);
   const isShadow = proposal.mode === "shadow" || environment?.write_enabled === false;
   const latestExec = executions[executions.length - 1];
   const latestAttempt = attempts[attempts.length - 1];
@@ -427,7 +430,7 @@ export function ExecutionInspector({
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2.5">
-          {proposal.status === "PENDING_REVIEW" && onApprove && (
+          {allowReview && proposal.status === "PENDING_REVIEW" && onApprove && (
             <button
               type="button"
               onClick={onApprove}
@@ -436,7 +439,7 @@ export function ExecutionInspector({
               Approve Proposal
             </button>
           )}
-          {proposal.status === "PENDING_REVIEW" && onReject && (
+          {allowReview && proposal.status === "PENDING_REVIEW" && onReject && (
             <button
               type="button"
               onClick={onReject}
@@ -445,7 +448,7 @@ export function ExecutionInspector({
               Reject Proposal
             </button>
           )}
-          {proposal.status === "APPROVED" && onDemoDispatchApply && (
+          {allowReview && proposal.status === "APPROVED" && onDemoDispatchApply && (
             <button
               type="button"
               onClick={onDemoDispatchApply}
@@ -454,7 +457,7 @@ export function ExecutionInspector({
               Dispatch approved execution via demo agent
             </button>
           )}
-          {proposal.status === "APPLIED" && onRequestUndo && (
+          {allowReview && proposal.status === "APPLIED" && onRequestUndo && (
             <button
               type="button"
               onClick={onRequestUndo}
@@ -463,7 +466,7 @@ export function ExecutionInspector({
               <Undo2 className="w-3.5 h-3.5" /> Request Undo
             </button>
           )}
-          {proposal.reconciliation_required && proposal.status === "APPLYING" && onReconcile && (
+          {allowReconcile && proposal.reconciliation_required && proposal.status === "APPLYING" && onReconcile && (
             <button
               type="button"
               onClick={onReconcile}

@@ -51,8 +51,20 @@ describe("@handrail/policy v2", () => {
     // Non-prod allow succeeds
     expect(evaluateProposalPolicy(base).decision).toBe("ALLOW");
 
-    // Production forces human approval even if rule says allow (ADR-006)
-    expect(evaluateProposalPolicy({ ...base, environment: "production" }).decision).toBe("REQUIRE_APPROVAL");
+    // Staging policy cannot be reused against production (environment binding enforced)
+    expect(evaluateProposalPolicy({ ...base, environment: "production" })).toMatchObject({
+      decision: "DENY",
+      ruleId: "policy_environment_mismatch",
+    });
+
+    // Production forces human approval even if production policy rule says allow (ADR-006)
+    expect(
+      evaluateProposalPolicy({
+        ...base,
+        environment: "production",
+        policy: { ...makeRuleSet("allow"), environment: "production" },
+      }).decision
+    ).toBe("REQUIRE_APPROVAL");
 
     // Unchanged value classifies as NO_OP
     expect(

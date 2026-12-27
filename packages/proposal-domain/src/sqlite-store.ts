@@ -1211,12 +1211,14 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     environmentId: string;
     edgeId?: string;
+    shadowOnly?: boolean;
     leaseId: string;
     leaseToken?: string;
     leaseExpiresAtIso: string;
     nowIso: string;
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null> {
     const leaseToken = params.leaseToken ?? randomBytes(16).toString("base64url");
+    const allowWriteTasks = params.shadowOnly ? 0 : 1;
     return this.runInTx(() => {
       const orderClause = this.hasV2Schema ? "o.priority DESC, o.created_at ASC" : "o.created_at ASC";
       const candidate = this.db
@@ -1225,10 +1227,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
            JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.environment_id = ? AND o.delivery_state = 'pending' AND o.next_attempt_at <= ?
              AND e.kill_switch_state = 0
-             AND (e.write_enabled = 1 OR o.task_type = 'PREVIEW')
+             AND ((e.write_enabled = 1 AND ? = 1) OR o.task_type = 'PREVIEW')
            ORDER BY ${orderClause} LIMIT 1`
         )
-        .get(params.tenantId, params.environmentId, params.nowIso) as Record<string, unknown> | undefined;
+        .get(params.tenantId, params.environmentId, params.nowIso, allowWriteTasks) as Record<string, unknown> | undefined;
       if (!candidate) return null;
 
       const outboxId = String(candidate.id);
@@ -2708,12 +2710,12 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }> {
     this.assertIdentitySchema();
     const safeLimit = Math.min(100, Math.max(1, limit));
-    const rows = cursor
+      const rows = cursor
       ? (this.db
           .prepare(
             `SELECT * FROM organization_invitations
              WHERE tenant_id = ? AND id > ?
-             ORDER BY created_at DESC, id ASC
+             ORDER BY id ASC
              LIMIT ?`
           )
           .all(tenantId, cursor, safeLimit + 1) as Array<Record<string, unknown>>)
@@ -2721,7 +2723,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           .prepare(
             `SELECT * FROM organization_invitations
              WHERE tenant_id = ?
-             ORDER BY created_at DESC, id ASC
+             ORDER BY id ASC
              LIMIT ?`
           )
           .all(tenantId, safeLimit + 1) as Array<Record<string, unknown>>);
