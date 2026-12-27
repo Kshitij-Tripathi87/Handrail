@@ -56,18 +56,27 @@ export interface EdgeCredentialRow {
 }
 
 export interface DurableUsageEventInput {
-  id: string;
-  tenant_id: string;
-  idempotency_key: string;
-  event_type: string;
-  kind?: "usage" | "adjustment";
-  quantity: number;
-  unit: string;
-  event_time: string;
-  recorded_at: string;
-  source: string;
-  dimensions: Record<string, string | number | boolean>;
+  id: string; tenant_id: string; idempotency_key: string; event_type: string;
+  kind?: "usage" | "adjustment"; quantity: number; unit: string; event_time: string;
+  recorded_at: string; source: string; dimensions: Record<string, string | number | boolean>;
   adjustment_reason?: string | null;
+}
+
+export interface DurableTenantSubscriptionRow {
+  id: string; tenant_id: string; plan_code: string; plan_version: number;
+  state: "trialing" | "active" | "past_due" | "grace_period" | "suspended" | "cancelled";
+  provider: string; provider_subscription_id: string | null; grace_until: string | null;
+  current_period_start: string; current_period_end: string; billing_currency: string;
+  seat_price_minor: number | null; billing_interval: "month"; last_billing_event_at: string | null;
+  read_only_enforced: boolean; target_writes_authorized: false; updated_at: string;
+}
+
+export interface DurableBillingWebhookInput {
+  tenant_id: string; provider: string; provider_event_id: string;
+  event_type: "subscription.activated" | "payment.succeeded" | "payment.failed" | "subscription.grace_started" |
+    "subscription.suspended" | "subscription.cancelled" | "charge.refunded" | "charge.disputed";
+  occurred_at: string; grace_until?: string; plan_code?: string | null; plan_version?: number;
+  billing_currency?: string; seat_price_minor?: number | null;
 }
 
 export interface UserRow {
@@ -546,6 +555,10 @@ export interface ControlPlaneStore {
   }): Promise<EdgeCredentialRow | null>;
   recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
+  getOrCreateTenantSubscription?(initial: DurableTenantSubscriptionRow): Promise<DurableTenantSubscriptionRow>;
+  applyBillingWebhookAtomic?(params: { event: DurableBillingWebhookInput; initialSubscription: DurableTenantSubscriptionRow; nowIso: string }): Promise<{ duplicate: boolean; stale_event: boolean; subscription: DurableTenantSubscriptionRow }>;
+  expireTenantSubscriptionGrace?(tenantId: string, nowIso: string): Promise<DurableTenantSubscriptionRow | null>;
+  countBillableSeats?(tenantId: string): Promise<number>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;
@@ -642,6 +655,7 @@ export interface ControlPlaneStore {
     identitySubject: string;
     verifiedEmailNormalized: string;
     nowIso: string;
+    maxActiveSeatsByPlan?: Record<string, number>;
   }): Promise<{
     invitation: OrganizationInvitationRow;
     membership: IdentityOrganizationSummary;

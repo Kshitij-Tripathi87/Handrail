@@ -2369,7 +2369,8 @@ export class ControlPlaneService {
 
   async acceptInvitation(
     identity: { identityId: string; subject: string; verifiedEmail?: string | null },
-    rawBody: unknown
+    rawBody: unknown,
+    maxActiveSeatsByPlan?: Record<string, number>
   ) {
     const parsed = AcceptInvitationRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -2391,6 +2392,7 @@ export class ControlPlaneService {
       identitySubject: identity.subject,
       verifiedEmailNormalized: verifiedEmail.trim().toLowerCase(),
       nowIso: this.now().toISOString(),
+      maxActiveSeatsByPlan,
     });
   }
 
