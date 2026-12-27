@@ -119,7 +119,7 @@ export function OrganizationPage({
       setProposals(propRes.proposals);
       try {
         const discovered = await consoleApi.listIdentityOrganizations();
-        setIdentityOrgs(discovered.organizations);
+        setIdentityOrgs(Array.isArray(discovered.organizations) ? discovered.organizations : []);
       } catch {
         setIdentityOrgs([]);
       }
@@ -328,7 +328,7 @@ export function OrganizationPage({
   const completedCount = onboardingSteps.filter((s) => s.done).length;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 overflow-x-hidden">
       {/* Header & Organization Switcher / Creation */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>

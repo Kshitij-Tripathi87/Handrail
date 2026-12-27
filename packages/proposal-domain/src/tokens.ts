@@ -4,6 +4,7 @@ import { HandrailError } from "@handrail/contracts";
 
 const TOKEN_PREFIX = "hr_ag_";
 const DELEGATION_PREFIX = "hr_del_";
+const EDGE_PREFIX = "hr_edg_";
 
 export function hashToken(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
@@ -37,6 +38,31 @@ export function generateDelegationToken(keyId?: string): {
     keyId: kid,
     tokenHash: hashToken(token),
   };
+}
+
+export function generateEdgeToken(keyId?: string): {
+  token: string;
+  keyId: string;
+  tokenHash: string;
+} {
+  const kid = keyId ?? randomBytes(6).toString("hex");
+  const secret = randomBytes(32).toString("base64url");
+  const token = `${EDGE_PREFIX}${kid}_${secret}`;
+  return {
+    token,
+    keyId: kid,
+    tokenHash: hashToken(token),
+  };
+}
+
+export function parseEdgeToken(raw: string): { keyId: string; token: string } | null {
+  if (!raw.startsWith(EDGE_PREFIX)) return null;
+  const rest = raw.slice(EDGE_PREFIX.length);
+  const sep = rest.indexOf("_");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  const keyId = rest.slice(0, sep);
+  if (!/^[a-zA-Z0-9-]+$/.test(keyId)) return null;
+  return { keyId, token: raw };
 }
 
 export function parseAgentToken(raw: string): { keyId: string; token: string } | null {

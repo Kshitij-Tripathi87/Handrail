@@ -234,3 +234,24 @@ export const SimulatePolicyRequestSchema = z
   })
   .strict();
 export type SimulatePolicyRequest = z.infer<typeof SimulatePolicyRequestSchema>;
+
+export const EnrollEdgeRequestSchema = z
+  .object({
+    edge_name: z
+      .string()
+      .trim()
+      .min(2)
+      .max(128)
+      .regex(/^[a-zA-Z0-9._-]+$/, "Edge name may contain only letters, digits, '.', '_', '-'"),
+    ttl_days: z.number().int().min(1).max(365).optional().default(90),
+    shadow_only: z.boolean().optional().default(true),
+  })
+  .strict();
+export type EnrollEdgeRequest = z.infer<typeof EnrollEdgeRequestSchema>;
+
+export const RevokeEdgeRequestSchema = z
+  .object({
+    reason: z.string().trim().min(1).max(1000).optional().default("Edge credential revoked by administrator"),
+  })
+  .strict();
+export type RevokeEdgeRequest = z.infer<typeof RevokeEdgeRequestSchema>;

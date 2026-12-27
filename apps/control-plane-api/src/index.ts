@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { Client, Pool } from "pg";
+import {
+  EncryptedNotificationQueue,
+  HttpRelayNotificationProvider,
+  InMemoryNotificationProvider,
+  type NotificationProvider,
+} from "@handrail/notifications";
 import {
   assertProductionSecretsSafe,
   ControlPlaneService,
@@ -247,6 +253,33 @@ async function main() {
   });
   await service.ensureSigningKeyRegistered();
 
+  const notifKeyHex = resolveSecretValue(process.env, "HANDRAIL_NOTIFICATION_KEY_HEX");
+  const notifKey =
+    notifKeyHex && /^[0-9a-f]{64}$/i.test(notifKeyHex)
+      ? Buffer.from(notifKeyHex, "hex")
+      : cfg.isProd
+      ? createHash("sha256").update(cfg.cookieSecret, "utf8").digest()
+      : randomBytes(32);
+  const notificationQueue = new EncryptedNotificationQueue({
+    keyId: process.env.HANDRAIL_NOTIFICATION_KEY_ID ?? "notif-k1",
+    encryptionKey: notifKey,
+  });
+
+  const emailRelayUrl = resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_URL");
+  const notificationProvider: NotificationProvider = emailRelayUrl
+    ? new HttpRelayNotificationProvider({
+        endpointUrl: emailRelayUrl,
+        fromAddress: process.env.HANDRAIL_EMAIL_FROM ?? "no-reply@handrail.local",
+        apiKey: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_API_KEY"),
+        signingSecret: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_SIGNING_SECRET"),
+        allowHttpLoopback: !cfg.isProd,
+      })
+    : new InMemoryNotificationProvider();
+
+  const invitationAcceptBaseUrl =
+    process.env.HANDRAIL_PUBLIC_URL?.trim() ||
+    (cfg.oidc?.redirectUri ? new URL(cfg.oidc.redirectUri).origin : `http://127.0.0.1:${cfg.port}`);
+
   const app = await buildControlPlaneApp({
     store,
     service,
@@ -255,10 +288,18 @@ async function main() {
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
     wakeupHub,
+    notificationQueue,
+    invitationAcceptBaseUrl,
     logger: true,
   });
 
+  const notifDrainTimer = setInterval(() => {
+    void notificationQueue.drainOnce(notificationProvider).catch(() => undefined);
+  }, 2000);
+  notifDrainTimer.unref?.();
+
   const shutdown = async () => {
+    clearInterval(notifDrainTimer);
     await app.close();
     await listener?.close();
     if (pool) await pool.end();

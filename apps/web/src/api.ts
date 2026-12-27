@@ -34,6 +34,55 @@ export interface SessionInfo {
   subject: string;
 }
 
+export interface IdentitySessionInfo {
+  authenticated: boolean;
+  identity_id: string | null;
+  subject: string;
+  verified_email: string | null;
+  active_tenant_id: string | null;
+  mfa_verified: boolean;
+  auth_method?: "local_dev" | "oidc";
+  organizations: IdentityOrganizationInfo[];
+}
+
+export interface EdgeCredentialInfo {
+  id: string;
+  edge_id: string;
+  edge_name: string;
+  key_id: string;
+  environment_id: string;
+  environment_name?: string;
+  shadow_only: boolean;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface DeadLetterTaskInfo {
+  id: string;
+  environment_id: string;
+  proposal_id: string;
+  task_type: string;
+  attempts: number;
+  dead_letter_reason?: string | null;
+  last_error_code?: string | null;
+  created_at: string;
+}
+
+export interface DelegationInfo {
+  id: string;
+  delegate_name: string;
+  key_id: string;
+  depth: number;
+  max_depth: number;
+  scopes: string[];
+  allowed_actions: string[];
+  max_calls: number;
+  used_calls: number;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
 export interface IdentityOrganizationInfo {
   tenant_id: string;
   organization_id: string;
@@ -351,6 +400,7 @@ async function requestJson<T>(
 export const consoleApi = {
   health: () => requestJson<{ status: string; plane: string }>("GET", "/health"),
   authConfig: () => requestJson<AuthConfigInfo>("GET", "/auth/config"),
+  identity: () => requestJson<IdentitySessionInfo>("GET", "/auth/identity"),
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
   login: (tenantId: string, username: string, password: string) =>
     requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }),
@@ -401,6 +451,43 @@ export const consoleApi = {
       "POST",
       "/v1/environments",
       { name, write_enabled: writeEnabled },
+      true
+    ),
+  enrollEdge: (envId: string, edgeName: string, shadowOnly = true, ttlDays = 90) =>
+    requestJson<{
+      edge: EdgeCredentialInfo;
+      token: string;
+      enrollment_env: Record<string, string>;
+      notice: string;
+    }>(
+      "POST",
+      `/v1/environments/${encodeURIComponent(envId)}/edges/enroll`,
+      { edge_name: edgeName, shadow_only: shadowOnly, ttl_days: ttlDays },
+      true
+    ),
+  listEdges: () =>
+    requestJson<{ gateways: EdgeGatewayInfo[]; credentials: EdgeCredentialInfo[] }>("GET", "/v1/edges"),
+  revokeEdge: (credentialId: string, reason = "Revoked in Operator Console") =>
+    requestJson<{ revoked: boolean; edge_id: string }>(
+      "POST",
+      `/v1/edges/${encodeURIComponent(credentialId)}/revoke`,
+      { reason },
+      true
+    ),
+  listDeadLetterOutbox: () => requestJson<{ tasks: DeadLetterTaskInfo[] }>("GET", "/v1/outbox/dead-letter"),
+  replayDeadLetterOutbox: (outboxId: string, reason: string) =>
+    requestJson<{ replayed_task: { id: string } }>(
+      "POST",
+      `/v1/outbox/dead-letter/${encodeURIComponent(outboxId)}/replay`,
+      { reason },
+      true
+    ),
+  listDelegations: () => requestJson<{ delegations: DelegationInfo[] }>("GET", "/v1/agents/delegations"),
+  revokeDelegation: (delegationId: string) =>
+    requestJson<{ revoked_delegation_ids: string[] }>(
+      "POST",
+      `/v1/agents/delegations/${encodeURIComponent(delegationId)}/revoke`,
+      {},
       true
     ),
   publishPolicy: (envId: string, rules: Record<string, unknown>) =>

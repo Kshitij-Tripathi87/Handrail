@@ -34,6 +34,8 @@ import {
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type DurableUsageEventInput,
+  type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
   type ExecutionAttemptRow,
@@ -3518,5 +3520,200 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     } finally {
       client.release();
     }
+  }
+
+  private mapPgEdgeCredential(r: Record<string, unknown>): EdgeCredentialRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      edge_id: String(r.edge_id),
+      edge_name: String(r.edge_name),
+      key_id: String(r.key_id),
+      token_hash: String(r.token_hash),
+      shadow_only: Boolean(r.shadow_only),
+      expires_at: new Date(String(r.expires_at)).toISOString(),
+      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+    };
+  }
+
+  async enrollEdgeCredentialAtomic(params: {
+    credential: EdgeCredentialRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow> {
+    const c = params.credential;
+    return this.runInTenantTx(c.tenant_id, async (client) => {
+      try {
+        await client.query(
+          `INSERT INTO edge_credentials
+           (id, tenant_id, environment_id, edge_id, edge_name, key_id, token_hash, shadow_only, expires_at, revoked_at, created_by_user_id, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [
+            c.id,
+            c.tenant_id,
+            c.environment_id,
+            c.edge_id,
+            c.edge_name,
+            c.key_id,
+            c.token_hash,
+            c.shadow_only,
+            c.expires_at,
+            c.revoked_at,
+            c.created_by_user_id,
+            c.created_at,
+          ]
+        );
+      } catch (err) {
+        if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+          throw new HandrailError("STATE_CONFLICT", `Edge '${c.edge_name}' is already enrolled`);
+        }
+        throw err;
+      }
+
+      await client.query(
+        `INSERT INTO edge_gateways (id, tenant_id, environment_id, edge_name, bundle_version, last_heartbeat_at, status)
+         VALUES ($1, $2, $3, $4, 0, NULL, 'enrolled')
+         ON CONFLICT (id) DO UPDATE SET edge_name = EXCLUDED.edge_name, status = 'enrolled'`,
+        [c.edge_id, c.tenant_id, c.environment_id, c.edge_name]
+      );
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: c.tenant_id,
+        aggregate_id: c.tenant_id,
+        event_type: "edge.enrolled",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: c.id,
+          edge_id: c.edge_id,
+          edge_name: c.edge_name,
+          environment_id: c.environment_id,
+          shadow_only: c.shadow_only,
+          expires_at: c.expires_at,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return c;
+    });
+  }
+
+  async findEdgeCredentialByKeyId(keyId: string): Promise<EdgeCredentialRow | null> {
+    const res = await this.pool.query(`SELECT * FROM public.handrail_lookup_edge_credential_by_key_id($1)`, [keyId]);
+    return res.rows[0] ? this.mapPgEdgeCredential(res.rows[0]) : null;
+  }
+
+  async listEdgeCredentials(tenantId: string): Promise<EdgeCredentialRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM edge_credentials WHERE tenant_id = $1 ORDER BY created_at DESC`,
+        [tenantId]
+      );
+      return res.rows.map((r) => this.mapPgEdgeCredential(r));
+    });
+  }
+
+  async revokeEdgeCredentialAtomic(params: {
+    tenantId: string;
+    credentialId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow | null> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM edge_credentials WHERE tenant_id = $1 AND (id::text = $2 OR edge_id = $2) FOR UPDATE`,
+        [params.tenantId, params.credentialId]
+      );
+      const row = existing.rows[0];
+      if (!row) return null;
+      const mapped = this.mapPgEdgeCredential(row);
+      if (mapped.revoked_at) return mapped;
+
+      await client.query(`UPDATE edge_credentials SET revoked_at = $1 WHERE tenant_id = $2 AND id = $3`, [
+        params.nowIso,
+        params.tenantId,
+        mapped.id,
+      ]);
+      await client.query(`UPDATE edge_gateways SET status = 'revoked' WHERE tenant_id = $1 AND id = $2`, [
+        params.tenantId,
+        mapped.edge_id,
+      ]);
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "edge.revoked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: mapped.id,
+          edge_id: mapped.edge_id,
+          edge_name: mapped.edge_name,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return { ...mapped, revoked_at: params.nowIso };
+    });
+  }
+
+  async recordDurableUsageEvent(event: DurableUsageEventInput): Promise<{ duplicate: boolean }> {
+    return this.runInTenantTx(event.tenant_id, async (client) => {
+      const res = await client.query(
+        `INSERT INTO usage_ledger_events
+         (id, tenant_id, idempotency_key, event_type, kind, quantity, unit, event_time, recorded_at, source, dimensions_json, schema_version, adjustment_reason)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,1,$12)
+         ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
+        [
+          event.id,
+          event.tenant_id,
+          event.idempotency_key,
+          event.event_type,
+          event.kind ?? "usage",
+          event.quantity,
+          event.unit,
+          event.event_time,
+          event.recorded_at,
+          event.source,
+          canonicalizeJson(event.dimensions),
+          event.adjustment_reason ?? null,
+        ]
+      );
+      return { duplicate: (res.rowCount ?? 0) === 0 };
+    });
+  }
+
+  async summarizeDurableUsage(tenantId: string, sinceIso?: string): Promise<Record<string, number>> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = sinceIso
+        ? await client.query<{ event_type: string; total: string }>(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = $1 AND event_time >= $2
+             GROUP BY event_type`,
+            [tenantId, sinceIso]
+          )
+        : await client.query<{ event_type: string; total: string }>(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = $1
+             GROUP BY event_type`,
+            [tenantId]
+          );
+      const out: Record<string, number> = {};
+      for (const r of res.rows) {
+        out[String(r.event_type)] = Number(r.total);
+      }
+      return out;
+    });
   }
 }

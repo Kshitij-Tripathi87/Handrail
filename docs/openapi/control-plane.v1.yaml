@@ -804,6 +804,41 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Subscription and plan state }
+  /auth/identity:
+    get:
+      summary: Inspect authenticated federated identity and discoverable organizations (works even before tenant selection)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Authenticated identity context and memberships }
+        "401": { description: Unauthenticated }
+  /v1/environments/{id}/edges/enroll:
+    post:
+      summary: Enroll a tenant-scoped outbound-only Edge Gateway credential (returns hr_edg_* bearer token once)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201": { description: Edge enrolled and credential issued }
+  /v1/edges:
+    get:
+      summary: List connected Edge Gateways and enrolled Edge credentials for the organization
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Edge gateways and credential metadata }
+  /v1/edges/{id}/revoke:
+    post:
+      summary: Immediately revoke an enrolled Edge Gateway credential
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Edge credential revoked }
   /v1/organizations:
     post:
       summary: Provision a new tenant organization with default shadow-only environment and owner binding

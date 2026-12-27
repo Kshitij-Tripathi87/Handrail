@@ -13,11 +13,13 @@ import {
   CreateInvitationRequestSchema,
   CreateOrganizationRequestSchema,
   EdgeTaskAckRequestSchema,
+  EnrollEdgeRequestSchema,
   HandrailError,
   HumanRbacRole,
   ReconcileProposalRequestSchema,
   RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
+  RevokeEdgeRequestSchema,
   RevokeInvitationRequestSchema,
   RevokeMemberRoleRequestSchema,
   SetMemberRolesRequestSchema,
@@ -54,9 +56,11 @@ import type {
 import {
   generateAgentToken,
   generateDelegationToken,
+  generateEdgeToken,
   hashToken,
   parseAgentToken,
   parseDelegationToken,
+  parseEdgeToken,
   validateWebhookUrl,
   verifyTokenHash,
 } from "./tokens.js";
@@ -2928,6 +2932,148 @@ export class ControlPlaneService {
       policy_version: outcome.policyVersion ?? null,
       policy_digest: outcome.policyDigest ?? null,
       redacted_diff: redactedDiff,
+    };
+  }
+
+  async enrollEdge(human: AuthenticatedHuman, environmentId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "enroll Edge Gateways");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "enroll Edge Gateways");
+    const parsed = EnrollEdgeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid Edge enrollment payload");
+    }
+    const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+    }
+    if (!this.store.enrollEdgeCredentialAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Edge enrollment storage is unavailable");
+    }
+
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + parsed.data.ttl_days * 86_400_000).toISOString();
+    const generated = generateEdgeToken();
+    const edgeId = `edge_${randomUUID().slice(0, 12)}`;
+    // Shadow-only environments ALWAYS enforce shadow_only=true on enrolled Edge credentials.
+    const effectiveShadowOnly = !env.write_enabled ? true : parsed.data.shadow_only;
+
+    const cred = await this.store.enrollEdgeCredentialAtomic({
+      credential: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: env.id,
+        edge_id: edgeId,
+        edge_name: parsed.data.edge_name,
+        key_id: generated.keyId,
+        token_hash: generated.tokenHash,
+        shadow_only: effectiveShadowOnly,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+
+    return {
+      edge: {
+        id: cred.id,
+        edge_id: cred.edge_id,
+        edge_name: cred.edge_name,
+        key_id: cred.key_id,
+        environment_id: cred.environment_id,
+        environment_name: env.name,
+        shadow_only: cred.shadow_only,
+        expires_at: cred.expires_at,
+        revoked_at: cred.revoked_at,
+        created_at: cred.created_at,
+      },
+      token: generated.token,
+      enrollment_env: {
+        HANDRAIL_TENANT_ID: human.tenantId,
+        HANDRAIL_ENVIRONMENT_ID: env.id,
+        HANDRAIL_ENVIRONMENT_NAME: env.name,
+        HANDRAIL_EDGE_ID: cred.edge_id,
+        HANDRAIL_EDGE_SHADOW_ONLY: String(cred.shadow_only),
+      },
+      notice: "Store this Edge bearer token in your Edge secret file now. Handrail stores only its SHA-256 hash.",
+    };
+  }
+
+  async authenticateEdgeToken(rawToken: string): Promise<{
+    edgeId: string;
+    tenantId: string;
+    environmentId: string;
+    shadowOnly: boolean;
+  } | null> {
+    const parsed = parseEdgeToken(rawToken);
+    if (!parsed || !this.store.findEdgeCredentialByKeyId) return null;
+    const cred = await this.store.findEdgeCredentialByKeyId(parsed.keyId);
+    if (!cred) return null;
+    if (!verifyTokenHash(parsed.token, cred.token_hash)) {
+      throw new HandrailError("UNAUTHENTICATED", "Invalid Edge credential");
+    }
+    if (cred.revoked_at) {
+      throw new HandrailError("UNAUTHENTICATED", "Edge credential has been revoked");
+    }
+    if (this.now() >= new Date(cred.expires_at)) {
+      throw new HandrailError("UNAUTHENTICATED", "Edge credential has expired");
+    }
+    return {
+      edgeId: cred.edge_id,
+      tenantId: cred.tenant_id,
+      environmentId: cred.environment_id,
+      shadowOnly: cred.shadow_only,
+    };
+  }
+
+  async listEdges(human: AuthenticatedHuman) {
+    const [gateways, credentials] = await Promise.all([
+      this.store.listEdgeGateways ? this.store.listEdgeGateways(human.tenantId) : Promise.resolve([]),
+      this.store.listEdgeCredentials ? this.store.listEdgeCredentials(human.tenantId) : Promise.resolve([]),
+    ]);
+    return {
+      gateways,
+      credentials: credentials.map((c) => ({
+        id: c.id,
+        edge_id: c.edge_id,
+        edge_name: c.edge_name,
+        key_id: c.key_id,
+        environment_id: c.environment_id,
+        shadow_only: c.shadow_only,
+        expires_at: c.expires_at,
+        revoked_at: c.revoked_at,
+        created_at: c.created_at,
+      })),
+    };
+  }
+
+  async revokeEdge(human: AuthenticatedHuman, credentialId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "revoke Edge Gateways");
+    const parsed = RevokeEdgeRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid revoke reason");
+    }
+    if (!this.store.revokeEdgeCredentialAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Edge credential revocation storage is unavailable");
+    }
+    const revoked = await this.store.revokeEdgeCredentialAtomic({
+      tenantId: human.tenantId,
+      credentialId,
+      actorId: human.id,
+      actorRole: human.role,
+      reason: parsed.data.reason,
+      nowIso: this.now().toISOString(),
+    });
+    if (!revoked) throw new HandrailError("NOT_FOUND", "Enrolled Edge credential not found");
+    return {
+      revoked: true,
+      edge_id: revoked.edge_id,
+      credential_id: revoked.id,
+      revoked_at: revoked.revoked_at,
     };
   }
 }

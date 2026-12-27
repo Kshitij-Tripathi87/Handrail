@@ -17,6 +17,7 @@ services:
       - ../../db/migrations/004_production_identity_membership.sql:/docker-entrypoint-initdb.d/004_production_identity_membership.sql:ro
       - ../../db/migrations/005_organization_lifecycle_and_discovery.sql:/docker-entrypoint-initdb.d/005_organization_lifecycle_and_discovery.sql:ro
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
+      - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

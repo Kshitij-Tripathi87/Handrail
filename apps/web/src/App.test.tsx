@@ -454,4 +454,181 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByText(/email, phone/i)).toBeTruthy();
     });
   });
+
+  it("renders OnboardingGate for an authenticated unbound first-login OIDC identity and extracts #token= from URL hash", async () => {
+    window.location.hash = "#token=hr_inv_0123456789abcdef0123456789abcdef";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "No tenant selected" } }), {
+          status: 401,
+        });
+      }
+      if (url === "/auth/identity") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            identity_id: "id-new-1",
+            subject: "alex.chen@veridian.demo",
+            verified_email: "alex.chen@veridian.demo",
+            active_tenant_id: null,
+            mfa_verified: true,
+            auth_method: "oidc",
+            organizations: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "csrf-onboard" }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/"]} />);
+    await waitFor(() => {
+      expect(screen.getByText(/Welcome to Handrail/i)).toBeTruthy();
+      expect(screen.getByRole("heading", { name: /Create a new organization/i })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: /Accept an invitation/i })).toBeTruthy();
+      expect((screen.getByPlaceholderText("hr_inv_...") as HTMLInputElement).value).toBe(
+        "hr_inv_0123456789abcdef0123456789abcdef"
+      );
+    });
+    window.location.hash = "";
+  });
+
+  it("renders SystemsPage Edge Gateway enrollment form and Incident Recovery Dead-Letter Outbox panel", async () => {
+    let enrolled = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            id: "u1",
+            tenant_id: "t1",
+            role: "org_owner",
+            roles: ["org_owner", "security_admin"],
+            mfa_verified: true,
+            subject: "owner@acme.test",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "csrf-sys" }), { status: 200 });
+      }
+      if (url === "/v1/identity/organizations") {
+        return new Response(JSON.stringify({ identity_id: "id1", active_tenant_id: "t1", organizations: [] }), {
+          status: 200,
+        });
+      }
+      if (url === "/v1/environments") {
+        return new Response(
+          JSON.stringify({
+            environments: [
+              {
+                id: "env-1",
+                name: "pilot-shadow",
+                write_enabled: false,
+                kill_switch_state: false,
+                kill_switch_reason: null,
+                active_policy_version: 1,
+                active_policy_digest: "d1",
+                active_policy_rules: null,
+                edges: [],
+                updated_at: "2026-12-26T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/edges") {
+        return new Response(
+          JSON.stringify({
+            gateways: [],
+            credentials: enrolled
+              ? [
+                  {
+                    id: "ec-1",
+                    edge_id: "edge_01",
+                    edge_name: "edge-new-01",
+                    key_id: "k1",
+                    environment_id: "env-1",
+                    shadow_only: true,
+                    expires_at: "2027-01-25T00:00:00Z",
+                    created_at: "2026-12-26T00:00:00Z",
+                    revoked_at: null,
+                  },
+                ]
+              : [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/v1/environments/env-1/edges/enroll" && init?.method === "POST") {
+        enrolled = true;
+        return new Response(
+          JSON.stringify({
+            edge: {
+              id: "ec-1",
+              edge_id: "edge_01",
+              edge_name: "edge-new-01",
+              key_id: "k1",
+              environment_id: "env-1",
+              environment_name: "pilot-shadow",
+              shadow_only: true,
+              expires_at: "2027-01-25T00:00:00Z",
+              created_at: "2026-12-26T00:00:00Z",
+              revoked_at: null,
+            },
+            token: "hr_edg_testkey.testsecret",
+            enrollment_env: {
+              HANDRAIL_TENANT_ID: "t1",
+              HANDRAIL_ENVIRONMENT_ID: "env-1",
+              HANDRAIL_EDGE_ID: "edge_01",
+            },
+            notice: "Store this token securely.",
+          }),
+          { status: 201 }
+        );
+      }
+      if (url === "/v1/outbox/dead-letter") {
+        return new Response(
+          JSON.stringify({
+            tasks: [
+              {
+                id: "dl-1",
+                environment_id: "env-1",
+                proposal_id: "prop-err-1",
+                task_type: "PREVIEW",
+                status: "DEAD_LETTER",
+                attempts: 5,
+                dead_letter_reason: "Edge disconnected mid-preview",
+                last_error_code: "EDGE_OFFLINE",
+                updated_at: "2026-12-26T10:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/systems"]} />);
+    await waitFor(() => {
+      expect(screen.getByText(/Enroll outbound-only Edge Gateway/i)).toBeTruthy();
+      expect(screen.getByText(/Incident Recovery — Dead-Letter Outbox/i)).toBeTruthy();
+      expect(screen.getByText(/Edge disconnected mid-preview/i)).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByPlaceholderText("edge-aws-prod-shadow-01"), { target: { value: "edge-new-01" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enroll Edge" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/hr_edg_testkey\.testsecret/i)).toBeTruthy();
+    });
+  });
 });

@@ -33,6 +33,8 @@ import {
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type DurableUsageEventInput,
+  type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
   type ExecutionAttemptRow,
@@ -178,16 +180,22 @@ function mapDelegationRow(r: Record<string, unknown>): DelegationChainRow {
 export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasV2Schema: boolean;
   private readonly hasIdentitySchema: boolean;
+  private readonly hasBillingSchema: boolean;
+  private readonly hasEdgeCredentialsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
-    const tbl = db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'evidence_heads'`)
-      .get() as { name?: string } | undefined;
-    this.hasV2Schema = Boolean(tbl?.name);
-    const idTbl = db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'identity_accounts'`)
-      .get() as { name?: string } | undefined;
-    this.hasIdentitySchema = Boolean(idTbl?.name);
+    const hasTable = (name: string) =>
+      Boolean(
+        (
+          db
+            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+            .get(name) as { name?: string } | undefined
+        )?.name
+      );
+    this.hasV2Schema = hasTable("evidence_heads");
+    this.hasIdentitySchema = hasTable("identity_accounts");
+    this.hasBillingSchema = hasTable("usage_ledger_events");
+    this.hasEdgeCredentialsSchema = hasTable("edge_credentials");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -3672,5 +3680,202 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       };
       return { profile, membership, environment: params.defaultEnv };
     });
+  }
+
+  private mapEdgeCredential(r: Record<string, unknown>): EdgeCredentialRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      edge_id: String(r.edge_id),
+      edge_name: String(r.edge_name),
+      key_id: String(r.key_id),
+      token_hash: String(r.token_hash),
+      shadow_only: Number(r.shadow_only) === 1,
+      expires_at: String(r.expires_at),
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+    };
+  }
+
+  async enrollEdgeCredentialAtomic(params: {
+    credential: EdgeCredentialRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow> {
+    if (!this.hasEdgeCredentialsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Edge credentials schema is not applied");
+    }
+    const c = params.credential;
+    return this.runInTx(() => {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO edge_credentials
+             (id, tenant_id, environment_id, edge_id, edge_name, key_id, token_hash, shadow_only, expires_at, revoked_at, created_by_user_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            c.id,
+            c.tenant_id,
+            c.environment_id,
+            c.edge_id,
+            c.edge_name,
+            c.key_id,
+            c.token_hash,
+            c.shadow_only ? 1 : 0,
+            c.expires_at,
+            c.revoked_at,
+            c.created_by_user_id,
+            c.created_at
+          );
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+          throw new HandrailError("STATE_CONFLICT", `Edge '${c.edge_name}' is already enrolled`);
+        }
+        throw err;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO edge_gateways (id, tenant_id, environment_id, edge_name, bundle_version, last_heartbeat_at, status)
+           VALUES (?, ?, ?, ?, 0, NULL, 'enrolled')
+           ON CONFLICT (id) DO UPDATE SET edge_name = excluded.edge_name, status = 'enrolled'`
+        )
+        .run(c.edge_id, c.tenant_id, c.environment_id, c.edge_name);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: c.tenant_id,
+        aggregate_id: c.tenant_id,
+        event_type: "edge.enrolled",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: c.id,
+          edge_id: c.edge_id,
+          edge_name: c.edge_name,
+          environment_id: c.environment_id,
+          shadow_only: c.shadow_only,
+          expires_at: c.expires_at,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return c;
+    });
+  }
+
+  async findEdgeCredentialByKeyId(keyId: string): Promise<EdgeCredentialRow | null> {
+    if (!this.hasEdgeCredentialsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM edge_credentials WHERE key_id = ? LIMIT 1`)
+      .get(keyId) as Record<string, unknown> | undefined;
+    return row ? this.mapEdgeCredential(row) : null;
+  }
+
+  async listEdgeCredentials(tenantId: string): Promise<EdgeCredentialRow[]> {
+    if (!this.hasEdgeCredentialsSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM edge_credentials WHERE tenant_id = ? ORDER BY created_at DESC`)
+      .all(tenantId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEdgeCredential(r));
+  }
+
+  async revokeEdgeCredentialAtomic(params: {
+    tenantId: string;
+    credentialId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow | null> {
+    if (!this.hasEdgeCredentialsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM edge_credentials WHERE tenant_id = ? AND (id = ? OR edge_id = ?) LIMIT 1`)
+        .get(params.tenantId, params.credentialId, params.credentialId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const mapped = this.mapEdgeCredential(existing);
+      if (mapped.revoked_at) return mapped;
+
+      this.db
+        .prepare(`UPDATE edge_credentials SET revoked_at = ? WHERE tenant_id = ? AND id = ?`)
+        .run(params.nowIso, params.tenantId, mapped.id);
+      this.db
+        .prepare(`UPDATE edge_gateways SET status = 'revoked' WHERE tenant_id = ? AND id = ?`)
+        .run(params.tenantId, mapped.edge_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "edge.revoked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: mapped.id,
+          edge_id: mapped.edge_id,
+          edge_name: mapped.edge_name,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return { ...mapped, revoked_at: params.nowIso };
+    });
+  }
+
+  async recordDurableUsageEvent(event: DurableUsageEventInput): Promise<{ duplicate: boolean }> {
+    if (!this.hasBillingSchema) return { duplicate: false };
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO usage_ledger_events
+         (id, tenant_id, idempotency_key, event_type, kind, quantity, unit, event_time, recorded_at, source, dimensions_json, schema_version, adjustment_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(
+        event.id,
+        event.tenant_id,
+        event.idempotency_key,
+        event.event_type,
+        event.kind ?? "usage",
+        event.quantity,
+        event.unit,
+        event.event_time,
+        event.recorded_at,
+        event.source,
+        canonicalizeJson(event.dimensions),
+        event.adjustment_reason ?? null
+      );
+    return { duplicate: Number(res.changes) === 0 };
+  }
+
+  async summarizeDurableUsage(tenantId: string, sinceIso?: string): Promise<Record<string, number>> {
+    if (!this.hasBillingSchema) return {};
+    const rows = sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = ? AND event_time >= ?
+             GROUP BY event_type`
+          )
+          .all(tenantId, sinceIso) as Array<{ event_type: string; total: number }>)
+      : (this.db
+          .prepare(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = ?
+             GROUP BY event_type`
+          )
+          .all(tenantId) as Array<{ event_type: string; total: number }>);
+    const out: Record<string, number> = {};
+    for (const r of rows) {
+      out[String(r.event_type)] = Number(r.total);
+    }
+    return out;
   }
 }

@@ -373,6 +373,40 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     if (sess.authMethod === "oidc") {
+      if (
+        opts.oidc?.allowOrganizationAdministration &&
+        typeof opts.store.findActiveFederatedIdentityId === "function" &&
+        typeof opts.store.getActiveFederatedIdentityMembership === "function"
+      ) {
+        const subject = sess.subject ?? sess.userId;
+        const identityId = await opts.store.findActiveFederatedIdentityId(opts.oidc.issuer, subject);
+        if (!identityId) {
+          throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
+        }
+        const membership = await opts.store.getActiveFederatedIdentityMembership(
+          sess.tenantId,
+          identityId,
+          new Date(nowMs).toISOString()
+        );
+        if (!membership || membership.user.id !== sess.userId) {
+          throw new HandrailError("UNAUTHENTICATED", "Tenant membership is inactive, revoked or changed");
+        }
+        if (membership.roles.length === 0) {
+          throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+        }
+        const roles = membership.roles;
+        const primaryRole = HUMAN_ROLE_PRIORITY.find((role) => roles.includes(role)) ?? "auditor";
+        const human: AuthenticatedHuman = {
+          id: membership.user.id,
+          tenantId: sess.tenantId,
+          role: primaryRole,
+          roles,
+          mfaVerified: Boolean(sess.mfaVerifiedViaIdp),
+        };
+        req.cpHuman = human;
+        return human;
+      }
+
       const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
       if (existingUser && existingUser.status !== "active") {
         throw new HandrailError("UNAUTHENTICATED", "Federated user account has been revoked");
@@ -487,12 +521,62 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Missing edge Bearer token");
     }
     const token = header.slice(7);
+    const dbEdge = await opts.service.authenticateEdgeToken(token);
+    if (dbEdge) {
+      req.cpEdge = { edgeId: dbEdge.edgeId, tenantId: dbEdge.tenantId, environmentId: dbEdge.environmentId };
+      return req.cpEdge;
+    }
     const edge = opts.edgeTokensByToken?.[token];
     if (!edge) {
       throw new HandrailError("UNAUTHENTICATED", "Invalid edge token");
     }
     req.cpEdge = edge;
     return edge;
+  }
+
+  async function recordUsageEventSafe(params: {
+    tenantId: string;
+    idempotencyKey: string;
+    eventType: "proposal.submitted" | "approval.task_created" | "execution.verified";
+    eventTime: string;
+    source: string;
+    dimensions: Record<string, string | number | boolean>;
+  }): Promise<void> {
+    try {
+      usageLedger.record({
+        tenant_id: params.tenantId,
+        idempotency_key: params.idempotencyKey,
+        event_type: params.eventType,
+        kind: "usage",
+        quantity: 1,
+        unit: "count",
+        event_time: params.eventTime,
+        source: params.source,
+        dimensions: params.dimensions,
+        schema_version: 1,
+      });
+    } catch {
+      // Metering never disrupts core execution.
+    }
+    if (opts.store.recordDurableUsageEvent) {
+      try {
+        await opts.store.recordDurableUsageEvent({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          idempotency_key: params.idempotencyKey,
+          event_type: params.eventType,
+          kind: "usage",
+          quantity: 1,
+          unit: "count",
+          event_time: params.eventTime,
+          recorded_at: new Date(clockNow()).toISOString(),
+          source: params.source,
+          dimensions: params.dimensions,
+        });
+      } catch {
+        // Durable usage persistence must never disrupt core safety controls.
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -682,6 +766,23 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     return reply.redirect("/");
   });
 
+  app.get("/auth/identity", async (req) => {
+    const identity = await requireFederatedIdentity(req);
+    const organizations = identity.identityId
+      ? await opts.service.listIdentityOrganizations(identity.identityId)
+      : [];
+    return {
+      authenticated: true,
+      identity_id: identity.identityId,
+      subject: identity.subject,
+      verified_email: identity.verifiedEmail,
+      active_tenant_id: req.cpSession.tenantId ?? null,
+      mfa_verified: identity.mfaVerifiedViaIdp,
+      auth_method: req.cpSession.authMethod ?? "local_dev",
+      organizations,
+    };
+  });
+
   app.get("/auth/me", async (req) => {
     const human = await requireHuman(req);
     return {
@@ -726,7 +827,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const member = await opts.store.getMemberById(user.tenant_id, user.id, new Date(issuedAtMs).toISOString());
       if (member?.identity_id) {
         linkedIdentityId = member.identity_id;
-        linkedIssuer = "https://demo-idp.handrail.local";
+        linkedIssuer = opts.oidc?.issuer ?? "https://demo-idp.handrail.local";
         if (opts.store.getIdentityVerifiedEmail) {
           linkedVerifiedEmail = (await opts.store.getIdentityVerifiedEmail(member.identity_id)) ?? undefined;
         }
@@ -792,22 +893,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!res.duplicate) {
       telemetry.inc("handrail_proposals_submitted_total");
       wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
-      try {
-        usageLedger.record({
-          tenant_id: res.proposal.tenant_id,
-          idempotency_key: `proposal:${res.proposal.id}`,
-          event_type: "proposal.submitted",
-          kind: "usage",
-          quantity: 1,
-          unit: "count",
-          event_time: res.proposal.created_at,
-          source: "control-plane-api",
-          dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
-          schema_version: 1,
-        });
-      } catch {
-        // Metering must never disrupt or weaken core safety execution paths.
-      }
+      await recordUsageEventSafe({
+        tenantId: res.proposal.tenant_id,
+        idempotencyKey: `proposal:${res.proposal.id}`,
+        eventType: "proposal.submitted",
+        eventTime: res.proposal.created_at,
+        source: "control-plane-api",
+        dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
+      });
     }
     return reply.code(res.duplicate ? 200 : 202).send({
       proposal_id: res.proposal.id,
@@ -890,22 +983,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const { id } = req.params as { id: string };
       const res = await opts.service.approveProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_approved_total");
-      try {
-        usageLedger.record({
-          tenant_id: human.tenantId,
-          idempotency_key: `approval:${res.artifact_id}`,
-          event_type: "approval.task_created",
-          kind: "usage",
-          quantity: 1,
-          unit: "count",
-          event_time: new Date(clockNow()).toISOString(),
-          source: "control-plane-api",
-          dimensions: { proposal_id: id },
-          schema_version: 1,
-        });
-      } catch {
-        // Metering never blocks approval flow.
-      }
+      await recordUsageEventSafe({
+        tenantId: human.tenantId,
+        idempotencyKey: `approval:${res.artifact_id}`,
+        eventType: "approval.task_created",
+        eventTime: new Date(clockNow()).toISOString(),
+        source: "control-plane-api",
+        dimensions: { proposal_id: id },
+      });
       return res;
     }
   );
@@ -1151,6 +1236,32 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         process.env.NODE_ENV !== "production" || Boolean(opts.oidc?.allowProductionApprovals);
       const res = await opts.service.createEnvironment(human, req.body, { allowWriteEnabled });
       return reply.code(201).send(res);
+    }
+  );
+
+  app.post(
+    "/v1/environments/:id/edges/enroll",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.enrollEdge(human, id, req.body);
+      return reply.code(201).send(res);
+    }
+  );
+
+  app.get("/v1/edges", async (req) => {
+    const human = await requireHuman(req);
+    return opts.service.listEdges(human);
+  });
+
+  app.post(
+    "/v1/edges/:id/revoke",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      return opts.service.revokeEdge(human, id, req.body);
     }
   );
 
@@ -1561,14 +1672,26 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const sub = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
     const plan = subscriptionManager.getPlan(sub.plan_code);
     const periodKey = new Date(clockNow()).toISOString().slice(0, 7);
+    const periodStartIso = `${periodKey}-01T00:00:00.000Z`;
+    const durableTotals: Record<string, number> = opts.store.summarizeDurableUsage
+      ? await opts.store.summarizeDurableUsage(human.tenantId, periodStartIso).catch(() => ({}) as Record<string, number>)
+      : {};
+    const memTotals = usageLedger.summarizeByTenant(human.tenantId);
+    const mergedTotals: Record<string, number> = { ...memTotals };
+    for (const [metric, total] of Object.entries(durableTotals)) {
+      mergedTotals[metric] = Math.max(mergedTotals[metric] ?? 0, total);
+    }
     return {
       tenant_id: human.tenantId,
       period_key: periodKey,
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
       monthly_proposal_quota: plan.monthly_proposal_quota,
-      committed_proposals: quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
-      totals_by_metric: usageLedger.summarizeByTenant(human.tenantId),
+      committed_proposals: Math.max(
+        quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
+        mergedTotals["proposal.submitted"] ?? 0
+      ),
+      totals_by_metric: mergedTotals,
       recent_events: usageLedger.listByTenant(human.tenantId).slice(-50),
       target_writes_authorized: false,
     };
@@ -1729,22 +1852,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const payload = req.body as EdgeWorkCompletionPayload;
     if (payload.outcome === "APPLIED") {
       telemetry.inc("handrail_executions_applied_total");
-      try {
-        usageLedger.record({
-          tenant_id: edge.tenantId,
-          idempotency_key: `execution:${payload.proposal_id}:${payload.lease_id}`,
-          event_type: "execution.verified",
-          kind: "usage",
-          quantity: 1,
-          unit: "count",
-          event_time: new Date(clockNow()).toISOString(),
-          source: "edge-gateway",
-          dimensions: { edge_id: edge.edgeId, task_type: payload.task_type },
-          schema_version: 1,
-        });
-      } catch {
-        // Metering never blocks execution completion.
-      }
+      await recordUsageEventSafe({
+        tenantId: edge.tenantId,
+        idempotencyKey: `execution:${payload.proposal_id}:${payload.lease_id}`,
+        eventType: "execution.verified",
+        eventTime: new Date(clockNow()).toISOString(),
+        source: "edge-gateway",
+        dimensions: { edge_id: edge.edgeId, task_type: payload.task_type },
+      });
     } else if (payload.outcome === "STALE") telemetry.inc("handrail_executions_stale_total");
     else if (payload.outcome === "FAILED") telemetry.inc("handrail_executions_failed_total");
     else if (payload.outcome === "UNDONE") telemetry.inc("handrail_undo_completed_total");

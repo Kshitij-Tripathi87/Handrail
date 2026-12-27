@@ -100,6 +100,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig005);
     const mig006 = readFileSync(resolve(ROOT, "db/migrations/006_billing_metering_and_subscriptions.sql"), "utf8");
     await adminPool.query(mig006);
+    const mig007 = readFileSync(resolve(ROOT, "db/migrations/007_edge_credentials_and_enrollment.sql"), "utf8");
+    await adminPool.query(mig007);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1026,6 +1028,92 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(tenantAEnvs.some((e) => e.id === provisioned.environment.id)).toBe(false);
     const tenantAAgents = await store.listAgents(tenantA);
     expect(tenantAAgents.some((a) => a.client_id === "pg-founder-agent")).toBe(false);
+  });
+
+  it("20. Enforces PostgreSQL 16 migration 007 FORCE RLS for dynamic Edge credentials and durable usage ledger under handrail_cp_runtime", async () => {
+    const rls007 = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity " +
+      "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+      "WHERE n.nspname = 'public' AND c.relname = 'edge_credentials'"
+    );
+    expect(rls007.rows).toHaveLength(1);
+    expect(rls007.rows[0].relrowsecurity).toBe(true);
+    expect(rls007.rows[0].relforcerowsecurity).toBe(true);
+
+    const adminHuman = {
+      id: adminAId,
+      tenantId: tenantA,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+
+    const enrolled = await service.enrollEdge(adminHuman, envA, {
+      edge_name: "pg-edge-dynamic-01",
+      shadow_only: true,
+      ttl_days: 30,
+    });
+    expect(enrolled.token.startsWith("hr_edg_")).toBe(true);
+
+    // Runtime role authenticates via SECURITY DEFINER handrail_lookup_edge_credential_by_key_id
+    const authOk = await service.authenticateEdgeToken(enrolled.token);
+    expect(authOk).not.toBeNull();
+    expect(authOk?.tenantId).toBe(tenantA);
+    expect(authOk?.environmentId).toBe(envA);
+    expect(authOk?.edgeId).toBe(enrolled.edge.edge_id);
+
+    // Cross-tenant FORCE RLS isolation: tenantB cannot list tenantA's enrolled Edge credentials
+    const tenantBHuman = {
+      id: randomUUID(),
+      tenantId: tenantB,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const tenantBEdges = await service.listEdges(tenantBHuman);
+    expect(tenantBEdges.credentials.some((e) => e.id === enrolled.edge.id)).toBe(false);
+    const tenantAEdges = await service.listEdges(adminHuman);
+    expect(tenantAEdges.credentials.some((e) => e.id === enrolled.edge.id)).toBe(true);
+
+    // Revocation immediately invalidates the Edge token
+    const revoked = await service.revokeEdge(adminHuman, enrolled.edge.id, { reason: "PG rotation test" });
+    expect(revoked.revoked).toBe(true);
+    await expect(service.authenticateEdgeToken(enrolled.token)).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+
+    // Durable usage ledger under FORCE RLS (idempotent insert + tenant isolation)
+    const nowIso = clock.nowIso();
+    await store.recordDurableUsageEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      idempotency_key: "pg-usage-1",
+      event_type: "proposal.submitted",
+      kind: "usage",
+      quantity: 1,
+      unit: "count",
+      event_time: nowIso,
+      recorded_at: nowIso,
+      source: "pg-test",
+      dimensions: { env: "staging" },
+    });
+    await store.recordDurableUsageEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      idempotency_key: "pg-usage-1",
+      event_type: "proposal.submitted",
+      kind: "usage",
+      quantity: 1,
+      unit: "count",
+      event_time: nowIso,
+      recorded_at: nowIso,
+      source: "pg-test",
+      dimensions: { env: "staging" },
+    });
+    const summaryA = await store.summarizeDurableUsage(tenantA);
+    const summaryB = await store.summarizeDurableUsage(tenantB);
+    expect(summaryA["proposal.submitted"]).toBe(1);
+    expect(summaryB["proposal.submitted"] ?? 0).toBe(0);
   });
 
 });

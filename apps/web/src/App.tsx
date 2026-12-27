@@ -21,14 +21,20 @@ import {
 } from "lucide-react";
 import type { ProposalState } from "@handrail/contracts";
 import { ExecutionInspector } from "./ExecutionInspector";
+import { OnboardingGate } from "./OnboardingGate";
 import { OrganizationPage } from "./OrganizationConsole";
 import {
   consoleApi,
   ConsoleApiError,
   type AgentInfo,
   type AuthConfigInfo,
+  type DeadLetterTaskInfo,
+  type DelegationInfo,
   type DemoStatusInfo,
+  type EdgeCredentialInfo,
   type EnvironmentInfo,
+  type IdentityOrganizationInfo,
+  type IdentitySessionInfo,
   type PolicySimulationResult,
   type ProposalDetailResponse,
   type ProposalEventRow,
@@ -206,9 +212,12 @@ function ConfirmationDialog({
 
 interface AuthGateProps {
   session: SessionInfo | null;
+  unboundIdentity: IdentitySessionInfo | null;
+  identityOrgs: IdentityOrganizationInfo[];
   authChecked: boolean;
   demoStatus: DemoStatusInfo | null;
   onSessionChange: (s: SessionInfo | null) => void;
+  onRefreshIdentity: () => Promise<void>;
   onRefreshDemo: () => Promise<void>;
 }
 
@@ -1136,17 +1145,36 @@ function PoliciesPage({ session }: { session: SessionInfo | null }) {
 
 function SystemsPage({ session }: { session: SessionInfo | null }) {
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
+  const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
+  const [deadLetters, setDeadLetters] = useState<DeadLetterTaskInfo[]>([]);
   const [ksTarget, setKsTarget] = useState<{ env: EnvironmentInfo; nextState: boolean } | null>(null);
+  const [replayTarget, setReplayTarget] = useState<DeadLetterTaskInfo | null>(null);
   const [newEnvName, setNewEnvName] = useState("");
+  const [enrollEnvId, setEnrollEnvId] = useState("");
+  const [enrollEdgeName, setEnrollEdgeName] = useState("");
+  const [enrolledSecret, setEnrolledSecret] = useState<{
+    edgeName: string;
+    token: string;
+    envVars: Record<string, string>;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!session) return;
-    const res = await consoleApi.listEnvironments();
-    setEnvs(res.environments);
-  }, [session]);
+    const [envRes, edgeRes, dlqRes] = await Promise.all([
+      consoleApi.listEnvironments(),
+      consoleApi.listEdges().catch(() => ({ gateways: [], credentials: [] })),
+      consoleApi.listDeadLetterOutbox().catch(() => ({ tasks: [] })),
+    ]);
+    setEnvs(envRes.environments);
+    setEdgeCreds(edgeRes.credentials);
+    setDeadLetters(dlqRes.tasks);
+    if (envRes.environments.length > 0 && !enrollEnvId) {
+      setEnrollEnvId(envRes.environments[0].id);
+    }
+  }, [session, enrollEnvId]);
 
   useEffect(() => {
     void load();
@@ -1165,6 +1193,40 @@ function SystemsPage({ session }: { session: SessionInfo | null }) {
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to create environment");
+    }
+  };
+
+  const handleEnrollEdge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!enrollEnvId) return;
+    setErr(null);
+    setMsg(null);
+    setEnrolledSecret(null);
+    try {
+      const targetEnv = envs.find((x) => x.id === enrollEnvId);
+      const res = await consoleApi.enrollEdge(enrollEnvId, enrollEdgeName.trim(), !targetEnv?.write_enabled);
+      setEnrollEdgeName("");
+      setEnrolledSecret({
+        edgeName: res.edge.edge_name,
+        token: res.token,
+        envVars: res.enrollment_env,
+      });
+      setMsg(`Enrolled Edge Gateway '${res.edge.edge_name}' (${res.edge.edge_id}).`);
+      await load();
+    } catch (ex: unknown) {
+      setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Edge enrollment failed");
+    }
+  };
+
+  const handleRevokeEdge = async (credId: string) => {
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await consoleApi.revokeEdge(credId);
+      setMsg(`Revoked Edge credential (${res.edge_id}).`);
+      await load();
+    } catch (ex: unknown) {
+      setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Edge revocation failed");
     }
   };
 
@@ -1193,31 +1255,86 @@ function SystemsPage({ session }: { session: SessionInfo | null }) {
       {err && <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{err}</div>}
 
       {isAdmin && (
-        <form
-          onSubmit={(e) => void handleCreateEnv(e)}
-          className="rounded-lg border border-slate-200 bg-white p-4 flex flex-wrap items-end gap-3"
-        >
-          <div className="flex-1 min-w-[200px]">
-            <label htmlFor="new-env-name" className="block text-xs font-medium text-slate-700 mb-1">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <form
+            onSubmit={(e) => void handleCreateEnv(e)}
+            className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5"
+          >
+            <label htmlFor="new-env-name" className="block text-xs font-semibold text-slate-900">
               Provision shadow-only environment
             </label>
-            <input
-              id="new-env-name"
-              type="text"
-              required
-              value={newEnvName}
-              onChange={(e) => setNewEnvName(e.target.value)}
-              placeholder="e.g. prod-shadow or qa-shadow"
-              className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm font-mono"
-            />
+            <div className="flex flex-wrap gap-2">
+              <input
+                id="new-env-name"
+                type="text"
+                required
+                value={newEnvName}
+                onChange={(e) => setNewEnvName(e.target.value)}
+                placeholder="e.g. prod-shadow or qa-shadow"
+                className="flex-1 min-w-[160px] rounded border border-slate-300 px-3 py-1.5 text-xs font-mono"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded bg-sky-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-800"
+              >
+                <PlusCircle className="w-3.5 h-3.5" /> Create environment
+              </button>
+            </div>
+          </form>
+
+          {envs.length > 0 && (
+            <form
+              onSubmit={(e) => void handleEnrollEdge(e)}
+              className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5"
+            >
+              <label htmlFor="enroll-edge-name" className="block text-xs font-semibold text-slate-900">
+                Enroll outbound-only Edge Gateway
+              </label>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <input
+                  id="enroll-edge-name"
+                  type="text"
+                  required
+                  value={enrollEdgeName}
+                  onChange={(e) => setEnrollEdgeName(e.target.value)}
+                  placeholder="edge-aws-prod-shadow-01"
+                  className="flex-1 min-w-[140px] rounded border border-slate-300 px-2.5 py-1.5 font-mono"
+                />
+                <select
+                  aria-label="Edge environment"
+                  value={enrollEnvId}
+                  onChange={(e) => setEnrollEnvId(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                >
+                  {envs.map((env) => (
+                    <option key={env.id} value={env.id}>
+                      {env.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  className="rounded bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+                >
+                  Enroll Edge
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {enrolledSecret && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 space-y-2 text-xs text-emerald-950">
+          <div className="font-semibold">
+            Edge credential for <code>{enrolledSecret.edgeName}</code> (shown once — save into your Edge secret file):
           </div>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1.5 rounded bg-sky-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800"
-          >
-            <PlusCircle className="w-3.5 h-3.5" /> Create environment
-          </button>
-        </form>
+          <pre className="overflow-x-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
+            {Object.entries(enrolledSecret.envVars)
+              .map(([k, v]) => `${k}=${v}`)
+              .join("\n") + `\nHANDRAIL_EDGE_TOKEN=${enrolledSecret.token}`}
+          </pre>
+        </div>
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1267,8 +1384,8 @@ function SystemsPage({ session }: { session: SessionInfo | null }) {
                 ))
               ) : (
                 <div className="text-slate-500">
-                  No Edge heartbeat observed yet. Deploy <code>deploy/compose/compose.pilot-edge.yaml</code> targeting
-                  environment ID <code>{env.id}</code>.
+                  No Edge heartbeat observed yet. Enroll an Edge above or deploy{" "}
+                  <code>deploy/compose/compose.pilot-edge.yaml</code>.
                 </div>
               )}
             </div>
@@ -1290,6 +1407,101 @@ function SystemsPage({ session }: { session: SessionInfo | null }) {
           </div>
         ))}
       </div>
+
+      {/* Enrolled Edge Credentials */}
+      {edgeCreds.length > 0 && (
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5">
+          <h2 className="text-sm font-semibold text-slate-900">Enrolled Edge Credentials ({edgeCreds.length})</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-2 pr-3">Edge</th>
+                  <th className="py-2 pr-3">Key ID</th>
+                  <th className="py-2 pr-3">Boundary</th>
+                  <th className="py-2 pr-3">Expires</th>
+                  <th className="py-2 pr-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {edgeCreds.map((c) => (
+                  <tr key={c.id}>
+                    <td className="py-2 pr-3 font-mono">{c.edge_name}</td>
+                    <td className="py-2 pr-3 font-mono">{c.key_id}</td>
+                    <td className="py-2 pr-3">{c.shadow_only ? "Shadow-only" : "Write-capable"}</td>
+                    <td className="py-2 pr-3 tabular-nums">{c.expires_at}</td>
+                    <td className="py-2 pr-3">
+                      {c.revoked_at ? (
+                        <span className="text-rose-700 font-medium">Revoked</span>
+                      ) : isAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeEdge(c.id)}
+                          className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                        >
+                          Revoke
+                        </button>
+                      ) : (
+                        <span className="text-emerald-700">Active</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Incident Recovery: Dead-Letter Outbox */}
+      <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Incident Recovery — Dead-Letter Outbox ({deadLetters.length})
+          </h2>
+          <span className="text-xs text-slate-500">Failed or expired Edge leases require operator review</span>
+        </div>
+        {deadLetters.length === 0 ? (
+          <p className="text-xs text-slate-500">No dead-lettered Edge tasks. All deliveries are healthy.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-2 pr-3">Task</th>
+                  <th className="py-2 pr-3">Proposal</th>
+                  <th className="py-2 pr-3">Reason</th>
+                  <th className="py-2 pr-3">Attempts</th>
+                  <th className="py-2 pr-3">Recovery</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {deadLetters.map((dlq) => (
+                  <tr key={dlq.id}>
+                    <td className="py-2 pr-3 font-mono">{dlq.task_type}</td>
+                    <td className="py-2 pr-3 font-mono">{dlq.proposal_id.slice(0, 12)}</td>
+                    <td className="py-2 pr-3">{dlq.dead_letter_reason ?? dlq.last_error_code ?? "lease_expired"}</td>
+                    <td className="py-2 pr-3 tabular-nums">{dlq.attempts}</td>
+                    <td className="py-2 pr-3">
+                      {session.role !== "auditor" ? (
+                        <button
+                          type="button"
+                          onClick={() => setReplayTarget(dlq)}
+                          className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-sky-900 hover:bg-sky-100"
+                        >
+                          Replay task
+                        </button>
+                      ) : (
+                        <span className="text-slate-400">Observer</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <ConfirmationDialog
         open={ksTarget !== null}
@@ -1319,12 +1531,38 @@ function SystemsPage({ session }: { session: SessionInfo | null }) {
           }
         }}
       />
+
+      <ConfirmationDialog
+        open={replayTarget !== null}
+        title="Replay Dead-Letter Outbox Task"
+        description={`Idempotently requeue ${replayTarget?.task_type ?? "task"} for proposal ${replayTarget?.proposal_id ?? ""} with higher priority.`}
+        confirmLabel="Replay task"
+        busy={busy}
+        error={err}
+        onCancel={() => setReplayTarget(null)}
+        onConfirm={async (reason) => {
+          if (!replayTarget) return;
+          setBusy(true);
+          setErr(null);
+          try {
+            await consoleApi.replayDeadLetterOutbox(replayTarget.id, reason);
+            setReplayTarget(null);
+            setMsg("Requeued dead-letter task with audit record.");
+            await load();
+          } catch (e: unknown) {
+            setErr(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Replay failed");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }
 
 function AgentsPage({ session }: { session: SessionInfo | null }) {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [delegations, setDelegations] = useState<DelegationInfo[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [clientId, setClientId] = useState("");
   const [envId, setEnvId] = useState("");
@@ -1334,12 +1572,14 @@ function AgentsPage({ session }: { session: SessionInfo | null }) {
 
   const load = useCallback(async () => {
     if (!session) return;
-    const [agRes, envRes] = await Promise.all([
+    const [agRes, envRes, delRes] = await Promise.all([
       consoleApi.listAgents(),
       consoleApi.listEnvironments().catch(() => ({ environments: [] })),
+      consoleApi.listDelegations().catch(() => ({ delegations: [] })),
     ]);
     setAgents(agRes.agents);
     setEnvs(envRes.environments);
+    setDelegations(delRes.delegations);
     if (envRes.environments.length > 0 && !envId) {
       setEnvId(envRes.environments[0].id);
     }
@@ -1348,6 +1588,16 @@ function AgentsPage({ session }: { session: SessionInfo | null }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const handleRevokeDelegation = async (delId: string) => {
+    setErr(null);
+    try {
+      await consoleApi.revokeDelegation(delId);
+      await load();
+    } catch (e: unknown) {
+      setErr(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Delegation revocation failed");
+    }
+  };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1433,7 +1683,7 @@ function AgentsPage({ session }: { session: SessionInfo | null }) {
                 Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed):
               </div>
               <pre className="overflow-x-auto rounded bg-slate-900 p-2.5 text-[11px] text-slate-100">
-{`curl -X POST http://127.0.0.1:4173/v1/change-proposals \\
+{`curl -X POST ${typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://handrail.example"}/v1/change-proposals \\
   -H "Authorization: Bearer ${issuedToken.token}" \\
   -H "Idempotency-Key: demo-req-1" \\
   -H "Content-Type: application/json" \\
@@ -1482,6 +1732,56 @@ function AgentsPage({ session }: { session: SessionInfo | null }) {
           </tbody>
         </table>
       </div>
+
+      {delegations.length > 0 && (
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Attenuated Sub-Agent Delegations ({delegations.length})
+          </h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-2 pr-3">Delegate</th>
+                  <th className="py-2 pr-3">Depth</th>
+                  <th className="py-2 pr-3">Scopes</th>
+                  <th className="py-2 pr-3">Call budget</th>
+                  <th className="py-2 pr-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {delegations.map((d) => (
+                  <tr key={d.id}>
+                    <td className="py-2 pr-3 font-mono">{d.delegate_name}</td>
+                    <td className="py-2 pr-3 tabular-nums">
+                      {d.depth} / {d.max_depth}
+                    </td>
+                    <td className="py-2 pr-3 font-mono">{d.scopes.join(", ")}</td>
+                    <td className="py-2 pr-3 tabular-nums">
+                      {d.used_calls} / {d.max_calls}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {d.revoked_at ? (
+                        <span className="text-rose-700 font-medium">Revoked</span>
+                      ) : isAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeDelegation(d.id)}
+                          className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                        >
+                          Cascade revoke
+                        </button>
+                      ) : (
+                        <span className="text-emerald-700">Active</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <ConfirmationDialog
         open={revokeId !== null}
@@ -1796,8 +2096,28 @@ const NAV_ITEMS = [
   { to: "/settings", label: "Settings", icon: KeyRound },
 ];
 
-function ConsoleShell({ session, authChecked, demoStatus, onSessionChange, onRefreshDemo }: AuthGateProps) {
+function ConsoleShell({
+  session,
+  unboundIdentity,
+  identityOrgs,
+  authChecked,
+  demoStatus,
+  onSessionChange,
+  onRefreshIdentity,
+  onRefreshDemo,
+}: AuthGateProps) {
   const location = useLocation();
+
+  const handleHeaderSwitch = async (tenantId: string) => {
+    try {
+      await consoleApi.switchActiveOrganization(tenantId);
+      const updated = await consoleApi.me();
+      onSessionChange(updated);
+      await onRefreshIdentity();
+    } catch {
+      // Ignore header switch failure; user can inspect errors on Organization page.
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-[#0f1c2e] flex flex-col">
@@ -1812,6 +2132,20 @@ function ConsoleShell({ session, authChecked, demoStatus, onSessionChange, onRef
               ? "Synthetic Demo Console"
               : "Control Plane Console"}
           </span>
+          {session && identityOrgs.length > 1 && (
+            <select
+              aria-label="Active organization"
+              value={session.tenant_id}
+              onChange={(e) => void handleHeaderSwitch(e.target.value)}
+              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-normal text-slate-800"
+            >
+              {identityOrgs.map((org) => (
+                <option key={org.tenant_id} value={org.tenant_id}>
+                  {org.organization_name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-600">
           {session ? (
@@ -1820,6 +2154,11 @@ function ConsoleShell({ session, authChecked, demoStatus, onSessionChange, onRef
               <span className="break-all">
                 {session.subject} ({session.role})
               </span>
+            </span>
+          ) : unboundIdentity?.authenticated ? (
+            <span className="inline-flex items-center gap-1 text-sky-800 font-medium">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{unboundIdentity.subject} (select organization)</span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 text-amber-800">
@@ -1853,46 +2192,66 @@ function ConsoleShell({ session, authChecked, demoStatus, onSessionChange, onRef
         </aside>
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-6xl">
-          <Routes>
-            <Route
-              path="/"
-              element={
-                <OverviewPage
-                  session={session}
-                  authChecked={authChecked}
-                  demoStatus={demoStatus}
-                  onRefreshDemo={onRefreshDemo}
-                />
-              }
+          {!session && unboundIdentity?.authenticated && location.pathname !== "/settings" ? (
+            <OnboardingGate
+              identity={unboundIdentity}
+              onBound={(bound) => {
+                onSessionChange(bound);
+                void onRefreshIdentity();
+              }}
+              onLogout={() => {
+                void consoleApi.logout().then(() => {
+                  onSessionChange(null);
+                  void onRefreshIdentity();
+                });
+              }}
             />
-            <Route
-              path="/approvals"
-              element={
-                <ApprovalsPage session={session} demoStatus={demoStatus} onRefreshDemo={onRefreshDemo} />
-              }
-            />
-            <Route
-              path="/actions"
-              element={
-                <ActionsPage session={session} demoStatus={demoStatus} onRefreshDemo={onRefreshDemo} />
-              }
-            />
-            <Route path="/policies" element={<PoliciesPage session={session} />} />
-            <Route path="/systems" element={<SystemsPage session={session} />} />
-            <Route path="/agents" element={<AgentsPage session={session} />} />
-            <Route
-              path="/organization"
-              element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
-            />
-            <Route path="/evaluations" element={<EvaluationsPage />} />
-            <Route path="/evidence" element={<EvidencePage session={session} />} />
-            <Route
-              path="/settings"
-              element={
-                <SettingsPage session={session} demoStatus={demoStatus} onSessionChange={onSessionChange} />
-              }
-            />
-          </Routes>
+          ) : (
+            <Routes>
+              <Route
+                path="/"
+                element={
+                  <OverviewPage
+                    session={session}
+                    authChecked={authChecked}
+                    demoStatus={demoStatus}
+                    onRefreshDemo={onRefreshDemo}
+                  />
+                }
+              />
+              <Route
+                path="/approvals"
+                element={
+                  <ApprovalsPage session={session} demoStatus={demoStatus} onRefreshDemo={onRefreshDemo} />
+                }
+              />
+              <Route
+                path="/actions"
+                element={
+                  <ActionsPage session={session} demoStatus={demoStatus} onRefreshDemo={onRefreshDemo} />
+                }
+              />
+              <Route path="/policies" element={<PoliciesPage session={session} />} />
+              <Route path="/systems" element={<SystemsPage session={session} />} />
+              <Route path="/agents" element={<AgentsPage session={session} />} />
+              <Route
+                path="/organization"
+                element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
+              />
+              <Route
+                path="/invitations/accept"
+                element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
+              />
+              <Route path="/evaluations" element={<EvaluationsPage />} />
+              <Route path="/evidence" element={<EvidencePage session={session} />} />
+              <Route
+                path="/settings"
+                element={
+                  <SettingsPage session={session} demoStatus={demoStatus} onSessionChange={onSessionChange} />
+                }
+              />
+            </Routes>
+          )}
         </main>
       </div>
     </div>
@@ -1901,6 +2260,8 @@ function ConsoleShell({ session, authChecked, demoStatus, onSessionChange, onRef
 
 export default function App({ initialEntries }: { initialEntries?: string[] } = {}) {
   const [session, setSession] = useState<SessionInfo | null>(null);
+  const [unboundIdentity, setUnboundIdentity] = useState<IdentitySessionInfo | null>(null);
+  const [identityOrgs, setIdentityOrgs] = useState<IdentityOrganizationInfo[]>([]);
   const [authChecked, setAuthChecked] = useState(false);
   const [demoStatus, setDemoStatus] = useState<DemoStatusInfo | null>(null);
 
@@ -1909,23 +2270,61 @@ export default function App({ initialEntries }: { initialEntries?: string[] } = 
     setDemoStatus(status);
   }, []);
 
+  const refreshIdentity = useCallback(async () => {
+    try {
+      const s = await consoleApi.me();
+      setSession(s);
+      setUnboundIdentity(null);
+      try {
+        const discovered = await consoleApi.listIdentityOrganizations();
+        setIdentityOrgs(Array.isArray(discovered.organizations) ? discovered.organizations : []);
+      } catch {
+        setIdentityOrgs([]);
+      }
+    } catch {
+      setSession(null);
+      setIdentityOrgs([]);
+      try {
+        const ident = await consoleApi.identity();
+        setUnboundIdentity(ident.authenticated ? ident : null);
+      } catch {
+        setUnboundIdentity(null);
+      }
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
   useEffect(() => {
-    void consoleApi
-      .me()
-      .then((s) => setSession(s))
-      .catch(() => setSession(null))
-      .finally(() => setAuthChecked(true));
+    void refreshIdentity();
     void refreshDemo();
-  }, [refreshDemo]);
+  }, [refreshIdentity, refreshDemo]);
+
+  const handleSessionChange = (next: SessionInfo | null) => {
+    setSession(next);
+    if (next) {
+      setUnboundIdentity(null);
+      void consoleApi
+        .listIdentityOrganizations()
+        .then((d) => setIdentityOrgs(Array.isArray(d.organizations) ? d.organizations : []))
+        .catch(() => setIdentityOrgs([]));
+    } else {
+      setIdentityOrgs([]);
+      setUnboundIdentity(null);
+    }
+  };
 
   if (initialEntries) {
     return (
       <MemoryRouter initialEntries={initialEntries}>
         <ConsoleShell
           session={session}
+          unboundIdentity={unboundIdentity}
+          identityOrgs={identityOrgs}
           authChecked={authChecked}
           demoStatus={demoStatus}
-          onSessionChange={setSession}
+          onSessionChange={handleSessionChange}
+          onRefreshIdentity={refreshIdentity}
           onRefreshDemo={refreshDemo}
         />
       </MemoryRouter>
@@ -1936,9 +2335,12 @@ export default function App({ initialEntries }: { initialEntries?: string[] } = 
     <BrowserRouter>
       <ConsoleShell
         session={session}
+        unboundIdentity={unboundIdentity}
+        identityOrgs={identityOrgs}
         authChecked={authChecked}
         demoStatus={demoStatus}
-        onSessionChange={setSession}
+        onSessionChange={handleSessionChange}
+        onRefreshIdentity={refreshIdentity}
         onRefreshDemo={refreshDemo}
       />
     </BrowserRouter>

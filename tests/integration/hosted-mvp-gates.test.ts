@@ -519,7 +519,7 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
     h = env.harness;
 
     try {
-      // 1. Fresh OIDC identity with verified email + fresh MFA creates a brand-new organization
+      // 1. Fresh OIDC identity with verified email + fresh MFA inspects /auth/identity before creating org
       const founder = await env.oidcLogin({
         sub: "founder-sub-1",
         email: "founder@neworg.test",
@@ -528,6 +528,16 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       });
       expect(founder.callbackStatus).toBe(200);
       expect(founder.callbackBody.tenant_id).toBeNull();
+
+      const unboundIdentity = await env.app.inject({
+        method: "GET",
+        url: "/auth/identity",
+        headers: { cookie: founder.cookie },
+      });
+      expect(unboundIdentity.statusCode).toBe(200);
+      expect(unboundIdentity.json().active_tenant_id).toBeNull();
+      expect(unboundIdentity.json().verified_email).toBe("founder@neworg.test");
+      expect(unboundIdentity.json().organizations).toEqual([]);
 
       const createOrgRes = await env.app.inject({
         method: "POST",
@@ -651,6 +661,78 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       expect(Array.isArray(detailRes.json().executions)).toBe(true);
       expect(Array.isArray(detailRes.json().attempts)).toBe(true);
       expect(detailRes.json().environment.name).toBe("pilot-shadow");
+
+      // 4b. Dynamic DB-backed Edge enrollment -> real Edge heartbeat -> immediate revocation
+      const enrollRes = await env.app.inject({
+        method: "POST",
+        url: `/v1/environments/${createdOrg.default_environment.id}/edges/enroll`,
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: { edge_name: "edge-aurora-01", shadow_only: true, ttl_days: 30 },
+      });
+      expect(enrollRes.statusCode).toBe(201);
+      const enrolledBody = enrollRes.json() as {
+        edge: { id: string; edge_id: string; edge_name: string; shadow_only: boolean };
+        token: string;
+      };
+      expect(enrolledBody.token.startsWith("hr_edg_")).toBe(true);
+      expect(enrolledBody.edge.edge_name).toBe("edge-aurora-01");
+      expect(enrolledBody.edge.shadow_only).toBe(true);
+
+      const hbOk = await env.app.inject({
+        method: "POST",
+        url: "/edge/v1/heartbeat",
+        headers: { authorization: `Bearer ${enrolledBody.token}` },
+        payload: {
+          edge_id: enrolledBody.edge.edge_id,
+          tenant_id: createdOrg.organization.tenant_id,
+          environment_id: createdOrg.default_environment.id,
+          bundle_version: 1,
+          local_kill_switch: false,
+          pending_outbox_count: 0,
+          sent_at: h.clock.nowIso(),
+        },
+      });
+      expect(hbOk.statusCode).toBe(200);
+
+      const listEdgesRes = await env.app.inject({
+        method: "GET",
+        url: "/v1/edges",
+        headers: { cookie: founderOrgCookie },
+      });
+      expect(listEdgesRes.statusCode).toBe(200);
+      expect(
+        (listEdgesRes.json().credentials as Array<{ edge_id: string }>).some(
+          (e) => e.edge_id === enrolledBody.edge.edge_id
+        )
+      ).toBe(true);
+
+      const revokeEdgeRes = await env.app.inject({
+        method: "POST",
+        url: `/v1/edges/${enrolledBody.edge.id}/revoke`,
+        headers: { cookie: founderOrgCookie, "x-csrf-token": founder.csrf },
+        payload: { reason: "Rotate edge token" },
+      });
+      expect(revokeEdgeRes.statusCode).toBe(200);
+
+      const hbAfterRevoke = await env.app.inject({
+        method: "POST",
+        url: "/edge/v1/heartbeat",
+        headers: { authorization: `Bearer ${enrolledBody.token}` },
+        payload: {
+          edge_id: enrolledBody.edge.edge_id,
+          tenant_id: createdOrg.organization.tenant_id,
+          environment_id: createdOrg.default_environment.id,
+          bundle_version: 1,
+          local_kill_switch: false,
+          pending_outbox_count: 0,
+          sent_at: h.clock.nowIso(),
+        },
+      });
+      expect(hbAfterRevoke.statusCode).toBe(401);
+
+      // 4c. Durable usage survives Control Plane restart (fresh empty UsageLedger reads persisted SQLite usage_ledger_events)
+      const persistedSummary = await h.store.summarizeDurableUsage!(createdOrg.organization.tenant_id);
+      expect(persistedSummary["proposal.submitted"]).toBeGreaterThanOrEqual(1);
 
       // 5. Security hardening: suspending the organization blocks new agent proposals fail-closed while preserving reads
       const suspendRes = await env.app.inject({

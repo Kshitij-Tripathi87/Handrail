@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import {
   type SignedPolicyBundle,
 } from "@handrail/action-contracts";
 import { canonicalizeJson, type EdgeTaskAssignment } from "@handrail/contracts";
-import { buildControlPlaneApp } from "@handrail/control-plane-api";
+import { buildControlPlaneApp, type OidcConfig } from "@handrail/control-plane-api";
 import { createSqliteAdapter } from "@handrail/db-adapters";
 import {
   EdgeGateway,
@@ -35,6 +35,26 @@ const SMOKE_EXIT = process.argv.includes("--smoke-exit");
 
 function sha256Hex(v: unknown): string {
   return createHash("sha256").update(canonicalizeJson(v), "utf8").digest("hex");
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function signDemoJwt(
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"]
+): string {
+  const h = Buffer.from(JSON.stringify(header), "utf8").toString("base64url");
+  const p = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = cryptoSign("sha256", Buffer.from(`${h}.${p}`, "utf8"), privateKey);
+  return `${h}.${p}.${sig.toString("base64url")}`;
 }
 
 function sendStaticFile(res: ServerResponse, filePath: string): void {
@@ -119,6 +139,7 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/002_backend_scale_and_harness.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/003_production_identity_and_lifecycle.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));
@@ -224,14 +245,34 @@ async function main() {
   insertUser.run(auditorAId, tenantAId, "priya.nair@northstar.demo", "auditor", 0, pwHash, nowIso);
   insertUser.run(ownerBId, tenantBId, "maya.lin@northstar.demo", "org_owner", 1, pwHash, nowIso);
 
+  const demoBaseUrl = `http://127.0.0.1:${PORT}`;
+  const demoIssuer = `${demoBaseUrl}/demo-idp`;
+  const demoClientId = "handrail-hosted-demo";
+
   const mayaIdentityId = await store.upsertFederatedIdentity({
-    issuer: "https://demo-idp.handrail.local",
+    issuer: demoIssuer,
     subject: "maya.lin@northstar.demo",
     email: "maya.lin@northstar.demo",
     emailVerified: true,
   });
   await store.linkFederatedIdentityToUser(tenantAId, mayaIdentityId, ownerAId);
   await store.linkFederatedIdentityToUser(tenantBId, mayaIdentityId, ownerBId);
+
+  const devonIdentityId = await store.upsertFederatedIdentity({
+    issuer: demoIssuer,
+    subject: "devon.brooks@northstar.demo",
+    email: "devon.brooks@northstar.demo",
+    emailVerified: true,
+  });
+  await store.linkFederatedIdentityToUser(tenantAId, devonIdentityId, reviewerAId);
+
+  const priyaIdentityId = await store.upsertFederatedIdentity({
+    issuer: demoIssuer,
+    subject: "priya.nair@northstar.demo",
+    email: "priya.nair@northstar.demo",
+    emailVerified: true,
+  });
+  await store.linkFederatedIdentityToUser(tenantAId, priyaIdentityId, auditorAId);
 
   const insertRole = cpDb.prepare(
     `INSERT INTO user_role_bindings (id, tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at)
@@ -342,17 +383,110 @@ async function main() {
   });
   const mailSink = new InMemoryNotificationProvider();
 
+  // Loopback OIDC Identity Provider (standards-compliant PKCE S256 + RS256 JWKS)
+  const idpKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const idpPublicJwk = {
+    ...(idpKeys.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+    kid: "demo-idp-rsa-1",
+    use: "sig",
+    alg: "RS256",
+  };
+  const authCodes = new Map<
+    string,
+    {
+      sub: string;
+      email: string;
+      emailVerified: boolean;
+      withMfa: boolean;
+      nonce: string;
+      codeChallenge: string;
+      redirectUri: string;
+    }
+  >();
+
+  const idpDiscoveryDoc = {
+    issuer: demoIssuer,
+    authorization_endpoint: `${demoIssuer}/authorize`,
+    token_endpoint: `${demoIssuer}/token`,
+    jwks_uri: `${demoIssuer}/jwks`,
+  };
+
+  const oidcFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url === `${demoIssuer}/.well-known/openid-configuration`) {
+      return new Response(JSON.stringify(idpDiscoveryDoc), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === `${demoIssuer}/jwks`) {
+      return new Response(JSON.stringify({ keys: [idpPublicJwk] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === `${demoIssuer}/token`) {
+      const params = new URLSearchParams(String(init?.body ?? ""));
+      const code = params.get("code") ?? "";
+      const verifier = params.get("code_verifier") ?? "";
+      const record = authCodes.get(code);
+      authCodes.delete(code);
+      if (!record) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      }
+      const expectedChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+      if (expectedChallenge !== record.codeChallenge) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      }
+      const nowSec = Math.floor(new Date().getTime() / 1000);
+      const idToken = signDemoJwt(
+        { alg: "RS256", typ: "JWT", kid: "demo-idp-rsa-1" },
+        {
+          iss: demoIssuer,
+          sub: record.sub,
+          aud: demoClientId,
+          nonce: record.nonce,
+          iat: nowSec,
+          exp: nowSec + 300,
+          auth_time: nowSec,
+          amr: record.withMfa ? ["pwd", "mfa"] : ["pwd"],
+          email: record.email,
+          email_verified: record.emailVerified,
+        },
+        idpKeys.privateKey
+      );
+      return new Response(JSON.stringify({ id_token: idToken }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const demoOidc: OidcConfig = {
+    issuer: demoIssuer,
+    clientId: demoClientId,
+    redirectUri: `${demoBaseUrl}/auth/oidc/callback`,
+    tenantId: tenantAId,
+    allowOrganizationAdministration: true,
+    allowProductionApprovals: false,
+    allowHttpIssuer: true,
+    maxMfaAgeSeconds: 900,
+    fetchFn: oidcFetch,
+  };
+
   const app = await buildControlPlaneApp({
     store,
     service,
     cookieSecret: randomBytes(24).toString("hex"),
     csrfSecret: randomBytes(24).toString("hex"),
+    oidc: demoOidc,
     edgeTokensByToken: {
       [shadowEdgeToken]: { edgeId: "edge-shadow-01", tenantId: tenantAId, environmentId: shadowEnvId },
       [liveEdgeToken]: { edgeId: "edge-synthetic-01", tenantId: tenantAId, environmentId: demoEnvId },
     },
     notificationQueue,
-    invitationAcceptBaseUrl: `http://127.0.0.1:${PORT}`,
+    invitationAcceptBaseUrl: demoBaseUrl,
     logger: false,
   });
 
@@ -586,6 +720,150 @@ async function main() {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const urlPath = req.url ?? "/";
 
+    if (req.method === "GET" && urlPath === "/demo-idp/.well-known/openid-configuration") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify(idpDiscoveryDoc));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/demo-idp/jwks") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ keys: [idpPublicJwk] }));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath.startsWith("/demo-idp/authorize")) {
+      const parsedUrl = new URL(urlPath, demoBaseUrl);
+      const state = parsedUrl.searchParams.get("state") ?? "";
+      const nonce = parsedUrl.searchParams.get("nonce") ?? "";
+      const codeChallenge = parsedUrl.searchParams.get("code_challenge") ?? "";
+      const redirectUri = parsedUrl.searchParams.get("redirect_uri") ?? `${demoBaseUrl}/auth/oidc/callback`;
+      const idpAccounts = [
+        {
+          id: "alex",
+          name: "Alex Chen (New Founder — 0 orgs)",
+          sub: "alex.chen@veridian.demo",
+          email: "alex.chen@veridian.demo",
+          mfa: "true",
+          badge: "First-Login Onboarding",
+          desc: "Verified email + fresh MFA, no existing tenant membership. Lands on Onboarding Gate to create a brand-new organization.",
+        },
+        {
+          id: "maya",
+          name: "Maya Lin (Org Owner — Multi-Org)",
+          sub: "maya.lin@northstar.demo",
+          email: "maya.lin@northstar.demo",
+          mfa: "true",
+          badge: "org_owner, reviewer",
+          desc: "Active in Northstar FinOps and Meridian Logistics. Full org console, invites, Edge enrollment, and org switcher.",
+        },
+        {
+          id: "devon",
+          name: "Devon Brooks (Reviewer)",
+          sub: "devon.brooks@northstar.demo",
+          email: "devon.brooks@northstar.demo",
+          mfa: "true",
+          badge: "reviewer",
+          desc: "Approves, rejects, and undoes proposals in synthetic-demo with verified MFA.",
+        },
+        {
+          id: "priya",
+          name: "Priya Nair (Shadow Auditor)",
+          sub: "priya.nair@northstar.demo",
+          email: "priya.nair@northstar.demo",
+          mfa: "false",
+          badge: "auditor (read-only)",
+          desc: "Read-only partner observer with zero write, approval, or admin controls.",
+        },
+      ];
+      const cardsHtml = idpAccounts
+        .map(
+          (a) => `
+          <form method="POST" action="/demo-idp/authorize/submit" style="margin:0">
+            <input type="hidden" name="state" value="${escapeHtml(state)}" />
+            <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
+            <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+            <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
+            <input type="hidden" name="sub" value="${escapeHtml(a.sub)}" />
+            <input type="hidden" name="email" value="${escapeHtml(a.email)}" />
+            <input type="hidden" name="with_mfa" value="${a.mfa}" />
+            <button type="submit" style="width:100%;text-align:left;background:#fff;border:1px solid #d5dbe3;border-radius:10px;padding:14px 16px;cursor:pointer;display:block">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <strong style="font-size:14px;color:#0f172a">${escapeHtml(a.name)}</strong>
+                <span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:#eef2ff;color:#1d4ed8">${escapeHtml(a.badge)}</span>
+              </div>
+              <div style="font-size:12px;color:#475569;margin-top:4px">${escapeHtml(a.desc)}</div>
+              <div style="font-size:11px;color:#64748b;font-family:ui-monospace,monospace;margin-top:4px">${escapeHtml(a.email)}</div>
+            </button>
+          </form>`
+        )
+        .join("");
+
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Handrail Demo OIDC Identity Provider</title>
+</head>
+<body style="margin:0;background:#f8fafc;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;padding:32px 16px">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 1px 3px rgba(15,23,42,.06)">
+    <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#1d4ed8">Local OIDC Identity Provider (PKCE S256 + RS256)</div>
+    <h1 style="margin:6px 0 8px;font-size:20px">Sign in to Handrail Control Plane</h1>
+    <p style="margin:0 0 18px;font-size:13px;color:#475569">Select a verified federated identity to issue a signed RS256 OIDC ID token and return to Handrail.</p>
+    <div style="display:grid;gap:10px">${cardsHtml}</div>
+    <hr style="border:none;border-top:1px solid #e2e8f0;margin:18px 0" />
+    <form method="POST" action="/demo-idp/authorize/submit" style="display:grid;gap:8px">
+      <input type="hidden" name="state" value="${escapeHtml(state)}" />
+      <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
+      <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+      <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
+      <input type="hidden" name="with_mfa" value="true" />
+      <label style="font-size:12px;font-weight:600;color:#334155">Or sign in with a custom verified email (e.g. an invited colleague)</label>
+      <div style="display:flex;gap:8px">
+        <input type="email" name="email" required placeholder="colleague@northstar.demo" style="flex:1;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px" />
+        <button type="submit" style="padding:8px 14px;border:none;border-radius:8px;background:#0f172a;color:#fff;font-size:13px;font-weight:600;cursor:pointer">Continue</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/demo-idp/authorize/submit") {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        const email = (params.get("email") ?? "").trim().toLowerCase();
+        const sub = (params.get("sub") ?? email).trim();
+        const state = params.get("state") ?? "";
+        const nonce = params.get("nonce") ?? "";
+        const codeChallenge = params.get("code_challenge") ?? "";
+        const redirectUri = params.get("redirect_uri") ?? `${demoBaseUrl}/auth/oidc/callback`;
+        const withMfa = params.get("with_mfa") !== "false";
+
+        const code = `demo_code_${randomBytes(16).toString("hex")}`;
+        authCodes.set(code, {
+          sub: sub || email,
+          email,
+          emailVerified: true,
+          withMfa,
+          nonce,
+          codeChallenge,
+          redirectUri,
+        });
+        const target = new URL(redirectUri);
+        target.searchParams.set("code", code);
+        target.searchParams.set("state", state);
+        res.writeHead(302, { location: target.toString() });
+        res.end();
+      });
+      return;
+    }
+
     if (req.method === "GET" && urlPath === "/demo/status") {
       const customers = targetDb
         .prepare(`SELECT customer_id, support_tier, version FROM customers ORDER BY customer_id ASC`)
@@ -701,16 +979,27 @@ async function main() {
 
   if (SMOKE_EXIT) {
     const healthRes = await fetch(`${baseUrl}/health`);
+    const authConfigRes = await fetch(`${baseUrl}/auth/config`);
+    const idpRes = await fetch(`${baseUrl}/demo-idp/.well-known/openid-configuration`);
     const demoRes = await fetch(`${baseUrl}/demo/status`);
     const htmlRes = await fetch(`${baseUrl}/`);
     const healthJson = (await healthRes.json()) as { status: string };
+    const authConfigJson = (await authConfigRes.json()) as { oidc_enabled: boolean };
+    const idpJson = (await idpRes.json()) as { issuer: string };
     const demoJson = (await demoRes.json()) as { enabled: boolean; personas: unknown[] };
     const htmlText = await htmlRes.text();
-    if (healthJson.status !== "ok" || !demoJson.enabled || demoJson.personas.length !== 3 || !htmlText.includes("Handrail")) {
+    if (
+      healthJson.status !== "ok" ||
+      !authConfigJson.oidc_enabled ||
+      idpJson.issuer !== demoIssuer ||
+      !demoJson.enabled ||
+      demoJson.personas.length !== 3 ||
+      !htmlText.includes("Handrail")
+    ) {
       await shutdown();
       throw new Error("Smoke verification failed");
     }
-    console.log("Smoke check PASSED: Control Plane, Edge Gateways, Web Console, and Demo Personas healthy.");
+    console.log("Smoke check PASSED: Control Plane, Demo OIDC IdP, Edge Gateways, Web Console, and Demo Personas healthy.");
     await shutdown();
     process.exit(0);
   }
