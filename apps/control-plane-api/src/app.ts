@@ -573,13 +573,13 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     return subscription;
   }
 
-  async function getMonthlySeatQuote(tenantId: string, planCode: string, seatPriceMinor: number | null) {
+  async function getMonthlySeatQuote(tenantId: string, planCode: string, seatPriceMinor: number | null, currency: string) {
     if (!opts.store.countBillableSeats) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Billable seat counting is unavailable");
     }
     const seats = await opts.store.countBillableSeats(tenantId);
     const plan = DEFAULT_PLANS[planCode] ?? DEFAULT_PLANS.shadow_pilot_v1;
-    return quoteMonthlySeats(plan, seats, { currency: billingPricing.currency, seatPriceMinor });
+    return quoteMonthlySeats(plan, seats, { currency, seatPriceMinor });
   }
 
   async function recordUsageEventSafe(params: {
@@ -1755,7 +1755,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     await opts.service.getOrganization(human, id);
     const subscription = await getDurableSubscription(human.tenantId);
     const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
-    const monthly_seat_quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor);
+    const monthly_seat_quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor, subscription.billing_currency);
     const auditPage = await opts.service.listOrganizationAudit(human, id, undefined, 50);
     return {
       subscription,
@@ -1773,7 +1773,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     await opts.service.getOrganization(human, id);
     const subscription = await getDurableSubscription(human.tenantId);
     const plan = DEFAULT_PLANS[subscription.plan_code] ?? DEFAULT_PLANS.shadow_pilot_v1;
-    const quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor);
+    const quote = await getMonthlySeatQuote(human.tenantId, plan.plan_code, subscription.seat_price_minor, subscription.billing_currency);
     return {
       tenant_id: human.tenantId,
       plan_code: plan.plan_code,
