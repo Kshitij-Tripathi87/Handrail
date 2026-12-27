@@ -8,9 +8,13 @@ A billable seat is counted when both an `identity_memberships` record and its te
 
 The active seat count is calculated server-side from the tenant-scoped database. The browser cannot provide or override the count. PostgreSQL reads use the existing transaction-local tenant context and FORCE RLS controls.
 
+Seat capacity is also enforced when a human accepts an organization invitation. The acceptance transaction serializes against other invitation acceptances for that tenant and counts active memberships before activating the new one. Pending invites do not consume seats. Existing active members can re-accept without being counted twice. If an organization's plan is suspended or cancelled, new membership acceptance is blocked.
+
+Subscription state is persisted in `tenant_subscriptions` by the PostgreSQL and SQLite stores. Verified provider webhook events are deduplicated through `billing_webhook_dedupe`; the subscription transition and durable billing audit event commit atomically. Concurrent distinct events are protected by state/version checks. Expired grace-period updates use compare-and-set so a stale replica cannot overwrite a newer event.
+
 ## Price catalog
 
-The platform operator supplies monthly per-seat prices through `HANDRAIL_BILLING_PRICE_CATALOG_JSON` (or its supported `_FILE` secret-file reference). Example syntax:
+The platform operator supplies monthly per-seat prices through `HANDRAIL_BILLING_PRICE_CATALOG_JSON` (or its supported `_FILE` secret-file reference). The pilot Control Plane Compose service passes the optional raw JSON environment value through. No rate is configured by default. Example syntax:
 
 ```json
 {
@@ -43,18 +47,18 @@ The organization console displays active seats, the current plan seat cap, per-s
 
 ## Production revenue readiness still required
 
-The current commit adds a pricing contract, tenant-scoped active-seat count and UI quote. It does not yet constitute a complete revenue/collections stack.
+The tenant subscription persistence, verified-webhook idempotency, transactional billing audit, seat-cap enforcement at invitation acceptance and restart-safe grace-period compare-and-set are implemented in the current product branch and covered by the qualification tests.
 
-Remaining product work:
-1. Persist tenant subscriptions and plan changes in PostgreSQL; the current `SubscriptionManager` state is in-process and not restart-safe.
-2. Implement durable, atomic webhook deduplication and state transitions using `billing_webhook_dedupe` / `tenant_subscriptions`.
-3. Select a merchant/payment provider and implement, configure and verify its real recurring payment adapter. Do not treat the mock provider as production.
-4. Implement a recurring invoice worker, immutable invoice line items, invoice numbering, tax policy and a unique tenant/billing-period idempotency key.
-5. Define seat additions/removals and their effective time, upgrade/downgrade behavior, proration and refunds.
-6. Implement failed-payment retries, dunning, grace periods, cancellation, disputes, receipts and self-service billing history.
-7. Test delayed/out-of-order provider events, replay, multi-replica processing, restart recovery and tenant isolation.
+The product still does **not** have a complete revenue/collections stack. Remaining launch work:
+1. Select a merchant/payment provider and implement, configure and verify its real recurring payment adapter. The mock adapter is test infrastructure only.
+2. Implement a recurring invoice worker with immutable invoice line items, invoice numbering, tax policy, a unique tenant/billing-period idempotency key and period snapshots.
+3. Define seat additions/removals and their effective time, upgrade/downgrade behavior, proration and credits/refunds.
+4. Implement payment-method management, failed-payment retries, dunning, grace-period/customer-access policy, cancellation, disputes, receipts and self-service billing history.
+5. Define provider-specific ordering rules for delayed/out-of-order distinct events; stale subscription versions currently fail closed for retry/reconciliation.
+6. Complete provider-signature tests, replay, multi-replica processing and restart/recovery tests when the selected merchant adapter is integrated.
+7. Configure approved commercial prices, merchant account, production webhooks, customer terms, tax treatment and settlement/reconciliation operations.
 
-Until this work is complete, `billing_collection_status` remains `not_configured`. An estimated price must never be described as a paid invoice or an active paid subscription.
+Until a real provider, invoice lifecycle and merchant account are configured and qualified, `billing_collection_status` remains `not_configured`. An estimated price must never be described as a paid invoice or an active paid subscription.
 
 ## Non-negotiable separation
 
