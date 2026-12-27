@@ -179,6 +179,26 @@ function mapDelegationRow(r: Record<string, unknown>): DelegationChainRow {
   };
 }
 
+function subscriptionBlocksNewWork(
+  row: Record<string, unknown>,
+  nowIso: string
+): boolean {
+  if (Boolean(row.read_only_enforced)) return true;
+  const now = Date.parse(nowIso);
+  if (!Number.isFinite(now)) return true;
+  const state = String(row.state ?? "");
+  if (state === "active") return false;
+  if (state === "trialing") {
+    const periodEnd = Date.parse(String(row.current_period_end ?? ""));
+    return !Number.isFinite(periodEnd) || periodEnd <= now;
+  }
+  if (state === "past_due" || state === "grace_period") {
+    const graceUntil = Date.parse(String(row.grace_until ?? ""));
+    return !Number.isFinite(graceUntil) || graceUntil <= now;
+  }
+  return true;
+}
+
 export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasV2Schema: boolean;
   private readonly hasIdentitySchema: boolean;
@@ -699,6 +719,18 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   async createProposalAtomic(input: CreateProposalAtomicInput): Promise<CreateProposalAtomicResult> {
     return this.runInTx(() => {
       const pr = input.proposal;
+      if (this.hasBillingSchema) {
+        const subscription = this.db
+          .prepare(`SELECT state, read_only_enforced, grace_until, current_period_end
+                   FROM tenant_subscriptions WHERE tenant_id = ?`)
+          .get(pr.tenant_id) as Record<string, unknown> | undefined;
+        if (subscription && subscriptionBlocksNewWork(subscription, pr.created_at)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "This organization's subscription is read-only; new proposals are unavailable until billing is resolved."
+          );
+        }
+      }
       const existing = this.db
         .prepare(
           `SELECT request_fingerprint, proposal_id FROM idempotency_records
@@ -857,6 +889,22 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
     return this.runInTx(() => {
+      const requestsNewWork =
+        input.nextStatus === "APPROVED" ||
+        input.nextStatus === "UNDO_PENDING" ||
+        (input.nextStatus === "APPLYING" && input.reconciliationRequired !== true);
+      if (requestsNewWork && this.hasBillingSchema) {
+        const subscription = this.db
+          .prepare(`SELECT state, read_only_enforced, grace_until, current_period_end
+                   FROM tenant_subscriptions WHERE tenant_id = ?`)
+          .get(input.tenantId) as Record<string, unknown> | undefined;
+        if (subscription && subscriptionBlocksNewWork(subscription, input.updatedAt)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "This organization's subscription is read-only; new approvals, applies and undos are unavailable until billing is resolved."
+          );
+        }
+      }
       const sets: string[] = ["status = ?", "revision = revision + 1", "updated_at = ?"];
       const params: SQLInputValue[] = [input.nextStatus, input.updatedAt];
 
@@ -1220,17 +1268,28 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null> {
     const leaseToken = params.leaseToken ?? randomBytes(16).toString("base64url");
     return this.runInTx(() => {
+      let subscriptionBlocked = false;
+      if (this.hasBillingSchema) {
+        const subscription = this.db
+          .prepare(`SELECT state, read_only_enforced, grace_until, current_period_end
+                   FROM tenant_subscriptions WHERE tenant_id = ?`)
+          .get(params.tenantId) as Record<string, unknown> | undefined;
+        subscriptionBlocked = Boolean(
+          subscription && subscriptionBlocksNewWork(subscription, params.nowIso)
+        );
+      }
       const orderClause = this.hasV2Schema ? "o.priority DESC, o.created_at ASC" : "o.created_at ASC";
       const candidate = this.db
         .prepare(
           `SELECT o.* FROM outbox_events o
            JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.environment_id = ? AND o.delivery_state = 'pending' AND o.next_attempt_at <= ?
-             AND e.kill_switch_state = 0
-             AND (e.write_enabled = 1 OR o.task_type = 'PREVIEW')
+             AND (e.kill_switch_state = 0 OR o.task_type = 'RECONCILE')
+             AND (e.write_enabled = 1 OR o.task_type IN ('PREVIEW', 'RECONCILE'))
+             AND (? = 0 OR o.task_type = 'RECONCILE')
            ORDER BY ${orderClause} LIMIT 1`
         )
-        .get(params.tenantId, params.environmentId, params.nowIso) as Record<string, unknown> | undefined;
+        .get(params.tenantId, params.environmentId, params.nowIso, subscriptionBlocked ? 1 : 0) as Record<string, unknown> | undefined;
       if (!candidate) return null;
 
       const outboxId = String(candidate.id);
@@ -3884,7 +3943,11 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       switch(event.event_type){
         case "subscription.activated":
         case "payment.succeeded": state="active";grace=null;readOnly=false;break;
-        case "payment.failed": state="past_due";readOnly=false;break;
+        case "payment.failed":
+          state="past_due";
+          grace=event.grace_until??new Date(Date.parse(params.nowIso)+7*86400000).toISOString();
+          readOnly=false;
+          break;
         case "subscription.grace_started": state="grace_period";grace=event.grace_until??new Date(Date.parse(params.nowIso)+7*86400000).toISOString();readOnly=false;break;
         case "subscription.suspended":
         case "charge.disputed":
@@ -3906,8 +3969,17 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   async expireTenantSubscriptionGrace(tenantId:string,nowIso:string):Promise<DurableTenantSubscriptionRow|null>{
     if(!this.hasBillingSchema)return null;
     return this.runInTx(()=>{
-      const expired = this.db.prepare("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=1,updated_at=? WHERE tenant_id=? AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=?").run(nowIso,tenantId,nowIso);
-      if (Number(expired.changes) > 0) {
+      const expiredTrial = this.db.prepare(
+        "UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=1,updated_at=? WHERE tenant_id=? AND state='trialing' AND current_period_end<=?"
+      ).run(nowIso,tenantId,nowIso);
+      if (Number(expiredTrial.changes) > 0) {
+        const current = this.db.prepare("SELECT plan_code FROM tenant_subscriptions WHERE tenant_id=?").get(tenantId) as {plan_code:string};
+        this.appendAuditSync({id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.trial_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:current.plan_code,read_only_enforced:true},occurred_at:nowIso});
+      }
+      const expiredGrace = this.db.prepare(
+        "UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=1,updated_at=? WHERE tenant_id=? AND state IN ('grace_period','past_due') AND (grace_until IS NULL OR grace_until<=?)"
+      ).run(nowIso,tenantId,nowIso);
+      if (Number(expiredGrace.changes) > 0) {
         const current = this.db.prepare("SELECT plan_code FROM tenant_subscriptions WHERE tenant_id=?").get(tenantId) as {plan_code:string};
         this.appendAuditSync({id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.grace_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:current.plan_code,read_only_enforced:true},occurred_at:nowIso});
       }

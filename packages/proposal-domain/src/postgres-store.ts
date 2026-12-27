@@ -160,6 +160,26 @@ function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
   };
 }
 
+function subscriptionBlocksNewWork(
+  row: Record<string, unknown>,
+  nowIso: string
+): boolean {
+  if (Boolean(row.read_only_enforced)) return true;
+  const now = Date.parse(nowIso);
+  if (!Number.isFinite(now)) return true;
+  const state = String(row.state ?? "");
+  if (state === "active") return false;
+  if (state === "trialing") {
+    const periodEnd = Date.parse(String(row.current_period_end ?? ""));
+    return !Number.isFinite(periodEnd) || periodEnd <= now;
+  }
+  if (state === "past_due" || state === "grace_period") {
+    const graceUntil = Date.parse(String(row.grace_until ?? ""));
+    return !Number.isFinite(graceUntil) || graceUntil <= now;
+  }
+  return true;
+}
+
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   constructor(private readonly pool: Pool) {}
 
@@ -804,6 +824,20 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async createProposalAtomic(input: CreateProposalAtomicInput): Promise<CreateProposalAtomicResult> {
     const pr = input.proposal;
     return this.runInTenantTx(pr.tenant_id, async (client) => {
+      // Lock Order Tier 1: subscription row. Billing transitions take FOR UPDATE on this row.
+      const subscriptionResult = await client.query<Record<string, unknown>>(
+        `SELECT state, read_only_enforced, grace_until, current_period_end
+         FROM tenant_subscriptions WHERE tenant_id = $1 FOR SHARE`,
+        [pr.tenant_id]
+      );
+      const subscription = subscriptionResult.rows[0];
+      if (subscription && subscriptionBlocksNewWork(subscription, pr.created_at)) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          "This organization's subscription is read-only; new proposals are unavailable until billing is resolved."
+        );
+      }
+
       // Lock Order Tier 2: environments shared check
       await client.query(`SELECT id FROM environments WHERE tenant_id = $1 AND id = $2 FOR SHARE`, [
         pr.tenant_id,
@@ -972,6 +1006,25 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
     return this.runInTenantTx(input.tenantId, async (client) => {
+      const requestsNewWork =
+        input.nextStatus === "APPROVED" ||
+        input.nextStatus === "UNDO_PENDING" ||
+        (input.nextStatus === "APPLYING" && input.reconciliationRequired !== true);
+      if (requestsNewWork) {
+        const subscriptionResult = await client.query<Record<string, unknown>>(
+          `SELECT state, read_only_enforced, grace_until, current_period_end
+           FROM tenant_subscriptions WHERE tenant_id = $1 FOR SHARE`,
+          [input.tenantId]
+        );
+        const subscription = subscriptionResult.rows[0];
+        if (subscription && subscriptionBlocksNewWork(subscription, input.updatedAt)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "This organization's subscription is read-only; new approvals, applies and undos are unavailable until billing is resolved."
+          );
+        }
+      }
+
       const sets: string[] = ["status = $1", "revision = revision + 1", "updated_at = $2"];
       const params: unknown[] = [input.nextStatus, input.updatedAt];
 
@@ -1315,13 +1368,24 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null> {
     const leaseToken = params.leaseToken ?? randomBytes(16).toString("base64url");
     return this.runInTenantTx(params.tenantId, async (client) => {
+      // Lock Order Tier 1: subscription row. RECONCILE is read-only and remains available during suspension.
+      const subscriptionResult = await client.query<Record<string, unknown>>(
+        `SELECT state, read_only_enforced, grace_until, current_period_end
+         FROM tenant_subscriptions WHERE tenant_id = $1 FOR SHARE`,
+        [params.tenantId]
+      );
+      const subscription = subscriptionResult.rows[0];
+      const subscriptionBlocked = Boolean(
+        subscription && subscriptionBlocksNewWork(subscription, params.nowIso)
+      );
+
       // Lock Order Tier 2: environments shared lock (prevents concurrent kill-switch/shadow race)
       const envRes = await client.query<{ write_enabled: boolean; kill_switch_state: boolean }>(
         `SELECT write_enabled, kill_switch_state FROM environments WHERE tenant_id = $1 AND id = $2 FOR SHARE`,
         [params.tenantId, params.environmentId]
       );
       const env = envRes.rows[0];
-      if (!env || env.kill_switch_state) return null;
+      if (!env) return null;
 
       // Lock Order Tier 4: outbox_events SKIP LOCKED (queue claiming only, ADR-009)
       const claimRes = await client.query(
@@ -1330,7 +1394,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          WHERE id = (
            SELECT o.id FROM outbox_events o
            WHERE o.tenant_id = $4 AND o.environment_id = $5 AND o.delivery_state = 'pending' AND o.next_attempt_at <= $6
-             AND ($7::boolean = TRUE OR o.task_type = 'PREVIEW')
+             AND ($7::boolean = TRUE OR o.task_type IN ('PREVIEW', 'RECONCILE'))
+             AND ($8::boolean = FALSE OR o.task_type = 'RECONCILE')
+             AND ($9::boolean = FALSE OR o.task_type = 'RECONCILE')
            ORDER BY o.priority DESC, o.created_at ASC LIMIT 1
            FOR UPDATE OF o SKIP LOCKED
          )
@@ -1343,6 +1409,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           params.environmentId,
           params.nowIso,
           env.write_enabled,
+          subscriptionBlocked,
+          env.kill_switch_state,
         ]
       );
       const obRow = claimRes.rows[0];
@@ -3738,7 +3806,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       switch(event.event_type){
         case "subscription.activated":
         case "payment.succeeded": state="active";grace=null;readOnly=false;break;
-        case "payment.failed": state="past_due";readOnly=false;break;
+        case "payment.failed":
+          state="past_due";
+          grace=event.grace_until??new Date(Date.parse(params.nowIso)+7*86400000).toISOString();
+          readOnly=false;
+          break;
         case "subscription.grace_started": state="grace_period";grace=event.grace_until??new Date(Date.parse(params.nowIso)+7*86400000).toISOString();readOnly=false;break;
         case "subscription.suspended":
         case "charge.disputed":
@@ -3761,9 +3833,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async expireTenantSubscriptionGrace(tenantId:string,nowIso:string):Promise<DurableTenantSubscriptionRow|null>{
     return this.runInTenantTx(tenantId,async(client)=>{
-      const expired = await client.query("UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state='grace_period' AND grace_until IS NOT NULL AND grace_until<=$2 RETURNING plan_code",[tenantId,nowIso]);
-      if ((expired.rowCount ?? 0) > 0) {
-        await this.appendAudit(client,{id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.grace_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:expired.rows[0].plan_code,read_only_enforced:true},occurred_at:nowIso});
+      const expiredTrial = await client.query(
+        "UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state='trialing' AND current_period_end<=$2 RETURNING plan_code",
+        [tenantId, nowIso]
+      );
+      if ((expiredTrial.rowCount ?? 0) > 0) {
+        await this.appendAudit(client,{id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.trial_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:expiredTrial.rows[0].plan_code,read_only_enforced:true},occurred_at:nowIso});
+      }
+      const expiredGrace = await client.query(
+        "UPDATE tenant_subscriptions SET state='suspended',read_only_enforced=true,updated_at=$2 WHERE tenant_id=$1 AND state IN ('grace_period','past_due') AND (grace_until IS NULL OR grace_until<=$2) RETURNING plan_code",
+        [tenantId, nowIso]
+      );
+      if ((expiredGrace.rowCount ?? 0) > 0) {
+        await this.appendAudit(client,{id:randomUUID(),tenant_id:tenantId,aggregate_id:tenantId,event_type:"billing.grace_expired",actor_id:"billing:system",actor_role:"system",payload:{plan_code:expiredGrace.rows[0].plan_code,read_only_enforced:true},occurred_at:nowIso});
       }
       const result=await client.query("SELECT * FROM tenant_subscriptions WHERE tenant_id=$1",[tenantId]);
       return result.rows[0]?this.mapPgTenantSubscription(result.rows[0]):null;

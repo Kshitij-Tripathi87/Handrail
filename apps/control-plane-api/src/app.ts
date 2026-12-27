@@ -573,6 +573,25 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     return subscription;
   }
 
+  async function requireSubscriptionWorkEntitlement(tenantId: string) {
+    const subscription = await getDurableSubscription(tenantId);
+    const now = nowDate().getTime();
+    const state = subscription.state;
+    const entitled =
+      state === "active" ||
+      (state === "trialing" && Date.parse(subscription.current_period_end) > now) ||
+      ((state === "past_due" || state === "grace_period") &&
+        subscription.grace_until !== null &&
+        Date.parse(subscription.grace_until) > now);
+    if (!entitled || subscription.read_only_enforced) {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        "This organization's subscription is read-only. New proposals, approvals, applies and undos are paused; existing receipts and reconciliation remain available."
+      );
+    }
+    return subscription;
+  }
+
   async function getMonthlySeatQuote(tenantId: string, planCode: string, seatPriceMinor: number | null, currency: string) {
     if (!opts.store.countBillableSeats) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Billable seat counting is unavailable");
@@ -937,6 +956,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/v1/change-proposals", async (req, reply) => {
     const agent = await requireAgent(req, "propose");
+    await requireSubscriptionWorkEntitlement(agent.tenantId);
     const idempotencyKey = req.headers["idempotency-key"];
     if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length === 0) {
       throw new HandrailError("INVALID_REQUEST", "Idempotency-Key header is required");
@@ -1007,6 +1027,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/v1/change-proposals/:id/apply", async (req, reply) => {
     const agent = await requireAgent(req, "apply");
+    await requireSubscriptionWorkEntitlement(agent.tenantId);
     const { id } = req.params as { id: string };
     const res = await opts.service.requestApply(agent, id);
     wakeupHub.notify(agent.tenantId, agent.environmentId);
@@ -1032,6 +1053,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireWriteAuthority: true });
+      await requireSubscriptionWorkEntitlement(human.tenantId);
       const { id } = req.params as { id: string };
       const res = await opts.service.approveProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_approved_total");
@@ -1064,6 +1086,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const human = await requireHuman(req, { requireWriteAuthority: true });
+      await requireSubscriptionWorkEntitlement(human.tenantId);
       const { id } = req.params as { id: string };
       const res = await opts.service.requestUndo(human, id, req.body);
       telemetry.inc("handrail_undo_requested_total");
@@ -1088,6 +1111,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   // ---------------------------------------------------------------------------
   app.post("/v1/agent-runs", async (req, reply) => {
     const agent = await requireAgent(req, "propose");
+    await requireSubscriptionWorkEntitlement(agent.tenantId);
     const run = await opts.service.createAgentRun(agent, req.body);
     return reply.code(201).send({ run });
   });
@@ -1863,6 +1887,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/edge/v1/work/claim", async (req, reply) => {
     const edge = await requireEdge(req);
+    await getDurableSubscription(edge.tenantId);
     const body = (req.body ?? {}) as { lease_ttl_ms?: number; wait_ms?: number };
     const waitMs = Math.min(25_000, Math.max(0, Number(body.wait_ms ?? 0) || 0));
     const deadline = performance.now() + waitMs;

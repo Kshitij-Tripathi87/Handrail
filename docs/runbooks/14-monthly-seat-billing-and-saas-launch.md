@@ -82,6 +82,17 @@ The PostgreSQL store uses the existing tenant transaction context and FORCE RLS 
 
 Subscription state never creates RBAC roles, grants target access, or enables Gate G7. `target_writes_authorized` remains false.
 
+## Subscription entitlement enforcement
+
+The Control Plane and both durable stores enforce the subscription state as a veto on new work:
+- Active subscriptions and unexpired trial subscriptions can create proposals and new agent runs.
+- A verified payment failure enters `past_due` with a seven-day default grace period (provider-supplied grace is honored).
+- During an unexpired `past_due` / `grace_period`, existing contractual access continues. When grace expires, the store transitions the tenant to suspended/read-only and appends a billing audit event.
+- Expired trials, suspended subscriptions, cancelled subscriptions and unknown states fail closed for new proposals, approvals, apply and undo scheduling.
+- Proposal creation, approval/apply/undo transitions and Edge queue claiming repeat the decision inside the tenant database transaction. PostgreSQL takes the subscription row `FOR SHARE` as Lock Order Tier 1 before environment/outbox locks. SQLite checks inside `BEGIN IMMEDIATE`.
+- Billing suspension and the environment kill switch do not block `RECONCILE` queue claims. Reconciliation is read-only evidence gathering required to resolve an uncertain target commit. No new APPLY/UNDO task can be leased while suspended.
+- Organization reads, audit, receipts, rejection/cancellation, billing management, webhook handling and reconciliation remain available while work is paused.
+
 ## Payment provider is not yet live
 
 The current `MockBillingProvider` is for tests/local qualification only. A live payment provider adapter, merchant account, checkout/customer portal, invoice issuance, tax treatment, proration policy, dunning communications, and settlement/reconciliation have not been activated by this work.
