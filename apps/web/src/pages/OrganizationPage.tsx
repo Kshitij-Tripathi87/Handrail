@@ -529,7 +529,7 @@ export function OrganizationPage({
             <div className="text-slate-500">Commercial scope</div>
             <div className="font-semibold text-slate-900 mt-1">Zero write authority</div>
             <div className="text-slate-500 mt-0.5">
-              Payment checkout &amp; monthly seat-day invoicing deferred. Read-only fallback:{" "}
+              Provider-backed checkout is implemented when billing credentials are configured; monthly seat-day proration and automated tax invoicing remain deferred. Read-only fallback:{" "}
               {subInfo?.subscription.read_only_enforced ? "ENFORCED" : "Inactive"}
             </div>
           </div>
