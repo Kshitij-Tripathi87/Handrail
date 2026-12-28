@@ -7,6 +7,7 @@ import {
   ConsoleApiError,
   type DemoStatusInfo,
   type EdgeCredentialInfo,
+  type EdgeGatewayInfo,
   type EnvironmentInfo,
   type ProposalSummary,
   type SessionInfo,
@@ -31,6 +32,7 @@ export function OverviewPage({
 }) {
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
+  const [edgeGateways, setEdgeGateways] = useState<EdgeGatewayInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
   const [health, setHealth] = useState<string>("checking");
   const [loading, setLoading] = useState(true);
@@ -67,6 +69,7 @@ export function OverviewPage({
       setProposals(Array.isArray(pRes?.proposals) ? pRes.proposals : []);
       setEnvs(Array.isArray(eRes?.environments) ? eRes.environments : []);
       if (edgeRes.ok) {
+        setEdgeGateways(Array.isArray(edgeRes.value?.gateways) ? edgeRes.value.gateways : []);
         setEdgeCreds(Array.isArray(edgeRes.value?.credentials) ? edgeRes.value.credentials : []);
         setHasEdgeInventory(true);
         setEdgeInventoryError(false);
@@ -329,7 +332,7 @@ export function OverviewPage({
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {envs.map((env) => {
-              const envEdges = env.edges ?? [];
+              const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
               const healthyCount = envEdges.filter((gw) => {
                 const cred = edgeCreds.find((c) => c.edge_id === gw.id);
                 return assessEdgeConnection({
