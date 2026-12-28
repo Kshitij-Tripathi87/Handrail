@@ -26,6 +26,7 @@ export function SignInPage({
 }) {
   const navigate = useNavigate();
   const [authConfig, setAuthConfig] = useState<AuthConfigInfo | null>(null);
+  const [authConfigError, setAuthConfigError] = useState<string | null>(null);
   const [tenantId, setTenantId] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -39,10 +40,16 @@ export function SignInPage({
     void consoleApi
       .authConfig()
       .then((config) => {
-        if (active) setAuthConfig(config);
+        if (active) {
+          setAuthConfig(config);
+          setAuthConfigError(null);
+        }
       })
       .catch(() => {
-        if (active) setAuthConfig(null);
+        if (active) {
+          setAuthConfig(null);
+          setAuthConfigError("Handrail could not reach the authentication service. Refresh the page or contact your administrator.");
+        }
       });
     return () => {
       active = false;
@@ -167,6 +174,11 @@ export function SignInPage({
                   {error}
                 </div>
               )}
+              {authConfigError && (
+                <div role="alert" className="mb-5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-sm text-amber-900">
+                  {authConfigError}
+                </div>
+              )}
 
               {authConfig?.oidc_enabled ? (
                 <a
@@ -181,7 +193,7 @@ export function SignInPage({
                 <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
                   Single Sign-On is not configured for this environment.
                 </div>
-              ) : (
+              ) : authConfigError ? null : (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
                   Checking available sign-in methods…
                 </div>
