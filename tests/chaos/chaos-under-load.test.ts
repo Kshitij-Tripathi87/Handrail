@@ -4,10 +4,6 @@ import { buildControlPlaneApp } from "@handrail/control-plane-api";
 import { createSqliteAdapter } from "@handrail/db-adapters";
 import { EdgeGateway, EdgeLocalStore } from "@handrail/edge-gateway-core";
 import { verifyEventChain } from "@handrail/evidence";
-import {
-  ModelGatewayRouter,
-  type ModelProviderAdapter,
-} from "@handrail/provider-adapters";
 import { verifyOfflineBundle } from "@handrail/verify";
 import { WorkersRuntime } from "@handrail/workers";
 import { createFullPilotHarness, createInjectEdgeClient, type FullPilotHarness } from "../support/integration-harness.js";
@@ -305,42 +301,7 @@ describe("Chaos & Failure-Injection Under Load (10 Boundary Faults — UG3, UG4,
     ).toBe(true);
   });
 
-  it("Chaos 9 & 10: Model outage fails closed without privacy downgrade; Tenant A quota exhaustion never starves Tenant B", async () => {
-    // Chaos 9: Local model outage for restricted_pii fails closed, never falls back to cloud
-    const deadLocal: ModelProviderAdapter = {
-      provider: "ollama",
-      model: "qwen2.5:14b",
-      async proposeIntent() {
-        return {
-          status: "REFUSED",
-          provider: "ollama",
-          model: "qwen2.5:14b",
-          code: "PROVIDER_ERROR",
-          reason: "Local GPU OOM",
-        };
-      },
-    };
-    const cloud: ModelProviderAdapter = {
-      provider: "openai",
-      model: "gpt-4.1-mini",
-      async proposeIntent() {
-        throw new Error("MUST NOT BE CALLED FOR restricted_pii");
-      },
-    };
-    const router = new ModelGatewayRouter({
-      routes: [
-        { adapter: deadLocal, priority: 1 },
-        { adapter: cloud, priority: 2 },
-      ],
-    });
-    const modelOut = await router.invoke({
-      tenantId: "t-chaos",
-      policy: { taskClass: "proposal_generation", dataClassification: "restricted_pii" },
-      prompt: { userPrompt: "Upgrade cus_101", environment: "staging", allowedActions: [] },
-    });
-    expect(modelOut.result.status).toBe("REFUSED");
-    expect(modelOut.attemptedRoutes).toEqual(["ollama:qwen2.5:14b"]);
-
+  it("Chaos 10: Tenant A quota exhaustion never starves Tenant B", async () => {
     // Chaos 10: Tenant A hits strict inflight quota -> 429, while Tenant B continues unimpeded!
     const h = await createFullPilotHarness("chaos-10");
     harnesses.push(h);

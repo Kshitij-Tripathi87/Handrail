@@ -1,0 +1,363 @@
+import type { FastifyInstance } from "fastify";
+import {
+  HandrailError,
+  HUMAN_ROLE_PRIORITY,
+  SwitchActiveOrganizationRequestSchema,
+} from "@handrail/contracts";
+import { renderInvitationEmail } from "@handrail/notifications";
+import { hasAuthenticatedHumanRole, type AuthenticatedHuman } from "@handrail/proposal-domain";
+import type { ControlPlaneRouteContext, HumanSession } from "./context.js";
+
+export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
+  const { opts, clockNow, requireHuman, requireFederatedIdentity } = ctx;
+
+  // ---------------------------------------------------------------------------
+  // Hosted Identity Discovery, Organization Provisioning, Lifecycle, Invitations & Roles
+  // (Master Implementation Plan §§4, 5, 6, 16)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/identity/organizations", async (req) => {
+    const identity = await requireFederatedIdentity(req);
+    const organizations = identity.identityId
+      ? await opts.service.listIdentityOrganizations(identity.identityId)
+      : [];
+    return {
+      identity_id: identity.identityId,
+      active_tenant_id: req.cpSession.tenantId ?? null,
+      organizations,
+    };
+  });
+
+  app.post(
+    "/v1/organizations",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      if (process.env.NODE_ENV === "production") {
+        const maxMfaAgeMs = (opts.oidc?.maxMfaAgeSeconds ?? 900) * 1000;
+        const nowMs = clockNow();
+        const freshMfa = Boolean(
+          !req.cpSession.syntheticDemoMfa &&
+          identity.mfaVerifiedViaIdp &&
+          Number.isSafeInteger(identity.mfaVerifiedAtMs) &&
+          (identity.mfaVerifiedAtMs ?? Number.MAX_SAFE_INTEGER) <= nowMs + 60_000 &&
+          nowMs - (identity.mfaVerifiedAtMs ?? 0) <= maxMfaAgeMs
+        );
+        if (!opts.oidc?.allowOrganizationAdministration || !freshMfa) {
+          throw new HandrailError(
+            "FORBIDDEN",
+            "Creating an organization requires enabled organization administration and fresh IdP MFA"
+          );
+        }
+      }
+      const created = await opts.service.provisionOrganization(
+        {
+          identityId: identity.identityId,
+          subject: identity.subject,
+          mfaVerified: identity.mfaVerifiedViaIdp,
+        },
+        req.body
+      );
+
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: created.membership.user_id,
+        tenantId: created.profile.tenant_id,
+        identityId: identity.identityId ?? req.cpSession.identityId,
+        issuer: identity.issuer ?? req.cpSession.issuer,
+        role: "org_owner",
+        roles: ["org_owner"],
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+
+      return reply.code(201).send({
+        organization: created.profile,
+        membership: created.membership,
+        default_environment: created.environment,
+      });
+    }
+  );
+
+  app.post(
+    "/v1/identity/active-organization",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      const parsed = SwitchActiveOrganizationRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Valid tenant_id UUID is required");
+      }
+      if (!identity.identityId || !opts.store.getActiveFederatedIdentityMembership) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Membership storage is unavailable");
+      }
+      const nowMs = clockNow();
+      const membership = await opts.store.getActiveFederatedIdentityMembership(
+        parsed.data.tenant_id,
+        identity.identityId,
+        new Date(nowMs).toISOString()
+      );
+      if (!membership || membership.roles.length === 0) {
+        throw new HandrailError("NOT_FOUND", "Organization membership not found or inactive");
+      }
+
+      const previousTenantId = req.cpSession.tenantId;
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => membership.roles.includes(r)) ?? "auditor";
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: membership.user.id,
+        tenantId: parsed.data.tenant_id,
+        identityId: identity.identityId,
+        issuer: identity.issuer ?? req.cpSession.issuer,
+        role: primaryRole,
+        roles: membership.roles,
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+
+      const switchedHuman: AuthenticatedHuman = {
+        id: membership.user.id,
+        tenantId: parsed.data.tenant_id,
+        role: primaryRole,
+        roles: membership.roles,
+        mfaVerified: identity.mfaVerifiedViaIdp,
+      };
+      await opts.service.recordOrganizationSwitch(switchedHuman, previousTenantId);
+
+      return {
+        active_tenant_id: parsed.data.tenant_id,
+        user_id: membership.user.id,
+        role: primaryRole,
+        roles: membership.roles,
+      };
+    }
+  );
+
+  app.post(
+    "/v1/invitations/accept",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      if (!identity.identityId) {
+        throw new HandrailError("FORBIDDEN", "An authenticated federated identity is required to accept invitations");
+      }
+      const res = await opts.service.acceptInvitation(
+        {
+          identityId: identity.identityId,
+          subject: identity.subject,
+          verifiedEmail: identity.verifiedEmail,
+        },
+        req.body
+      );
+
+      // Bind the newly accepted organization into the signed session immediately.
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => res.membership.roles.includes(r)) ?? "auditor";
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: res.membership.user_id,
+        tenantId: res.membership.tenant_id,
+        identityId: identity.identityId,
+        issuer: identity.issuer ?? req.cpSession.issuer,
+        role: primaryRole,
+        roles: res.membership.roles,
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+      return res;
+    }
+  );
+
+  app.get("/v1/organizations/:id", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const organization = await opts.service.getOrganization(human, id);
+    return { organization };
+  });
+
+  app.patch(
+    "/v1/organizations/:id",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const organization = await opts.service.updateOrganization(human, id, req.body);
+      return { organization };
+    }
+  );
+
+  app.post(
+    "/v1/organizations/:id/lifecycle",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      return opts.service.transitionOrganizationLifecycle(human, id, req.body);
+    }
+  );
+
+  app.get("/v1/organizations/:id/members", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const limit = q.limit ? Number.parseInt(q.limit, 10) : undefined;
+    return opts.service.listMembers(human, id, q.cursor, Number.isFinite(limit) ? limit : undefined);
+  });
+
+  app.patch(
+    "/v1/organizations/:id/members/:memberId",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      return opts.service.updateMemberStatus(human, id, memberId, req.body);
+    }
+  );
+
+  app.delete(
+    "/v1/organizations/:id/members/:memberId",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      const body = (req.body ?? {}) as { reason?: string };
+      return opts.service.updateMemberStatus(human, id, memberId, {
+        status: "revoked",
+        reason: body.reason || "Membership revoked by administrator",
+      });
+    }
+  );
+
+  app.get("/v1/organizations/:id/members/:memberId/roles", async (req) => {
+    const human = await requireHuman(req);
+    const { id, memberId } = req.params as { id: string; memberId: string };
+    return opts.service.listMemberRoles(human, id, memberId);
+  });
+
+  app.put(
+    "/v1/organizations/:id/members/:memberId/roles",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId } = req.params as { id: string; memberId: string };
+      return opts.service.setMemberRoles(human, id, memberId, req.body);
+    }
+  );
+
+  app.delete(
+    "/v1/organizations/:id/members/:memberId/roles/:role",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, memberId, role } = req.params as { id: string; memberId: string; role: string };
+      return opts.service.revokeMemberRole(human, id, memberId, role, req.body);
+    }
+  );
+
+  app.post(
+    "/v1/organizations/:id/invitations",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.createInvitation(human, id, req.body);
+      let queued = false;
+      if (opts.notificationQueue && opts.invitationAcceptBaseUrl) {
+        const org = await opts.service.getOrganization(human, id);
+        const msg = renderInvitationEmail(
+          {
+            invitationId: res.invitation.id,
+            organizationName: org.name,
+            recipientEmail: res.invitation.email_normalized,
+            roles: res.invitation.roles,
+            acceptBaseUrl: opts.invitationAcceptBaseUrl,
+            rawToken: res.delivery_token,
+            expiresAtIso: res.invitation.expires_at,
+          },
+          { allowHttpLoopback: process.env.NODE_ENV !== "production" }
+        );
+        opts.notificationQueue.enqueueInvitation({ tenantId: human.tenantId, message: msg });
+        queued = true;
+      }
+      // Security hardening: in production with an encrypted notification queue configured,
+      // never echo the raw one-time invitation token in the HTTP response body.
+      if (process.env.NODE_ENV === "production" && queued) {
+        return reply.code(201).send({
+          invitation: res.invitation,
+          delivery_queued: true,
+          notice: "Invitation queued for encrypted delivery. Raw token is not returned in production API responses.",
+        });
+      }
+      return reply.code(201).send({ ...res, delivery_queued: queued });
+    }
+  );
+
+  app.get("/v1/organizations/:id/notifications", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    await opts.service.getOrganization(human, id);
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
+      throw new HandrailError("FORBIDDEN", "Insufficient role to view notification delivery records");
+    }
+    const envelopes = opts.notificationQueue ? opts.notificationQueue.listEnvelopes(human.tenantId) : [];
+    return {
+      notifications: envelopes.map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        status: e.status,
+        key_id: e.kid,
+        created_at: e.createdAt,
+        expires_at: e.expiresAt,
+        delivered_at: e.deliveredAt,
+        attempts: e.attempts,
+      })),
+    };
+  });
+
+  app.get("/v1/organizations/:id/invitations", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const limit = q.limit ? Number.parseInt(q.limit, 10) : undefined;
+    return opts.service.listInvitations(human, id, q.cursor, Number.isFinite(limit) ? limit : undefined);
+  });
+
+  app.post(
+    "/v1/organizations/:id/invitations/:inviteId/revoke",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id, inviteId } = req.params as { id: string; inviteId: string };
+      return opts.service.revokeInvitation(human, id, inviteId, req.body);
+    }
+  );
+
+  app.get("/v1/organizations/:id/audit", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    const cursor = q.cursor !== undefined ? Number.parseInt(q.cursor, 10) : undefined;
+    const limit = q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined;
+    if ((cursor !== undefined && !Number.isFinite(cursor)) || (limit !== undefined && !Number.isFinite(limit))) {
+      throw new HandrailError("INVALID_REQUEST", "cursor and limit must be integers");
+    }
+    return opts.service.listOrganizationAudit(human, id, cursor, limit);
+  });
+
+}

@@ -26,7 +26,7 @@ A new organization administrator signs in via OIDC, creates or selects an organi
 3. **Actions & Evidence** (`/actions`, `/evidence`): inspect the policy decision, human-readable redacted diff, 5-stage lifecycle trace, and download a portable SHA-256 evidence bundle for offline verification (`@handrail/verify`).
 4. **Organization & Usage** (`/organization`, `/billing`): invite separate reviewers, policy/security administrators, and read-only auditors, and view current active human seat counts and monthly proposal usage (commercial checkout and seat-day invoicing are deferred; commercial plans never authorize target writes).
 
-## Synthetic demo
+## Synthetic Demo
 
 After building, run `pnpm demo:live` and open [Settings](http://127.0.0.1:4173/settings). Sign in with OIDC as the synthetic reviewer. In **Overview**, prepare a stale version or a lost acknowledgement. Approve the resulting proposal in **Approvals**, then open **Actions → Events** to inspect the decision and execution timeline. The stale case should end in **Stale**. The lost acknowledgement case should record reconciliation followed by **Applied** with verified readback.
 
@@ -44,28 +44,23 @@ Run `pnpm demo:live --smoke-exit` to check that a stale attempt produces zero ta
 
 | Path | Responsibility |
 | --- | --- |
-| `apps/control-plane-api/` | Fastify Control Plane REST API (`/v1/*`, `/auth/oidc/*`, `/edge/v1/*`), zero target DB access, session-bound CSRF, strict production startup |
+| `apps/control-plane-api/` | Fastify Control Plane REST API (`src/app.ts`, modular `src/routes/*.ts`, `src/oidc.ts`), zero target DB access, session-bound CSRF, strict production startup |
 | `apps/edge-gateway/` | Outbound-only customer Edge Gateway runtime (`HANDRAIL_EDGE_SHADOW_ONLY=true` in production) |
 | `apps/workers/` | Standalone Control Plane background worker runtime (advisory leader locks, lease sweeper, evidence chain verifier) |
-| `apps/web/` | Modular React 18 / Vite 5 / Tailwind operator & organization console (`src/pages/`, `src/components/`, `src/lib/rbac.ts`) |
-| `apps/reference-agent/` | Deterministic checkpointed workflow runner (`SQLite` checkpointer, bounded step/token/cost limits) |
-| `packages/contracts/` | Canonical 12-state proposal lifecycle, strict Zod schemas, `canonicalizeJson`, and OpenAPI 3.1 contract (`openapi/control-plane.v1.yaml`) |
+| `apps/web/` | React 18 / Vite 5 / Tailwind SaaS console (`src/pages/`, `src/components/`, `src/components/organization/`, `src/lib/`) |
+| `packages/contracts/` | Canonical proposal lifecycle, strict Zod schemas, `canonicalizeJson`, and OpenAPI 3.1 contract (`openapi/control-plane.v1.yaml`) |
 | `packages/action-contracts/` | Typed Action Registry (`customer.set_support_tier@1`), Ed25519 envelope signing & verification |
-| `packages/policy/` | Pure deterministic policy evaluator (`ALLOW`, `REQUIRE_APPROVAL`, `DENY`, `NO_OP`) and field redaction |
+| `packages/policy/` | Pure deterministic v2 policy evaluator (`ALLOW`, `REQUIRE_APPROVAL`, `DENY`, `NO_OP`) and field redaction |
 | `packages/db-adapters/` | Parameterized PostgreSQL 16, MySQL 8.4, and SQLite target adapters + read-only PostgreSQL role verifier |
 | `packages/edge-gateway/` | Edge assignment verifier, immutable policy bundle watermark, AES-256-GCM preimage store, local outbox |
 | `packages/proposal-domain/` | Proposal domain service, atomic PostgreSQL/SQLite stores, organization lifecycle, invitations, `hr_ag_*` / `hr_edg_*` tokens |
 | `packages/mcp-server/` | 5-tool MCP server (stdio + OAuth 2.1 RFC 8707 Streamable HTTP) |
-| `packages/provider-adapters/` | Untrusted model output normalizers, tool-call firewall, and scrubbed replay cassettes |
 | `packages/billing/`, `packages/billing-contracts/` | Metering ledger, atomic quota reservations, subscription state machine (commercial state never grants execution authority) |
 | `packages/notifications/` | AES-256-GCM encrypted invitation queue and HTTPS SSRF-guarded email relay provider |
-| `packages/evidence/`, `packages/verify/`, `packages/observability/` | Hash-chained audit receipts, standalone air-gapped offline verifier (`@handrail/verify`), Prometheus & OTLP telemetry |
-| `packages/sdk/`, `packages/sdk-python/` | TypeScript and Python (`handrail-py`) client SDKs |
-| `db/` | Control Plane PostgreSQL migrations (`002..007`), SQLite schema, and synthetic target database schemas/seeds |
+| `packages/evidence/`, `packages/verify/`, `packages/observability/` | Hash-chained audit receipts, standalone air-gapped zero-dep offline verifier (`@handrail/verify`), Prometheus & OTLP telemetry |
+| `packages/sdk/`, `packages/sdk-python/` | TypeScript (`@handrail/sdk`) and Python (`handrail-sdk`) client SDKs |
+| `examples/demo-agent/` | Scripted deterministic TypeScript demo client example |
+| `db/` | Control Plane PostgreSQL migrations (`002..007`, baseline `001` retired in v2 cutover), MySQL schema, SQLite schemas, and synthetic target fixtures |
 | `deploy/` | Hardened Node 24 Dockerfiles, split Compose manifests (`local-demo`, `pilot-control-plane`, `pilot-edge`), Kubernetes Helm chart, and runtime SQL role templates |
-| `scripts/` | Pilot read-only verifier, PostgreSQL backup/restore rehearsal, black-box probe, and local synthetic demo runner |
-| `tests/` | Schema parity, multi-engine adapter contracts, integration, security boundaries, PG16 FORCE RLS/concurrency, chaos, fuzz, red-team, evals (`tests/fixtures/`), and Playwright OIDC E2E |
-
-## Documentation (Archived on GitHub)
-
-Design specifications, ADRs, threat models, compliance packs, and operational runbooks are kept out of the product folder and archived on GitHub in `main` and the [`docs/master-spec-and-day1-baseline`](https://github.com/Kshitij-Tripathi87/Handrail/tree/docs/master-spec-and-day1-baseline/docs) branch.
+| `scripts/` | Pilot read-only verifier, PostgreSQL backup/restore rehearsal, and independent black-box probe runner |
+| `tests/` | Schema parity, multi-engine adapter contracts, integration, security boundaries, PG16 FORCE RLS/concurrency, chaos, fuzz, pilot shadow, load, and Playwright OIDC E2E |

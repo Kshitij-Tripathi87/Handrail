@@ -1,0 +1,182 @@
+import type { FastifyInstance } from "fastify";
+import { HandrailError, ProposalState } from "@handrail/contracts";
+import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
+import type { ControlPlaneRouteContext } from "./context.js";
+
+export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
+  const { opts, telemetry, wakeupHub, clockNow, requireAgent, requireHuman, requireCsrf, recordUsageEventSafe } = ctx;
+
+  // ---------------------------------------------------------------------------
+  // Northbound Change Proposals API (Handbook §7.3)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/allowed-actions", async (req) => {
+    const agent = await requireAgent(req, "read");
+    const q = req.query as { environment?: string };
+    if (!q.environment) {
+      throw new HandrailError("INVALID_REQUEST", "environment query parameter is required");
+    }
+    const actions = await opts.service.listAllowedActions(agent, q.environment);
+    return { actions };
+  });
+
+  app.post("/v1/change-proposals", async (req, reply) => {
+    const agent = await requireAgent(req, "propose");
+    const idempotencyKey = req.headers["idempotency-key"];
+    if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length === 0) {
+      throw new HandrailError("INVALID_REQUEST", "Idempotency-Key header is required");
+    }
+    const res = await opts.service.createChangeProposal(agent, idempotencyKey, req.body);
+    if (!res.duplicate) {
+      telemetry.inc("handrail_proposals_submitted_total");
+      wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
+      await recordUsageEventSafe({
+        tenantId: res.proposal.tenant_id,
+        idempotencyKey: `proposal:${res.proposal.id}`,
+        eventType: "proposal.submitted",
+        eventTime: res.proposal.created_at,
+        source: "control-plane-api",
+        dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
+      });
+    }
+    return reply.code(res.duplicate ? 200 : 202).send({
+      proposal_id: res.proposal.id,
+      status: res.proposal.status,
+      request_digest: res.proposal.request_digest,
+      duplicate: res.duplicate,
+    });
+  });
+
+  app.get("/v1/change-proposals", async (req) => {
+    const human = await requireHuman(req);
+    const q = req.query as { status?: string };
+    let status: ProposalState | undefined;
+    if (q.status) {
+      const parsedStatus = ProposalState.safeParse(q.status);
+      if (!parsedStatus.success) {
+        throw new HandrailError("INVALID_REQUEST", `Invalid proposal status filter '${q.status}'`);
+      }
+      status = parsedStatus.data;
+    }
+    const proposals = await opts.service.listProposals(human.tenantId, status);
+    return { proposals };
+  });
+
+  app.get("/v1/change-proposals/:id", async (req) => {
+    const { id } = req.params as { id: string };
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "read");
+      return opts.service.getProposalDetails(agent.tenantId, id, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+    }
+    const human = await requireHuman(req);
+    return opts.service.getProposalDetails(human.tenantId, id);
+  });
+
+  app.get("/v1/change-proposals/:id/events", async (req) => {
+    const { id } = req.params as { id: string };
+    const q = req.query as { cursor?: string; limit?: string };
+    let tenantId: string;
+    let agentScope: { agentId: string; environmentId: string } | undefined;
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "read");
+      tenantId = agent.tenantId;
+      agentScope = { agentId: agent.id, environmentId: agent.environmentId };
+    } else {
+      const human = await requireHuman(req);
+      tenantId = human.tenantId;
+    }
+    if (q.cursor !== undefined || q.limit !== undefined) {
+      const cursor = q.cursor !== undefined ? Number.parseInt(q.cursor, 10) : undefined;
+      const limit = q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined;
+      if ((cursor !== undefined && !Number.isFinite(cursor)) || (limit !== undefined && !Number.isFinite(limit))) {
+        throw new HandrailError("INVALID_REQUEST", "cursor and limit must be integers");
+      }
+      return opts.service.getProposalEventsPage(tenantId, id, cursor, limit, agentScope);
+    }
+    return opts.service.getProposalEvents(tenantId, id, agentScope);
+  });
+
+  app.post("/v1/change-proposals/:id/apply", async (req, reply) => {
+    const agent = await requireAgent(req, "apply");
+    const { id } = req.params as { id: string };
+    const res = await opts.service.requestApply(agent, id);
+    wakeupHub.notify(agent.tenantId, agent.environmentId);
+    return reply.code(202).send(res);
+  });
+
+  app.post("/v1/change-proposals/:id/cancel", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (req.headers.authorization?.startsWith("Bearer ")) {
+      const agent = await requireAgent(req, "propose");
+      return opts.service.cancelProposal(
+        { tenantId: agent.tenantId, id: agent.id, role: "agent", environmentId: agent.environmentId },
+        id
+      );
+    }
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can cancel proposals as an administrator");
+    }
+    return opts.service.cancelProposal({ tenantId: human.tenantId, id: human.id, role: "security_admin" }, id);
+  });
+
+  app.post(
+    "/v1/change-proposals/:id/approve",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.approveProposal(human, id, req.body);
+      telemetry.inc("handrail_proposals_approved_total");
+      await recordUsageEventSafe({
+        tenantId: human.tenantId,
+        idempotencyKey: `approval:${res.artifact_id}`,
+        eventType: "approval.task_created",
+        eventTime: new Date(clockNow()).toISOString(),
+        source: "control-plane-api",
+        dimensions: { proposal_id: id },
+      });
+      return res;
+    }
+  );
+
+  app.post(
+    "/v1/change-proposals/:id/reject",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.rejectProposal(human, id, req.body);
+      telemetry.inc("handrail_proposals_rejected_total");
+      return res;
+    }
+  );
+
+  app.post(
+    "/v1/change-proposals/:id/undo",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireWriteAuthority: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.requestUndo(human, id, req.body);
+      telemetry.inc("handrail_undo_requested_total");
+      const detail = await opts.service.getProposalDetails(human.tenantId, id);
+      wakeupHub.notify(human.tenantId, detail.proposal.environment_id);
+      return reply.code(202).send(res);
+    }
+  );
+
+  app.post(
+    "/v1/change-proposals/:id/reconcile",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      return opts.service.reconcileProposal(human, id, req.body);
+    }
+  );
+
+}

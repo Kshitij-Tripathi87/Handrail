@@ -13,7 +13,7 @@ import {
 import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
-import { ExecutionInspector } from "../ExecutionInspector";
+import { ExecutionInspector } from "../components/ExecutionInspector";
 import { canReviewProposals, isReadOnlyObserver } from "../lib/rbac";
 
 export function ApprovalsPage({
