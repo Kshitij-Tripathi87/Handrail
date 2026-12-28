@@ -123,10 +123,43 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.get("/v1/audit/exports", async (req, reply) => {
     const human = await requireHuman(req);
-    const q = req.query as { format?: string };
+    const q = req.query as { format?: string; forensic?: string };
     const fmt = q.format === "csv" ? "csv" : "jsonl";
+    const forensicRequested = q.forensic === "true" || q.forensic === "1";
     const exported = await opts.service.exportAudit(human, fmt);
+    if (!exported.chain_verified && !forensicRequested) {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        "Audit export blocked: persisted event hash chain failed integrity verification. Re-request with ?forensic=true to retrieve an explicit invalid forensic bundle.",
+        { broken_aggregates: exported.broken_aggregates }
+      );
+    }
+    reply
+      .header("x-handrail-chain-verified", String(exported.chain_verified))
+      .header("x-handrail-broken-aggregates", String(exported.broken_aggregates.length))
+      .header("x-handrail-export-sha256", exported.export_sha256)
+      .header("x-handrail-evidence-protocols", exported.protocols.join(",") || "none")
+      .header("x-handrail-checkpoint-status", "not_anchored");
+    if (!exported.chain_verified && forensicRequested) {
+      reply.header("x-handrail-forensic-export", "true");
+      return reply.type("application/json").send({
+        integrity_status: "INVALID_FORENSIC_ONLY",
+        chain_verified: false,
+        broken_aggregates: exported.broken_aggregates,
+        chain_summary: exported.chainSummary,
+        protocols: exported.protocols,
+        checkpoint_status: "not_anchored",
+        export_sha256: exported.export_sha256,
+        limitations: exported.limitations,
+        events: exported.events,
+      });
+    }
     return reply.type(exported.contentType).send(exported.body);
+  });
+
+  app.get("/v1/evidence/keys", async (req) => {
+    const human = await requireHuman(req);
+    return opts.service.listEvidenceKeyHistory(human);
   });
 
   app.get("/v1/agents", async (req) => {

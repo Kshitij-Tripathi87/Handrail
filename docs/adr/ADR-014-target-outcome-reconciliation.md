@@ -153,7 +153,7 @@ For UNDO and reconciliation, the Edge checks the undo receipt before the apply r
 
 ## 8. Ratification checklist
 
-- [ ] Control Plane owner reviews the operator-attestation boundary in `2.6.
+- [ ] Control Plane owner reviews the operator-attestation boundary in 2.6.
 - [ ] Edge/runtime owner confirms receipt semantics for every production-supported target adapter.
 - [ ] Security owner reviews receipt retention, preimage retention, tenant isolation, and independent checkpoint controls.
 - [ ] Pilot owner confirms that partner environments remain read-only and G7 disabled.

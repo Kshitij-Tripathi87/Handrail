@@ -7,8 +7,15 @@ import { compileActionPlan, createPostgresAdapter, verifyReadOnlyPostgresRole } 
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const PG_ADMIN_URL = process.env.TARGET_DATABASE_URL;
+const REQUIRE_PG_READONLY = process.env.HANDRAIL_REQUIRE_PG_READONLY === "1";
 
 describe("PILOT-SHADOW-002: PostgreSQL 16 database-enforced read-only role verification", () => {
+  if (REQUIRE_PG_READONLY && !PG_ADMIN_URL) {
+    it("fails closed when HANDRAIL_REQUIRE_PG_READONLY=1 and TARGET_DATABASE_URL is missing", () => {
+      expect(PG_ADMIN_URL, "HANDRAIL_REQUIRE_PG_READONLY=1 requires TARGET_DATABASE_URL").toBeTruthy();
+    });
+  }
+
   it.skipIf(!PG_ADMIN_URL)(
     "proves handrail_shadow_reader can preview minimized snapshot columns and fails all PII reads and DML/DDL",
     async () => {

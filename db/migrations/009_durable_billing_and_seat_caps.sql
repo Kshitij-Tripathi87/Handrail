@@ -26,7 +26,7 @@ INSERT INTO public.billing_plans (
   base_amount_minor, per_seat_amount_minor, monthly_proposal_quota,
   max_active_edges, max_active_seats, evidence_retention_days, active
 ) VALUES
-  ('shadow_pilot_v1', 1, 'Shadow Pilot (30-Day Controlled)', 'month', 'INR', 0, 0, 10000, 1, 10, 14, true),
+  ('shadow_pilot_v1', 1, 'Shadow Pilot (30-Day Controlled)', 'month', 'INR', 0, 0, 10000, 1, 10, 90, true),
   ('hosted_team_v1', 1, 'Hosted Control Plane — Team (Monthly)', 'month', 'INR', 499900, 99900, 100000, 5, 50, 90, true),
   ('hosted_team_annual_v1', 1, 'Hosted Control Plane — Team (Annual)', 'year', 'INR', 4999000, 999000, 100000, 5, 50, 90, true),
   ('hosted_enterprise_v1', 1, 'Hosted Control Plane — Enterprise', 'month', 'INR', 2499900, 199900, 1000000, 25, 500, 365, true)

@@ -144,6 +144,10 @@ export class WorkersRuntime {
           const mapped = evs.map((r) => ({
             organizationId: r.tenant_id,
             actionId: r.aggregate_id,
+            eventId: r.id,
+            actorId: r.actor_id,
+            actorRole: r.actor_role,
+            hashVersion: r.hash_version,
             seq: r.sequence,
             eventType: r.event_type,
             payload: r.payload,

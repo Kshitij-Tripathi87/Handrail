@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { assessEdgeConnection, edgeStatus } from "./edgeStatus";
 import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart } from "./sdkSnippets";
@@ -204,5 +206,62 @@ describe("Portable evidence bundle builder & offline browser verifier", () => {
     const badReport = await verifyEvidenceBundleInBrowser(JSON.stringify(corrupted));
     expect(badReport.ok).toBe(false);
     expect(badReport.manifestStatus).toBe("invalid");
+  });
+
+  it("verifies cross-package v2 golden vectors in browser WebCrypto and rejects metadata tampering or v2->v1 downgrade", async () => {
+    const vectors = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/audit-event-v2-vectors.json"),
+        "utf8"
+      )
+    ) as {
+      v2_chain: ProposalEventRow[];
+      v1_to_v2_upgrade_chain: ProposalEventRow[];
+    };
+
+    const report = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({
+        proposal: { id: vectors.v2_chain[0].aggregate_id, tenant_id: vectors.v2_chain[0].tenant_id },
+        events: vectors.v2_chain,
+      })
+    );
+    expect(report.ok).toBe(true);
+    expect(report.chainValid).toBe(true);
+    expect(report.hashVersions).toEqual(["v2"]);
+    expect(report.v2Events).toBe(2);
+    expect(report.legacyV1Events).toBe(0);
+
+    // Mutate actor_id on v2 event -> browser verifier MUST fail
+    const tamperedActor = vectors.v2_chain.map((ev, idx) =>
+      idx === 0 ? { ...ev, actor_id: "spoofed-actor" } : ev
+    );
+    const badActor = await verifyEvidenceBundleInBrowser(JSON.stringify({ events: tamperedActor }));
+    expect(badActor.ok).toBe(false);
+    expect(badActor.chainValid).toBe(false);
+    expect(badActor.brokenAtSequence).toBe(1);
+
+    // Monotonic v1 -> v2 upgrade verifies and flags legacy v1 count honestly
+    const upgradeReport = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({ events: vectors.v1_to_v2_upgrade_chain })
+    );
+    expect(upgradeReport.ok).toBe(true);
+    expect(upgradeReport.hashVersions).toEqual(["v1", "v2"]);
+    expect(upgradeReport.legacyV1Events).toBe(1);
+    expect(upgradeReport.v2Events).toBe(1);
+    expect(upgradeReport.limitations.join(" ")).toMatch(/legacy v1/i);
+
+    // Expanded Unicode / escaping / numeric / empty-container / leap-day edge-case vector verifies in WebCrypto
+    const fullVectors = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/audit-event-v2-vectors.json"),
+        "utf8"
+      )
+    ) as { v2_edge_case_event: ProposalEventRow };
+    const edgeReport = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({ events: [fullVectors.v2_edge_case_event] })
+    );
+    expect(edgeReport.ok).toBe(true);
+    expect(edgeReport.chainValid).toBe(true);
+    expect(edgeReport.v2Events).toBe(1);
   });
 });

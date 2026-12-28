@@ -44,7 +44,7 @@ import {
   verifyEnvelope,
   type SignedPolicyBundle,
 } from "@handrail/action-contracts";
-import { buildEventChain, verifyEventChain } from "@handrail/evidence";
+import { verifyEventChainDetailed } from "@handrail/evidence";
 import { evaluateProposalPolicy, PolicyRuleSetV2Schema, redactDiffRows, type PolicyRuleSetV2 } from "@handrail/policy";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import type {
@@ -136,8 +136,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: this.signingKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "active",
+      not_before: null,
       not_after: null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: this.now().toISOString(),
     });
   }
@@ -154,8 +159,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: previousKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "grace",
+      not_before: null,
       not_after: notAfter,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: now.toISOString(),
     });
     this.signingKid = params.newKid;
@@ -164,8 +174,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: this.signingKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "active",
+      not_before: null,
       not_after: null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: now.toISOString(),
     });
     return { previousKid, activeKid: this.signingKid };
@@ -569,6 +584,10 @@ export class ControlPlaneService {
     const mapped = rows.map((r) => ({
       organizationId: r.tenant_id,
       actionId: r.aggregate_id,
+      eventId: r.id,
+      actorId: r.actor_id,
+      actorRole: r.actor_role,
+      hashVersion: r.hash_version,
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
@@ -576,10 +595,16 @@ export class ControlPlaneService {
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
+    const verified = verifyEventChainDetailed(mapped);
     return {
       proposal_id: proposalId,
       events: rows,
-      chain_valid: verifyEventChain(mapped),
+      chain_valid: verified.valid ? { valid: true } : { valid: false, brokenAt: verified.brokenAt },
+      protocol_summary: {
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
+      },
       next_cursor: null as number | null,
     };
   }
@@ -605,6 +630,10 @@ export class ControlPlaneService {
     const mapped = full.map((r) => ({
       organizationId: r.tenant_id,
       actionId: r.aggregate_id,
+      eventId: r.id,
+      actorId: r.actor_id,
+      actorRole: r.actor_role,
+      hashVersion: r.hash_version,
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
@@ -612,11 +641,17 @@ export class ControlPlaneService {
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
+    const verified = verifyEventChainDetailed(mapped);
     const page = await this.store.getAuditEventsPage(tenantId, proposalId, cursor, limit);
     return {
       proposal_id: proposalId,
       events: page.events,
-      chain_valid: verifyEventChain(mapped),
+      chain_valid: verified.valid ? { valid: true } : { valid: false, brokenAt: verified.brokenAt },
+      protocol_summary: {
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
+      },
       next_cursor: page.nextCursor,
     };
   }
@@ -1053,7 +1088,7 @@ export class ControlPlaneService {
       });
     }
 
-    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired keys).
+    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired/wrong-purpose keys).
     const keyRows = await this.store.getSigningKeys(true);
     const signingKey = keyRows.find((k) => k.kid === artifact.kid);
     if (!signingKey) {
@@ -1062,12 +1097,28 @@ export class ControlPlaneService {
         kid: artifact.kid,
       });
     }
+    if (signingKey.purpose && signingKey.purpose !== "approval") {
+      return rejectDispatch("FORBIDDEN", "Approval artifact signing key has wrong purpose", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+        key_purpose: signingKey.purpose,
+      });
+    }
     if (signingKey.status !== "active" && signingKey.status !== "grace") {
       return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not active for dispatch", {
         approval_id: approval.id,
         kid: artifact.kid,
         key_status: signingKey.status,
       });
+    }
+    if (signingKey.not_before) {
+      const notBeforeMs = Date.parse(signingKey.not_before);
+      if (!Number.isFinite(notBeforeMs) || artifactApprovedAtMs < notBeforeMs) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not yet valid (before not_before)", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
     }
     if (signingKey.not_after !== null) {
       const notAfterMs = Date.parse(signingKey.not_after);
@@ -1701,33 +1752,72 @@ export class ControlPlaneService {
       byAgg.set(ev.aggregate_id, list);
     }
 
+    const protocols = new Set<"v1" | "v2">();
+    const brokenAggregates: string[] = [];
+    let totalLegacyV1 = 0;
+
     const chainSummary = [...byAgg.entries()].map(([aggregateId, evs]) => {
-      const mapped = evs.map((r) => ({
+      const sorted = [...evs].sort((a, b) => a.sequence - b.sequence);
+      const mapped = sorted.map((r) => ({
         organizationId: r.tenant_id,
         actionId: r.aggregate_id,
+        eventId: r.id,
+        actorId: r.actor_id,
+        actorRole: r.actor_role,
+        hashVersion: r.hash_version,
         seq: r.sequence,
         eventType: r.event_type,
         payload: r.payload,
-        prevDigest: r.prev_hash ?? undefined,
+        prevDigest: r.prev_hash,
         eventDigest: r.digest,
         createdAt: r.occurred_at,
       }));
-      const chain = buildEventChain(mapped);
+      const verified = verifyEventChainDetailed(mapped);
+      for (const hv of verified.hashVersions) {
+        protocols.add(hv);
+      }
+      totalLegacyV1 += verified.legacyV1Count;
+      if (!verified.valid) {
+        brokenAggregates.push(aggregateId);
+      }
+      const lastEv = sorted[sorted.length - 1];
       return {
         aggregate_id: aggregateId,
-        count: evs.length,
-        last_seq: chain[chain.length - 1]?.seq ?? 0,
-        last_digest: chain[chain.length - 1]?.eventDigest ?? null,
+        count: sorted.length,
+        last_seq: lastEv?.sequence ?? 0,
+        last_digest: lastEv?.digest ?? null,
+        chain_valid: verified.valid,
+        broken_at: verified.brokenAt ?? null,
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
       };
     });
 
+    const limitations: string[] = [
+      "Export reflects Control Plane state; independent externally signed checkpoints (ADR-015) are required to detect privileged database rewrites.",
+    ];
+    if (totalLegacyV1 > 0) {
+      limitations.push(
+        `${totalLegacyV1} legacy v1 event(s) in this export do not cryptographically bind tenant_id, aggregate_id, event id, or actor metadata.`
+      );
+    }
+    if (brokenAggregates.length > 0) {
+      limitations.push(
+        `CRITICAL: ${brokenAggregates.length} aggregate chain(s) failed stored-digest verification during export.`
+      );
+    }
+
     if (format === "csv") {
-      const header = "id,aggregate_id,sequence,event_type,actor_id,actor_role,digest,prev_hash,occurred_at";
+      const header =
+        "id,tenant_id,aggregate_id,sequence,hash_version,event_type,actor_id,actor_role,digest,prev_hash,occurred_at";
       const lines = events.map((e) =>
         [
           e.id,
+          e.tenant_id,
           e.aggregate_id,
           e.sequence,
+          e.hash_version,
           e.event_type,
           e.actor_id,
           e.actor_role,
@@ -1738,19 +1828,54 @@ export class ControlPlaneService {
           .map((v) => `"${String(v).replace(/"/g, '""')}"`)
           .join(",")
       );
+      const body = [header, ...lines].join("\n");
       return {
         contentType: "text/csv",
-        body: [header, ...lines].join("\n"),
+        body,
+        events,
         chainSummary,
+        chain_verified: brokenAggregates.length === 0,
+        broken_aggregates: brokenAggregates,
+        protocols: [...protocols],
+        export_sha256: createHash("sha256").update(body, "utf8").digest("hex"),
+        limitations,
       };
     }
 
+    const body = events.map((e) => JSON.stringify(e)).join("\n");
     return {
       contentType: "application/x-ndjson",
-      body: events.map((e) => JSON.stringify(e)).join("\n"),
+      body,
+      events,
       chainSummary,
+      chain_verified: brokenAggregates.length === 0,
+      broken_aggregates: brokenAggregates,
+      protocols: [...protocols],
+      export_sha256: createHash("sha256").update(body, "utf8").digest("hex"),
+      limitations,
+    };
+  }
+
+  async listEvidenceKeyHistory(human: AuthenticatedHuman) {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Evidence key history requires auditor, security_admin, or org_owner");
+    }
+    const rows = await this.store.getSigningKeys(true);
+    return {
+      keys: rows.map((k) => ({
+        kid: k.kid,
+        public_key_pem: k.public_key_pem,
+        purpose: k.purpose ?? "approval",
+        status: k.status,
+        not_before: k.not_before ?? null,
+        not_after: k.not_after,
+        revoked_at: k.revoked_at ?? null,
+        compromised_at: k.compromised_at ?? null,
+        revocation_reason: k.revocation_reason ?? null,
+        created_at: k.created_at,
+      })),
       limitations: [
-        "Export reflects Control Plane state; independent external checkpoint storage is required to detect privileged database rewrites.",
+        "Key history reflects Control Plane database state and is not yet externally signed or anchored (Track 2/3, ADR-015). Auditors must pin trusted public keys out-of-band before offline verification.",
       ],
     };
   }
@@ -1779,6 +1904,7 @@ export class ControlPlaneService {
     const rows = await this.store.getSigningKeys(false);
     const out: Record<string, string> = {};
     for (const r of rows) {
+      if (r.purpose === "evidence_checkpoint") continue;
       out[r.kid] = r.public_key_pem;
     }
     return out;

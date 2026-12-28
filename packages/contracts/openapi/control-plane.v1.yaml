@@ -655,15 +655,29 @@ paths:
         "200": { description: Outbox item re-queued }
   /v1/audit/exports:
     get:
-      summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner)
+      summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner); fails closed with 409 on corrupt chains unless forensic=true
       security: [{ HumanSessionCookie: [] }]
       parameters:
         - name: format
           in: query
           required: false
           schema: { type: string, enum: [jsonl, csv], default: jsonl }
+        - name: forensic
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: When true and stored chain verification fails, returns an explicit INVALID_FORENSIC_ONLY JSON envelope instead of HTTP 409.
       responses:
-        "200": { description: Export payload }
+        "200": { description: Verified export payload (or explicit forensic JSON envelope when forensic=true on a broken chain) }
+        "403": { description: Auditor, security_admin, or org_owner role required }
+        "409": { description: Persisted event hash chain failed integrity verification (retry with forensic=true for forensic review) }
+  /v1/evidence/keys:
+    get:
+      summary: List historical Ed25519 signing public keys with purpose and lifecycle metadata for offline evidence verification (auditor/security_admin/org_owner)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Public key history and unsigned-metadata limitations }
+        "403": { description: Auditor, security_admin, or org_owner role required }
   /edge/v1/keys:
     get:
       summary: Fetch Ed25519 verification public keys by kid

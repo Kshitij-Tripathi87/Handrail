@@ -336,7 +336,9 @@ export interface ProposalDetailResponse {
 
 export interface ProposalEventRow {
   id: string;
+  tenant_id?: string;
   aggregate_id?: string;
+  hash_version?: "v1" | "v2";
   prev_hash?: string | null;
   sequence: number;
   event_type: string;

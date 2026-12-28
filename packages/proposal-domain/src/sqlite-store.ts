@@ -1,20 +1,24 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  assertCanonicalAuditValue,
   assertValidOrganizationTransition,
   canonicalizeJson,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   HumanRbacRole,
+  normalizeAuditTimestamp,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AuditEventHashVersion,
   type EdgeTaskType,
   type InvitationStatus,
   type MembershipStatus,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SigningKeyPurpose,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -22,12 +26,14 @@ import {
   computeNextSubscriptionFromWebhook,
   FALLBACK_BILLING_PLANS,
   hashAuditEvent,
+  hashAuditEventV2,
   type ActionDefinitionRow,
   type AgentCheckpointRow,
   type AgentClientRow,
   type AgentRunRow,
   type AgentStepRow,
   type ApprovalDecisionRow,
+  type AuditEventAppendInput,
   type AuditEventRow,
   type BillingAuditEventRow,
   type BillingInvoiceRow,
@@ -194,6 +200,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasDurableBillingSchema: boolean;
   private readonly hasEdgeCredentialsSchema: boolean;
   private readonly hasNotificationsSchema: boolean;
+  private readonly hasEvidenceV2Schema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -204,12 +211,18 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             .get(name) as { name?: string } | undefined
         )?.name
       );
+    const hasColumn = (table: string, col: string) => {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+      return cols.some((c) => c.name === col);
+    };
     this.hasV2Schema = hasTable("evidence_heads");
     this.hasIdentitySchema = hasTable("identity_accounts");
     this.hasBillingSchema = hasTable("usage_ledger_events");
     this.hasDurableBillingSchema = hasTable("billing_webhook_inbox");
     this.hasEdgeCredentialsSchema = hasTable("edge_credentials");
     this.hasNotificationsSchema = hasTable("notification_envelopes");
+    this.hasEvidenceV2Schema =
+      hasColumn("audit_events", "hash_version") && hasColumn("signing_keys", "purpose");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -228,7 +241,9 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     }
   }
 
-  private appendAuditSync(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): void {
+  private appendAuditSync(ev: AuditEventAppendInput): void {
+    const occurredAt = normalizeAuditTimestamp(ev.occurred_at);
+    assertCanonicalAuditValue(ev.payload, "$.payload");
     let seq: number;
     let prevHash: string | null;
 
@@ -238,7 +253,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           `INSERT OR IGNORE INTO evidence_heads (tenant_id, aggregate_id, last_sequence, last_digest, updated_at)
            VALUES (?, ?, 0, NULL, ?)`
         )
-        .run(ev.tenant_id, ev.aggregate_id, ev.occurred_at);
+        .run(ev.tenant_id, ev.aggregate_id, occurredAt);
       const head = this.db
         .prepare(`SELECT last_sequence, last_digest FROM evidence_heads WHERE tenant_id = ? AND aggregate_id = ?`)
         .get(ev.tenant_id, ev.aggregate_id) as { last_sequence: number; last_digest: string | null } | undefined;
@@ -254,7 +269,51 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       prevHash = prev ? prev.digest : null;
     }
 
-    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, ev.occurred_at);
+    if (this.hasEvidenceV2Schema) {
+      const digest = hashAuditEventV2({
+        tenantId: ev.tenant_id,
+        aggregateId: ev.aggregate_id,
+        eventId: ev.id,
+        sequence: seq,
+        eventType: ev.event_type,
+        actorId: ev.actor_id,
+        actorRole: ev.actor_role,
+        payload: ev.payload,
+        previousDigest: prevHash,
+        occurredAt,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO audit_events (
+            id, tenant_id, aggregate_id, sequence, hash_version, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at
+          ) VALUES (?, ?, ?, ?, 'v2', ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          ev.id,
+          ev.tenant_id,
+          ev.aggregate_id,
+          seq,
+          ev.event_type,
+          ev.actor_id,
+          ev.actor_role,
+          canonicalizeJson(ev.payload),
+          prevHash,
+          digest,
+          occurredAt
+        );
+
+      if (this.hasV2Schema) {
+        this.db
+          .prepare(
+            `UPDATE evidence_heads SET last_sequence = ?, last_digest = ?, last_hash_version = 'v2', updated_at = ? WHERE tenant_id = ? AND aggregate_id = ?`
+          )
+          .run(seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id);
+      }
+      return;
+    }
+
+    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, occurredAt);
 
     this.db
       .prepare(
@@ -273,7 +332,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         canonicalizeJson(ev.payload),
         prevHash,
         digest,
-        ev.occurred_at
+        occurredAt
       );
 
     if (this.hasV2Schema) {
@@ -281,23 +340,121 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .prepare(
           `UPDATE evidence_heads SET last_sequence = ?, last_digest = ?, updated_at = ? WHERE tenant_id = ? AND aggregate_id = ?`
         )
-        .run(seq, digest, ev.occurred_at, ev.tenant_id, ev.aggregate_id);
+        .run(seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id);
     }
   }
 
-  async getSigningKeys(includeRetired = false): Promise<SigningKeyRow[]> {
+  async getSigningKeys(includeRetired = false, purpose?: SigningKeyPurpose): Promise<SigningKeyRow[]> {
+    if (this.hasEvidenceV2Schema) {
+      const clauses: string[] = [];
+      const params: SQLInputValue[] = [];
+      if (!includeRetired) {
+        clauses.push(`status IN ('active', 'grace')`);
+      }
+      if (purpose) {
+        clauses.push(`purpose = ?`);
+        params.push(purpose);
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const rows = this.db
+        .prepare(
+          `SELECT kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+           FROM signing_keys${where}`
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        kid: String(r.kid),
+        public_key_pem: String(r.public_key_pem),
+        purpose: (r.purpose ? String(r.purpose) : "approval") as SigningKeyPurpose,
+        status: r.status as SigningKeyRow["status"],
+        not_before: r.not_before ? String(r.not_before) : null,
+        not_after: r.not_after ? String(r.not_after) : null,
+        revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+        compromised_at: r.compromised_at ? String(r.compromised_at) : null,
+        revocation_reason: r.revocation_reason ? String(r.revocation_reason) : null,
+        created_at: String(r.created_at),
+      }));
+    }
+
     const sql = includeRetired
       ? `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys`
-      : `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status != 'retired'`;
-    return this.db.prepare(sql).all() as unknown as SigningKeyRow[];
+      : `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status IN ('active', 'grace')`;
+    const rows = this.db.prepare(sql).all() as Array<Record<string, unknown>>;
+    const mapped: SigningKeyRow[] = rows.map((r) => ({
+      kid: String(r.kid),
+      public_key_pem: String(r.public_key_pem),
+      purpose: "approval",
+      status: r.status as SigningKeyRow["status"],
+      not_before: null,
+      not_after: r.not_after ? String(r.not_after) : null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
+      created_at: String(r.created_at),
+    }));
+    return purpose ? mapped.filter((k) => k.purpose === purpose) : mapped;
   }
 
   async upsertSigningKey(key: SigningKeyRow): Promise<void> {
+    if (key.not_before && key.not_after && Date.parse(key.not_before) > Date.parse(key.not_after)) {
+      throw new HandrailError("INVALID_REQUEST", "Signing key not_before cannot be after not_after");
+    }
+    if (key.compromised_at && key.status !== "revoked") {
+      throw new HandrailError("INVALID_REQUEST", "Signing key compromised_at requires status 'revoked'");
+    }
+    if (this.hasEvidenceV2Schema) {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO signing_keys (
+            kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          key.kid,
+          key.public_key_pem,
+          key.purpose ?? "approval",
+          key.status,
+          key.not_before ?? null,
+          key.not_after,
+          key.revoked_at ?? null,
+          key.compromised_at ?? null,
+          key.revocation_reason ?? null,
+          key.created_at
+        );
+      return;
+    }
     this.db
       .prepare(
         `INSERT OR REPLACE INTO signing_keys (kid, public_key_pem, status, not_after, created_at) VALUES (?, ?, ?, ?, ?)`
       )
       .run(key.kid, key.public_key_pem, key.status, key.not_after, key.created_at);
+  }
+
+  async revokeSigningKey(params: {
+    kid: string;
+    revokedAt: string;
+    compromisedAt?: string | null;
+    reason: string;
+  }): Promise<boolean> {
+    if (!this.hasEvidenceV2Schema) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Signing key revocation requires migration 008_evidence_v2_and_key_lifecycle.sql"
+      );
+    }
+    const revokedAt = normalizeAuditTimestamp(params.revokedAt);
+    const compromisedAt = params.compromisedAt ? normalizeAuditTimestamp(params.compromisedAt) : null;
+    const res = this.db
+      .prepare(
+        `UPDATE signing_keys
+         SET status = 'revoked',
+             revoked_at = COALESCE(revoked_at, ?),
+             compromised_at = COALESCE(?, compromised_at),
+             revocation_reason = ?
+         WHERE kid = ?`
+      )
+      .run(revokedAt, compromisedAt, params.reason, params.kid);
+    return Number(res.changes) > 0;
   }
 
   async getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null> {
@@ -1095,6 +1252,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -1124,6 +1282,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -3326,7 +3485,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async appendTenantAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendTenantAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     this.runInTx(() => {
       this.appendAuditSync(ev);
     });
@@ -3361,6 +3520,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -3970,7 +4130,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
   private static readonly ROLLBACK_SENTINEL = Symbol("rollback_transition");
 
-  async appendAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     this.runInTx(() => {
       this.appendAuditSync(ev);
     });

@@ -106,6 +106,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig008);
     const mig009 = readFileSync(resolve(ROOT, "db/migrations/009_durable_billing_and_seat_caps.sql"), "utf8");
     await adminPool.query(mig009);
+    const mig010 = readFileSync(resolve(ROOT, "db/migrations/010_evidence_v2_and_key_lifecycle.sql"), "utf8");
+    await adminPool.query(mig010);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1347,6 +1349,112 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(rejected).toHaveLength(1);
     expect((rejected[0].reason as { code?: string }).code).toBe("STATE_CONFLICT");
     expect(await store.countActiveHumanSeats(tenantB)).toBe(baselineSeatsB + 1);
+  });
+
+  it("23. PR-D1: audit_events v2 metadata binding, append-only & no-downgrade triggers, and signing_keys lifecycle on PG16", async () => {
+    const aggId = randomUUID();
+    const nowIso = "2026-12-28T16:10:00.250Z";
+
+    // Appending through store under handrail_cp_runtime writes hash_version='v2'
+    await store.appendTenantAuditEvent!({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.created",
+      actor_id: "agent-pg-1",
+      actor_role: "agent",
+      payload: { customer_id: "cus_101", support_tier: "priority" },
+      occurred_at: nowIso,
+    });
+    await store.appendTenantAuditEvent!({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.shadow_preview_recorded",
+      actor_id: "edge-pg-1",
+      actor_role: "edge_gateway",
+      payload: { matched_rows: 1 },
+      occurred_at: "2026-12-28T16:10:01.500Z",
+    });
+
+    const events = await store.getAuditEvents(tenantA, aggId);
+    expect(events).toHaveLength(2);
+    expect(events.every((e) => e.hash_version === "v2")).toBe(true);
+    expect(
+      verifyEventChain(
+        events.map((r) => ({
+          organizationId: r.tenant_id,
+          actionId: r.aggregate_id,
+          eventId: r.id,
+          actorId: r.actor_id,
+          actorRole: r.actor_role,
+          hashVersion: r.hash_version,
+          seq: r.sequence,
+          eventType: r.event_type,
+          payload: r.payload,
+          prevDigest: r.prev_hash ?? undefined,
+          eventDigest: r.digest,
+          createdAt: r.occurred_at,
+        }))
+      ).valid
+    ).toBe(true);
+
+    // Append-only trigger remains enforced on audit_events after migration 010
+    await expect(
+      adminPool.query(`UPDATE public.audit_events SET actor_id = 'forged' WHERE id = $1`, [events[0].id])
+    ).rejects.toThrow(/append-only/i);
+
+    // DB-level no-downgrade trigger refuses inserting hash_version='v1' after a v2 event on the same aggregate
+    await expect(
+      adminPool.query(
+        `INSERT INTO public.audit_events (
+          id, tenant_id, aggregate_id, sequence, hash_version, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at
+        ) VALUES ($1, $2, $3, 3, 'v1', 'forged.downgrade', 'attacker', 'org_owner', '{}'::jsonb, $4, 'deadbeef', $5)`,
+        [randomUUID(), tenantA, aggId, events[1].digest, "2026-12-28T16:10:02.000Z"]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
+
+    // Signing key lifecycle: purpose separation, revocation, and compromised_at constraint
+    const { publicKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const cpKid = `pg-evcp-${randomUUID().slice(0, 8)}`;
+    await store.upsertSigningKey({
+      kid: cpKid,
+      public_key_pem: publicKey,
+      purpose: "evidence_checkpoint",
+      status: "active",
+      not_before: "2026-12-01T00:00:00.000Z",
+      not_after: "2027-12-01T00:00:00.000Z",
+      created_at: nowIso,
+    });
+    const checkpointKeys = await store.getSigningKeys(false, "evidence_checkpoint");
+    expect(checkpointKeys.some((k) => k.kid === cpKid)).toBe(true);
+    const approvalKeys = await store.getSigningKeys(false, "approval");
+    expect(approvalKeys.some((k) => k.kid === cpKid)).toBe(false);
+
+    // Revoking immediately removes key from active getSigningKeys(false)
+    const revoked = await store.revokeSigningKey!({
+      kid: cpKid,
+      revokedAt: "2026-12-28T16:15:00.000Z",
+      compromisedAt: "2026-12-28T16:14:00.000Z",
+      reason: "Staging compromise drill",
+    });
+    expect(revoked).toBe(true);
+    expect((await store.getSigningKeys(false, "evidence_checkpoint")).some((k) => k.kid === cpKid)).toBe(false);
+    const allKeys = await store.getSigningKeys(true, "evidence_checkpoint");
+    const revokedRow = allKeys.find((k) => k.kid === cpKid);
+    expect(revokedRow?.status).toBe("revoked");
+    expect(revokedRow?.compromised_at).toBe("2026-12-28T16:14:00.000Z");
+
+    // DB CHECK refuses compromised_at on non-revoked key
+    await expect(
+      adminPool.query(
+        `UPDATE public.signing_keys SET status = 'active' WHERE kid = $1`,
+        [cpKid]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
   });
 
 });

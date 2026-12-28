@@ -1,5 +1,6 @@
 /**
- * Handrail evidence package — canonical events, receipt export, integrity verifier.
+ * Handrail evidence package — canonical events (v1 legacy + v2 metadata-bound),
+ * receipt export, integrity verifier (ADR-015).
  *
  * IMPORTANT: A locally controlled hash chain does not prevent privileged rewriting
  * or truncation of the unanchored tail. State this limitation honestly wherever
@@ -8,7 +9,15 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { canonicalizeJson, type ActionEvent, type ActionReadback } from "@handrail/contracts";
+import {
+  assertCanonicalAuditValue,
+  AUDIT_EVENT_PROTOCOL_V2,
+  canonicalizeJson,
+  normalizeAuditTimestamp,
+  type ActionEvent,
+  type ActionReadback,
+  type AuditEventHashVersion,
+} from "@handrail/contracts";
 
 // ---------------------------------------------------------------------------
 // Digest computation
@@ -20,9 +29,85 @@ export function computeDigest(value: unknown): string {
   return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
-/** HMAC-SHA256 for checkpoint signing (requires a shared or stored key). */
+/** HMAC-SHA256 for legacy internal checkpoint signing (deprecated for customer verification per ADR-015). */
 export function computeHmac(value: string, secret: string): string {
   return createHmac("sha256", secret).update(value, "utf8").digest("hex");
+}
+
+export interface AuditEventV1DigestInput {
+  seq: number;
+  eventType: string;
+  payload: Record<string, unknown>;
+  prevDigest: string | null;
+  createdAt: string;
+}
+
+export interface AuditEventV2DigestInput {
+  tenantId: string;
+  aggregateId: string;
+  eventId: string;
+  sequence: number;
+  eventType: string;
+  actorId: string;
+  actorRole: string;
+  payload: Record<string, unknown>;
+  previousDigest: string | null;
+  occurredAt: string;
+}
+
+/** Legacy v1 event digest preserved strictly for pre-ADR-015 rows and exports. */
+export function computeAuditEventDigestV1(input: AuditEventV1DigestInput): string {
+  return computeDigest({
+    seq: input.seq,
+    eventType: input.eventType,
+    payload: input.payload,
+    prevDigest: input.prevDigest,
+    createdAt: input.createdAt,
+  });
+}
+
+/**
+ * Canonical v2 event digest (ADR-015, `handrail.audit-event.v2`).
+ * Cryptographically binds protocol version, tenantId, aggregateId, eventId,
+ * actorId, actorRole, sequence, previousDigest, payload, and UTC ms timestamp.
+ */
+export function computeAuditEventDigestV2(input: AuditEventV2DigestInput): string {
+  if (
+    !input.tenantId ||
+    !input.aggregateId ||
+    !input.eventId ||
+    !input.eventType ||
+    !input.actorId ||
+    !input.actorRole
+  ) {
+    throw new Error(
+      "handrail.audit-event.v2 requires non-empty tenantId, aggregateId, eventId, eventType, actorId, and actorRole"
+    );
+  }
+  if (!Number.isInteger(input.sequence) || input.sequence < 1) {
+    throw new Error(`Invalid audit event sequence: ${input.sequence}`);
+  }
+  if (input.sequence === 1 && input.previousDigest !== null) {
+    throw new Error("Genesis audit event (sequence 1) must have null previousDigest");
+  }
+  if (input.sequence > 1 && !input.previousDigest) {
+    throw new Error(`Chained audit event (sequence ${input.sequence}) requires non-empty previousDigest`);
+  }
+  const occurredAt = normalizeAuditTimestamp(input.occurredAt);
+  assertCanonicalAuditValue(input.payload, "$.payload");
+  return computeDigest({
+    protocol: AUDIT_EVENT_PROTOCOL_V2,
+    tenantId: input.tenantId,
+    aggregateId: input.aggregateId,
+    eventId: input.eventId,
+    sequence: input.sequence,
+    eventType: input.eventType,
+    actorId: input.actorId,
+    actorRole: input.actorRole,
+    payload: input.payload,
+    previousDigest: input.previousDigest,
+    occurredAt,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -34,30 +119,63 @@ export interface ChainLink {
   eventType: string;
   eventDigest: string;
   prevDigest: string | null;
+  hashVersion?: AuditEventHashVersion;
   /** RFC 3339 UTC */
   createdAt: string;
 }
 
+export interface DetailedChainVerificationResult {
+  valid: boolean;
+  brokenAt?: number;
+  reason?: string;
+  hashVersions: AuditEventHashVersion[];
+  legacyV1Count: number;
+  v2Count: number;
+}
+
 /**
  * Build a chain from ordered action events.
- * Each event's digest includes the previous digest → tampering breaks the chain.
+ * Supports legacy v1 events (when `hashVersion` is omitted or `'v1'`) and
+ * metadata-bound v2 events (`hashVersion === 'v2'`). Rejects v2 -> v1 downgrades.
  */
 export function buildEventChain(events: ActionEvent[]): ChainLink[] {
   let prevDigest: string | null = null;
+  let seenV2 = false;
   return events.map((event) => {
-    const eventContent = {
-      seq: event.seq,
-      eventType: event.eventType,
-      payload: event.payload,
-      prevDigest,
-      createdAt: event.createdAt,
-    };
-    const eventDigest = computeDigest(eventContent);
+    const version: AuditEventHashVersion = event.hashVersion ?? "v1";
+    if (seenV2 && version === "v1") {
+      throw new Error(`Protocol downgrade from v2 to v1 is forbidden (seq ${event.seq})`);
+    }
+    if (version === "v2") {
+      seenV2 = true;
+    }
+    const eventDigest =
+      version === "v2"
+        ? computeAuditEventDigestV2({
+            tenantId: event.organizationId,
+            aggregateId: event.actionId,
+            eventId: event.eventId ?? "",
+            sequence: event.seq,
+            eventType: event.eventType,
+            actorId: event.actorId ?? "",
+            actorRole: event.actorRole ?? "",
+            payload: event.payload,
+            previousDigest: prevDigest,
+            occurredAt: event.createdAt,
+          })
+        : computeAuditEventDigestV1({
+            seq: event.seq,
+            eventType: event.eventType,
+            payload: event.payload,
+            prevDigest,
+            createdAt: event.createdAt,
+          });
     const link: ChainLink = {
       seq: event.seq,
       eventType: event.eventType,
       eventDigest,
       prevDigest,
+      ...(event.hashVersion ? { hashVersion: version } : {}),
       createdAt: event.createdAt,
     };
     prevDigest = eventDigest;
@@ -65,31 +183,167 @@ export function buildEventChain(events: ActionEvent[]): ChainLink[] {
   });
 }
 
-/** Verify chain integrity by re-hashing events in order. */
-export function verifyEventChain(events: ActionEvent[]): { valid: boolean; brokenAt?: number } {
+/**
+ * Verify chain integrity with full ADR-015 v1/v2 protocol checks:
+ * - Contiguous 1-based sequence numbers and `prevDigest` continuity
+ * - Monotonic protocol upgrades only (rejects v2 -> v1 downgrades)
+ * - Full metadata binding (`organizationId`, `actionId`, `eventId`, `actorId`, `actorRole`) for v2 events
+ * - Consistent tenant/aggregate identity across all v2 events in the chain
+ */
+export function verifyEventChainDetailed(events: ActionEvent[]): DetailedChainVerificationResult {
   let prevDigest: string | null = null;
+  let expectedSeq = 1;
+  let seenV2 = false;
+  let expectedTenantId: string | null = null;
+  let expectedAggregateId: string | null = null;
+  let legacyV1Count = 0;
+  let v2Count = 0;
+  const seenVersions = new Set<AuditEventHashVersion>();
+
   for (const event of events) {
-    if (event.prevDigest !== undefined && event.prevDigest !== prevDigest) {
-      return { valid: false, brokenAt: event.seq };
+    const version: AuditEventHashVersion = event.hashVersion ?? "v1";
+    seenVersions.add(version);
+
+    if (event.seq !== expectedSeq) {
+      return {
+        valid: false,
+        brokenAt: event.seq,
+        reason: `Expected sequence ${expectedSeq} but observed ${event.seq}`,
+        hashVersions: [...seenVersions],
+        legacyV1Count,
+        v2Count,
+      };
     }
-    const eventContent = {
-      seq: event.seq,
-      eventType: event.eventType,
-      payload: event.payload,
-      prevDigest,
-      createdAt: event.createdAt,
-    };
-    const computedDigest = computeDigest(eventContent);
+
+    if (event.prevDigest !== undefined && (event.prevDigest ?? null) !== prevDigest) {
+      return {
+        valid: false,
+        brokenAt: event.seq,
+        reason: `Previous digest mismatch at sequence ${event.seq}`,
+        hashVersions: [...seenVersions],
+        legacyV1Count,
+        v2Count,
+      };
+    }
+
+    if (seenV2 && version === "v1") {
+      return {
+        valid: false,
+        brokenAt: event.seq,
+        reason: `Forbidden protocol downgrade from v2 to v1 at sequence ${event.seq}`,
+        hashVersions: [...seenVersions],
+        legacyV1Count,
+        v2Count,
+      };
+    }
+
+    let computedDigest: string;
+    if (version === "v2") {
+      seenV2 = true;
+      v2Count += 1;
+      if (
+        !event.organizationId ||
+        !event.actionId ||
+        !event.eventId ||
+        !event.actorId ||
+        !event.actorRole
+      ) {
+        return {
+          valid: false,
+          brokenAt: event.seq,
+          reason: `v2 event at sequence ${event.seq} is missing required identity metadata`,
+          hashVersions: [...seenVersions],
+          legacyV1Count,
+          v2Count,
+        };
+      }
+      if (expectedTenantId !== null && event.organizationId !== expectedTenantId) {
+        return {
+          valid: false,
+          brokenAt: event.seq,
+          reason: `Cross-tenant event splice detected at sequence ${event.seq}`,
+          hashVersions: [...seenVersions],
+          legacyV1Count,
+          v2Count,
+        };
+      }
+      if (expectedAggregateId !== null && event.actionId !== expectedAggregateId) {
+        return {
+          valid: false,
+          brokenAt: event.seq,
+          reason: `Cross-aggregate event splice detected at sequence ${event.seq}`,
+          hashVersions: [...seenVersions],
+          legacyV1Count,
+          v2Count,
+        };
+      }
+      expectedTenantId = event.organizationId;
+      expectedAggregateId = event.actionId;
+      try {
+        computedDigest = computeAuditEventDigestV2({
+          tenantId: event.organizationId,
+          aggregateId: event.actionId,
+          eventId: event.eventId,
+          sequence: event.seq,
+          eventType: event.eventType,
+          actorId: event.actorId,
+          actorRole: event.actorRole,
+          payload: event.payload,
+          previousDigest: prevDigest,
+          occurredAt: event.createdAt,
+        });
+      } catch (err) {
+        return {
+          valid: false,
+          brokenAt: event.seq,
+          reason: (err as Error).message,
+          hashVersions: [...seenVersions],
+          legacyV1Count,
+          v2Count,
+        };
+      }
+    } else {
+      legacyV1Count += 1;
+      computedDigest = computeAuditEventDigestV1({
+        seq: event.seq,
+        eventType: event.eventType,
+        payload: event.payload,
+        prevDigest,
+        createdAt: event.createdAt,
+      });
+    }
+
     if (!event.eventDigest || event.eventDigest !== computedDigest) {
-      return { valid: false, brokenAt: event.seq };
+      return {
+        valid: false,
+        brokenAt: event.seq,
+        reason: `Event digest mismatch at sequence ${event.seq}`,
+        hashVersions: [...seenVersions],
+        legacyV1Count,
+        v2Count,
+      };
     }
+
     prevDigest = computedDigest;
+    expectedSeq = event.seq + 1;
   }
-  return { valid: true };
+
+  return {
+    valid: true,
+    hashVersions: [...seenVersions],
+    legacyV1Count,
+    v2Count,
+  };
+}
+
+/** Verify chain integrity by re-hashing events in order (compact contract). */
+export function verifyEventChain(events: ActionEvent[]): { valid: boolean; brokenAt?: number } {
+  const res = verifyEventChainDetailed(events);
+  return res.valid ? { valid: true } : { valid: false, brokenAt: res.brokenAt };
 }
 
 // ---------------------------------------------------------------------------
-// Checkpoint export
+// Checkpoint export (legacy HMAC helper; superseded for customers by ADR-015 Ed25519 checkpoints)
 // ---------------------------------------------------------------------------
 
 export interface CheckpointAnchor {
@@ -105,7 +359,7 @@ export interface CheckpointAnchor {
   storageRef: string;
 }
 
-/** Create a checkpoint from a verified chain. Requires operator-controlled secret. */
+/** Create a legacy HMAC checkpoint from a verified chain. Requires operator-controlled secret. */
 export function createCheckpoint(
   chain: ChainLink[],
   lastSeq: number,
@@ -125,7 +379,7 @@ export function createCheckpoint(
 }
 
 /**
- * Verify a checkpoint against a chain.
+ * Verify a legacy HMAC checkpoint against a chain.
  * Detects modifications within the anchored range.
  * Reports 'unverified_tail' if the chain extends beyond the checkpoint.
  */

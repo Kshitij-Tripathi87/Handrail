@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
 import {
+  assertCanonicalAuditValue,
+  AUDIT_EVENT_PROTOCOL_V2,
   canonicalizeJson,
+  normalizeAuditTimestamp,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AuditEventHashVersion,
   type DecisionSource,
   type EdgeTaskType,
   type ExecutionAttemptStatus,
@@ -13,6 +17,8 @@ import {
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SigningKeyPurpose,
+  type SigningKeyStatus,
   type TerminalReason,
   type VerificationStatus,
   type RbacRole,
@@ -200,7 +206,7 @@ export const FALLBACK_BILLING_PLANS: Record<string, BillingPlanRow> = {
     monthly_proposal_quota: 10_000,
     max_active_edges: 1,
     max_active_seats: 10,
-    evidence_retention_days: 14,
+    evidence_retention_days: 90,
     provider_plan_id: null,
     active: true,
     target_writes_authorized: false,
@@ -603,6 +609,7 @@ export interface AuditEventRow {
   tenant_id: string;
   aggregate_id: string;
   sequence: number;
+  hash_version: AuditEventHashVersion;
   event_type: string;
   actor_id: string;
   actor_role: string;
@@ -611,6 +618,8 @@ export interface AuditEventRow {
   digest: string;
   occurred_at: string;
 }
+
+export type AuditEventAppendInput = Omit<AuditEventRow, "sequence" | "prev_hash" | "digest" | "hash_version">;
 
 export interface OutboxEventRow {
   id: string;
@@ -635,8 +644,13 @@ export interface OutboxEventRow {
 export interface SigningKeyRow {
   kid: string;
   public_key_pem: string;
-  status: "active" | "grace" | "retired";
+  purpose?: SigningKeyPurpose;
+  status: SigningKeyStatus;
+  not_before?: string | null;
   not_after: string | null;
+  revoked_at?: string | null;
+  compromised_at?: string | null;
+  revocation_reason?: string | null;
   created_at: string;
 }
 
@@ -754,7 +768,7 @@ export interface CreateProposalAtomicInput {
   proposal: ChangeProposalRow;
   idempotencyId: string;
   actionScope: string;
-  initialEvent: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">;
+  initialEvent: AuditEventAppendInput;
   outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
 }
 
@@ -814,9 +828,23 @@ export interface TransitionAtomicInput {
     errorCode?: string | null;
     finishedAt?: string | null;
   };
-  event: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">;
+  event: AuditEventAppendInput;
 }
 
+export interface AuditEventV2HashInput {
+  tenantId: string;
+  aggregateId: string;
+  eventId: string;
+  sequence: number;
+  eventType: string;
+  actorId: string;
+  actorRole: string;
+  payload: Record<string, unknown>;
+  previousDigest: string | null;
+  occurredAt: string;
+}
+
+/** Legacy v1 audit-event hash preserved solely for pre-ADR-015 rows and exports. */
 export function hashAuditEvent(
   seq: number,
   eventType: string,
@@ -829,9 +857,55 @@ export function hashAuditEvent(
     .digest("hex");
 }
 
+/**
+ * Canonical v2 audit-event hash (ADR-015, `handrail.audit-event.v2`).
+ * Binds protocol version, tenant, aggregate, event ID, actor identity/role,
+ * sequence, previous digest, payload, and UTC millisecond timestamp.
+ */
+export function hashAuditEventV2(input: AuditEventV2HashInput): string {
+  if (!input.tenantId || !input.aggregateId || !input.eventId || !input.actorId || !input.actorRole || !input.eventType) {
+    throw new Error("handrail.audit-event.v2 requires non-empty tenantId, aggregateId, eventId, eventType, actorId, and actorRole");
+  }
+  if (!Number.isInteger(input.sequence) || input.sequence < 1) {
+    throw new Error(`Invalid audit event sequence: ${input.sequence}`);
+  }
+  if (input.sequence === 1 && input.previousDigest !== null) {
+    throw new Error("Genesis audit event (sequence 1) must have null previousDigest");
+  }
+  if (input.sequence > 1 && (!input.previousDigest || typeof input.previousDigest !== "string")) {
+    throw new Error(`Chained audit event (sequence ${input.sequence}) requires non-empty previousDigest`);
+  }
+  const occurredAt = normalizeAuditTimestamp(input.occurredAt);
+  assertCanonicalAuditValue(input.payload, "$.payload");
+  return createHash("sha256")
+    .update(
+      canonicalizeJson({
+        protocol: AUDIT_EVENT_PROTOCOL_V2,
+        tenantId: input.tenantId,
+        aggregateId: input.aggregateId,
+        eventId: input.eventId,
+        sequence: input.sequence,
+        eventType: input.eventType,
+        actorId: input.actorId,
+        actorRole: input.actorRole,
+        payload: input.payload,
+        previousDigest: input.previousDigest,
+        occurredAt,
+      }),
+      "utf8"
+    )
+    .digest("hex");
+}
+
 export interface ControlPlaneStore {
-  getSigningKeys(includeRetired?: boolean): Promise<SigningKeyRow[]>;
+  getSigningKeys(includeRetired?: boolean, purpose?: SigningKeyPurpose): Promise<SigningKeyRow[]>;
   upsertSigningKey(key: SigningKeyRow): Promise<void>;
+  revokeSigningKey?(params: {
+    kid: string;
+    revokedAt: string;
+    compromisedAt?: string | null;
+    reason: string;
+  }): Promise<boolean>;
 
   getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null>;
   getEnvironmentById(tenantId: string, environmentId: string): Promise<EnvironmentRow | null>;
@@ -937,7 +1011,7 @@ export interface ControlPlaneStore {
     reason: string;
     nowIso: string;
   }): Promise<DurableTenantSubscriptionRow>;
-  appendAuditEvent?(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void>;
+  appendAuditEvent?(ev: AuditEventAppendInput): Promise<void>;
   enqueueNotificationEnvelope(
     envelope: NotificationEnvelopeRow
   ): Promise<{ envelope: NotificationEnvelopeRow; duplicate: boolean }>;
@@ -1113,7 +1187,7 @@ export interface ControlPlaneStore {
     actorRole: string;
     nowIso: string;
   }): Promise<{ revoked: boolean; roles: HumanRbacRole[] }>;
-  appendTenantAuditEvent?(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void>;
+  appendTenantAuditEvent?(ev: AuditEventAppendInput): Promise<void>;
   listOrganizationAuditPage?(
     tenantId: string,
     cursor?: number,

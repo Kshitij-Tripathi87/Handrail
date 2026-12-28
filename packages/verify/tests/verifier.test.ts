@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHmac, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import {
   canonicalizeJsonOffline,
+  computeAuditEventDigestV2Offline,
   sha256Offline,
   verifyOfflineBundle,
+  verifySignedEnvelopeWithKeyHistory,
   verifySignedProbeReceipt,
   type ExportedAuditEvent,
 } from "../src/verifier.js";
@@ -114,5 +118,182 @@ describe("@handrail/verify offline verifier (ADR-012)", () => {
 
     expect(verifySignedProbeReceipt(receipt).ok).toBe(true);
     expect(verifySignedProbeReceipt({ ...receipt, passed: false }).ok).toBe(false);
+  });
+
+  it("verifies cross-package v2 golden vectors, catches per-field metadata tampering, cross-tenant splicing, and v2->v1 downgrade", () => {
+    const vectors = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../fixtures/audit-event-v2-vectors.json"), "utf8")
+    ) as {
+      v2_chain: ExportedAuditEvent[];
+      v1_to_v2_upgrade_chain: ExportedAuditEvent[];
+    };
+
+    expect(
+      computeAuditEventDigestV2Offline({
+        tenantId: vectors.v2_chain[0].tenant_id!,
+        aggregateId: vectors.v2_chain[0].aggregate_id,
+        eventId: vectors.v2_chain[0].id!,
+        sequence: vectors.v2_chain[0].sequence,
+        eventType: vectors.v2_chain[0].event_type,
+        actorId: vectors.v2_chain[0].actor_id!,
+        actorRole: vectors.v2_chain[0].actor_role!,
+        payload: vectors.v2_chain[0].payload,
+        previousDigest: vectors.v2_chain[0].prev_hash,
+        occurredAt: vectors.v2_chain[0].occurred_at,
+      })
+    ).toBe(vectors.v2_chain[0].digest);
+
+    const v2Ok = verifyOfflineBundle({ bundle: { events: vectors.v2_chain } });
+    expect(v2Ok.ok).toBe(true);
+    expect(v2Ok.aggregates[0].hash_versions).toEqual(["v2"]);
+    expect(v2Ok.aggregates[0].v2_events).toBe(2);
+    expect(v2Ok.aggregates[0].legacy_v1_events).toBe(0);
+
+    // Every single field in v2 is cryptographically bound
+    const fieldMutations: Array<[string, Partial<ExportedAuditEvent>]> = [
+      ["id", { id: "00000000-0000-4000-8000-000000000000" }],
+      ["tenant_id", { tenant_id: "99999999-9999-4999-8999-999999999999" }],
+      ["aggregate_id", { aggregate_id: "88888888-8888-4888-8888-888888888888" }],
+      ["actor_id", { actor_id: "evil-actor" }],
+      ["actor_role", { actor_role: "org_owner" }],
+      ["event_type", { event_type: "proposal.tampered" }],
+      ["payload", { payload: { forged: 1 } }],
+      ["occurred_at", { occurred_at: "2026-12-28T16:00:00.124Z" }],
+      ["missing actor_id", { actor_id: undefined }],
+    ];
+    for (const [label, patch] of fieldMutations) {
+      const tampered = vectors.v2_chain.map((e, i) => (i === 0 ? { ...e, ...patch } : e));
+      const res = verifyOfflineBundle({ bundle: { events: tampered } });
+      expect(res.ok, `Tampering ${label} must fail verification`).toBe(false);
+    }
+
+    // Cross-tenant bundle proposal mismatch is rejected
+    const wrongTenantProposal = verifyOfflineBundle({
+      bundle: {
+        proposal: { id: vectors.v2_chain[0].aggregate_id, tenant_id: "99999999-9999-4999-8999-999999999999" },
+        events: vectors.v2_chain,
+      },
+    });
+    expect(wrongTenantProposal.ok).toBe(false);
+    expect(wrongTenantProposal.aggregates[0].failure_reason).toMatch(/cross-tenant/i);
+
+    // Monotonic v1 -> v2 upgrade passes with legacy_v1 disclosure
+    const upgradeRes = verifyOfflineBundle({ bundle: { events: vectors.v1_to_v2_upgrade_chain } });
+    expect(upgradeRes.ok).toBe(true);
+    expect(upgradeRes.aggregates[0].hash_versions).toEqual(["v1", "v2"]);
+    expect(upgradeRes.aggregates[0].legacy_v1_events).toBe(1);
+    expect(upgradeRes.aggregates[0].v2_events).toBe(1);
+    expect(upgradeRes.limitations.join(" ")).toMatch(/legacy v1/i);
+
+    // v2 -> v1 downgrade fails
+    const downgradeEvents: ExportedAuditEvent[] = [
+      vectors.v2_chain[0],
+      {
+        ...vectors.v2_chain[1],
+        hash_version: "v1",
+        digest: sha256Offline({
+          seq: 2,
+          eventType: vectors.v2_chain[1].event_type,
+          payload: vectors.v2_chain[1].payload,
+          prevDigest: vectors.v2_chain[0].digest,
+          createdAt: vectors.v2_chain[1].occurred_at,
+        }),
+      },
+    ];
+    const downgradeRes = verifyOfflineBundle({ bundle: { events: downgradeEvents } });
+    expect(downgradeRes.ok).toBe(false);
+    expect(downgradeRes.aggregates[0].failure_reason).toMatch(/downgrade/i);
+  });
+
+  it("enforces key purpose separation, not_before bounds, and revoked/compromised_at semantics (ADR-015)", () => {
+    const kp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const unsigned = {
+      proposal_id: "prop-1",
+      proposal_digest: "req-1",
+      approved_at: "2026-12-28T12:00:00.000Z",
+      kid: "k-life-1",
+    };
+    const sig = cryptoSign(null, Buffer.from(canonicalizeJsonOffline(unsigned), "utf8"), kp.privateKey).toString(
+      "base64url"
+    );
+    const signed = { ...unsigned, signature: sig };
+
+    // Wrong key purpose rejected
+    const wrongPurpose = verifySignedEnvelopeWithKeyHistory(
+      signed,
+      [{ kid: "k-life-1", public_key_pem: kp.publicKey, purpose: "evidence_checkpoint", status: "active" }],
+      { expectedPurpose: "approval" }
+    );
+    expect(wrongPurpose.ok).toBe(false);
+    expect(wrongPurpose.reason).toMatch(/purpose/i);
+
+    // Before not_before rejected
+    const tooEarly = verifySignedEnvelopeWithKeyHistory(signed, [
+      {
+        kid: "k-life-1",
+        public_key_pem: kp.publicKey,
+        purpose: "approval",
+        status: "active",
+        not_before: "2026-12-28T13:00:00.000Z",
+      },
+    ]);
+    expect(tooEarly.ok).toBe(false);
+    expect(tooEarly.reason).toMatch(/not_before/i);
+
+    // Revoked key fails closed by default even with compromised_at after signing time
+    const revokedKey = {
+      kid: "k-life-1",
+      public_key_pem: kp.publicKey,
+      purpose: "approval" as const,
+      status: "revoked" as const,
+      revoked_at: "2026-12-28T15:00:00.000Z",
+      compromised_at: "2026-12-28T14:00:00.000Z",
+    };
+    expect(verifySignedEnvelopeWithKeyHistory(signed, [revokedKey]).ok).toBe(false);
+
+    // Explicit pre-compromise historical check succeeds with warning ONLY when signed strictly before compromised_at
+    const preComp = verifySignedEnvelopeWithKeyHistory(signed, [revokedKey], {
+      expectedPurpose: "approval",
+      allowPreCompromiseHistorical: true,
+    });
+    expect(preComp.ok).toBe(true);
+    expect(preComp.warning).toMatch(/KEY_REVOKED_POST_SIGNING/);
+
+    // Post-compromise signature MUST still fail even with allowPreCompromiseHistorical
+    const postComp = verifySignedEnvelopeWithKeyHistory(
+      signed,
+      [{ ...revokedKey, compromised_at: "2026-12-28T11:00:00.000Z" }],
+      { expectedPurpose: "approval", allowPreCompromiseHistorical: true }
+    );
+    expect(postComp.ok).toBe(false);
+    expect(postComp.reason).toMatch(/compromise/i);
+  });
+
+  it("matches all expanded canonicalization edge-case vectors byte-for-byte in zero-dep offline verifier", () => {
+    const vectors = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../fixtures/audit-event-v2-vectors.json"), "utf8")
+    ) as {
+      v2_edge_case_event: ExportedAuditEvent;
+      v2_edge_case_canonical_preimage: string;
+      canonicalization_edge_cases: Array<{
+        name: string;
+        input: unknown;
+        canonical_json: string;
+        sha256: string;
+      }>;
+    };
+
+    for (const tc of vectors.canonicalization_edge_cases) {
+      expect(canonicalizeJsonOffline(tc.input), `${tc.name} canonical JSON`).toBe(tc.canonical_json);
+      expect(sha256Offline(tc.input), `${tc.name} sha256`).toBe(tc.sha256);
+    }
+
+    const verified = verifyOfflineBundle({ bundle: { events: [vectors.v2_edge_case_event] } });
+    expect(verified.ok).toBe(true);
+    expect(verified.aggregates[0].v2_events).toBe(1);
+    expect(verified.aggregates[0].last_digest).toBe(vectors.v2_edge_case_event.digest);
   });
 });

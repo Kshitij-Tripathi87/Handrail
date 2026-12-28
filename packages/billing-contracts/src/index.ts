@@ -105,7 +105,7 @@ export const DEFAULT_PLANS: Record<string, PlanDefinition> = {
     monthly_proposal_quota: 10_000,
     max_active_edges: 1,
     max_active_seats: 10,
-    evidence_retention_days: 14,
+    evidence_retention_days: 90,
     provider_plan_id: null,
     target_writes_authorized: false,
   },

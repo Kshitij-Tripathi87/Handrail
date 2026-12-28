@@ -135,6 +135,7 @@ jobs:
           --health-retries 5
     env:
       HANDRAIL_TEST_ENGINES: postgres
+      HANDRAIL_REQUIRE_PG_READONLY: "1"
       TARGET_DATABASE_URL: postgres://handrail_test:handrail_test_only@127.0.0.1:5432/handrail_target_test
     steps:
       - name: Checkout exact SHA-256 source commit
@@ -617,6 +618,7 @@ jobs:
               psql "$SOURCE_DB_URL" -f /work/db/migrations/007_edge_credentials_and_enrollment.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/008_durable_notification_envelopes.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/009_durable_billing_and_seat_caps.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/010_evidence_v2_and_key_lifecycle.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
             '

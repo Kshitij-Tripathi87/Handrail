@@ -1,21 +1,25 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
+  assertCanonicalAuditValue,
   assertValidOrganizationTransition,
   canonicalizeJson,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   HumanRbacRole,
+  normalizeAuditTimestamp,
   RbacRole,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AuditEventHashVersion,
   type EdgeTaskType,
   type InvitationStatus,
   type MembershipStatus,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SigningKeyPurpose,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
@@ -23,12 +27,14 @@ import {
   computeNextSubscriptionFromWebhook,
   FALLBACK_BILLING_PLANS,
   hashAuditEvent,
+  hashAuditEventV2,
   type ActionDefinitionRow,
   type AgentCheckpointRow,
   type AgentClientRow,
   type AgentRunRow,
   type AgentStepRow,
   type ApprovalDecisionRow,
+  type AuditEventAppendInput,
   type AuditEventRow,
   type BillingAuditEventRow,
   type BillingInvoiceRow,
@@ -169,7 +175,28 @@ function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
 }
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
+  private evidenceV2SchemaPromise: Promise<boolean> | null = null;
+
   constructor(private readonly pool: Pool) {}
+
+  private hasEvidenceV2Schema(client?: PoolClient): Promise<boolean> {
+    if (!this.evidenceV2SchemaPromise) {
+      const executor = client ?? this.pool;
+      this.evidenceV2SchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.columns
+           WHERE table_schema = 'public'
+             AND (
+               (table_name = 'audit_events' AND column_name = 'hash_version')
+               OR (table_name = 'signing_keys' AND column_name = 'purpose')
+             )`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 2)
+        .catch(() => false);
+    }
+    return this.evidenceV2SchemaPromise;
+  }
 
   /**
    * Executes a transaction scoped strictly to `tenantId` via transaction-local
@@ -197,13 +224,17 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
    */
   private async appendAudit(
     client: PoolClient,
-    ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">
+    ev: AuditEventAppendInput
   ): Promise<void> {
+    const occurredAt = normalizeAuditTimestamp(ev.occurred_at);
+    assertCanonicalAuditValue(ev.payload, "$.payload");
+    const hasEvidenceV2 = await this.hasEvidenceV2Schema(client);
+
     await client.query(
       `INSERT INTO evidence_heads (tenant_id, aggregate_id, last_sequence, last_digest, updated_at)
        VALUES ($1, $2, 0, NULL, $3)
        ON CONFLICT (tenant_id, aggregate_id) DO NOTHING`,
-      [ev.tenant_id, ev.aggregate_id, ev.occurred_at]
+      [ev.tenant_id, ev.aggregate_id, occurredAt]
     );
 
     const headRes = await client.query<{ last_sequence: string; last_digest: string | null }>(
@@ -216,7 +247,50 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const head = headRes.rows[0];
     const seq = head ? Number(head.last_sequence) + 1 : 1;
     const prevHash = head?.last_digest ?? null;
-    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, ev.occurred_at);
+
+    if (hasEvidenceV2) {
+      const digest = hashAuditEventV2({
+        tenantId: ev.tenant_id,
+        aggregateId: ev.aggregate_id,
+        eventId: ev.id,
+        sequence: seq,
+        eventType: ev.event_type,
+        actorId: ev.actor_id,
+        actorRole: ev.actor_role,
+        payload: ev.payload,
+        previousDigest: prevHash,
+        occurredAt,
+      });
+
+      await client.query(
+        `INSERT INTO audit_events (
+          id, tenant_id, aggregate_id, sequence, hash_version, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at
+        ) VALUES ($1, $2, $3, $4, 'v2', $5, $6, $7, $8::jsonb, $9, $10, $11)`,
+        [
+          ev.id,
+          ev.tenant_id,
+          ev.aggregate_id,
+          seq,
+          ev.event_type,
+          ev.actor_id,
+          ev.actor_role,
+          canonicalizeJson(ev.payload),
+          prevHash,
+          digest,
+          occurredAt,
+        ]
+      );
+
+      await client.query(
+        `UPDATE evidence_heads
+         SET last_sequence = $1, last_digest = $2, last_hash_version = 'v2', updated_at = $3
+         WHERE tenant_id = $4 AND aggregate_id = $5`,
+        [seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id]
+      );
+      return;
+    }
+
+    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, occurredAt);
 
     await client.query(
       `INSERT INTO audit_events (
@@ -233,7 +307,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         canonicalizeJson(ev.payload),
         prevHash,
         digest,
-        ev.occurred_at,
+        occurredAt,
       ]
     );
 
@@ -241,7 +315,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       `UPDATE evidence_heads
        SET last_sequence = $1, last_digest = $2, updated_at = $3
        WHERE tenant_id = $4 AND aggregate_id = $5`,
-      [seq, digest, ev.occurred_at, ev.tenant_id, ev.aggregate_id]
+      [seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id]
     );
   }
 
@@ -251,28 +325,128 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     ]);
   }
 
-  async getSigningKeys(includeRetired = false): Promise<SigningKeyRow[]> {
+  async getSigningKeys(includeRetired = false, purpose?: SigningKeyPurpose): Promise<SigningKeyRow[]> {
+    const hasEvidenceV2 = await this.hasEvidenceV2Schema();
+    if (hasEvidenceV2) {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (!includeRetired) {
+        clauses.push(`status IN ('active', 'grace')`);
+      }
+      if (purpose) {
+        params.push(purpose);
+        clauses.push(`purpose = $${params.length}`);
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const res = await this.pool.query(
+        `SELECT kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+         FROM signing_keys${where}`,
+        params
+      );
+      return res.rows.map((r) => ({
+        kid: String(r.kid),
+        public_key_pem: String(r.public_key_pem),
+        purpose: (r.purpose ? String(r.purpose) : "approval") as SigningKeyPurpose,
+        status: r.status as SigningKeyRow["status"],
+        not_before: r.not_before ? new Date(String(r.not_before)).toISOString() : null,
+        not_after: r.not_after ? new Date(String(r.not_after)).toISOString() : null,
+        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+        compromised_at: r.compromised_at ? new Date(String(r.compromised_at)).toISOString() : null,
+        revocation_reason: r.revocation_reason ? String(r.revocation_reason) : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      }));
+    }
+
     const res = includeRetired
       ? await this.pool.query(`SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys`)
       : await this.pool.query(
-          `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status != 'retired'`
+          `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status IN ('active', 'grace')`
         );
-    return res.rows.map((r) => ({
+    const mapped: SigningKeyRow[] = res.rows.map((r) => ({
       kid: String(r.kid),
       public_key_pem: String(r.public_key_pem),
+      purpose: "approval",
       status: r.status as SigningKeyRow["status"],
+      not_before: null,
       not_after: r.not_after ? new Date(String(r.not_after)).toISOString() : null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: new Date(String(r.created_at)).toISOString(),
     }));
+    return purpose ? mapped.filter((k) => k.purpose === purpose) : mapped;
   }
 
   async upsertSigningKey(key: SigningKeyRow): Promise<void> {
+    if (key.not_before && key.not_after && Date.parse(key.not_before) > Date.parse(key.not_after)) {
+      throw new HandrailError("INVALID_REQUEST", "Signing key not_before cannot be after not_after");
+    }
+    if (key.compromised_at && key.status !== "revoked") {
+      throw new HandrailError("INVALID_REQUEST", "Signing key compromised_at requires status 'revoked'");
+    }
+    const hasEvidenceV2 = await this.hasEvidenceV2Schema();
+    if (hasEvidenceV2) {
+      await this.pool.query(
+        `INSERT INTO signing_keys (
+          kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (kid) DO UPDATE SET
+          public_key_pem = EXCLUDED.public_key_pem,
+          purpose = EXCLUDED.purpose,
+          status = EXCLUDED.status,
+          not_before = EXCLUDED.not_before,
+          not_after = EXCLUDED.not_after,
+          revoked_at = EXCLUDED.revoked_at,
+          compromised_at = EXCLUDED.compromised_at,
+          revocation_reason = EXCLUDED.revocation_reason`,
+        [
+          key.kid,
+          key.public_key_pem,
+          key.purpose ?? "approval",
+          key.status,
+          key.not_before ?? null,
+          key.not_after,
+          key.revoked_at ?? null,
+          key.compromised_at ?? null,
+          key.revocation_reason ?? null,
+          key.created_at,
+        ]
+      );
+      return;
+    }
     await this.pool.query(
       `INSERT INTO signing_keys (kid, public_key_pem, status, not_after, created_at)
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (kid) DO UPDATE SET public_key_pem = EXCLUDED.public_key_pem, status = EXCLUDED.status, not_after = EXCLUDED.not_after`,
       [key.kid, key.public_key_pem, key.status, key.not_after, key.created_at]
     );
+  }
+
+  async revokeSigningKey(params: {
+    kid: string;
+    revokedAt: string;
+    compromisedAt?: string | null;
+    reason: string;
+  }): Promise<boolean> {
+    const hasEvidenceV2 = await this.hasEvidenceV2Schema();
+    if (!hasEvidenceV2) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Signing key revocation requires migration 010_evidence_v2_and_key_lifecycle.sql"
+      );
+    }
+    const revokedAt = normalizeAuditTimestamp(params.revokedAt);
+    const compromisedAt = params.compromisedAt ? normalizeAuditTimestamp(params.compromisedAt) : null;
+    const res = await this.pool.query(
+      `UPDATE signing_keys
+       SET status = 'revoked',
+           revoked_at = COALESCE(revoked_at, $2),
+           compromised_at = COALESCE($3, compromised_at),
+           revocation_reason = $4
+       WHERE kid = $1`,
+      [params.kid, revokedAt, compromisedAt, params.reason]
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   async getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null> {
@@ -1173,6 +1347,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         tenant_id: String(r.tenant_id),
         aggregate_id: String(r.aggregate_id),
         sequence: Number(r.sequence),
+        hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
         event_type: String(r.event_type),
         actor_id: String(r.actor_id),
         actor_role: String(r.actor_role),
@@ -1206,6 +1381,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         tenant_id: String(r.tenant_id),
         aggregate_id: String(r.aggregate_id),
         sequence: Number(r.sequence),
+        hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
         event_type: String(r.event_type),
         actor_id: String(r.actor_id),
         actor_role: String(r.actor_role),
@@ -3197,7 +3373,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async appendTenantAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendTenantAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     await this.runInTenantTx(ev.tenant_id, async (client) => {
       await this.appendAudit(client, ev);
     });
@@ -3809,7 +3985,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async appendAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     await this.runInTenantTx(ev.tenant_id, async (client) => {
       await this.appendAudit(client, ev);
     });
