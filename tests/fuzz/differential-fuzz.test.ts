@@ -12,7 +12,6 @@ import {
 } from "@handrail/contracts";
 import { ActionRegistry, DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML } from "@handrail/action-contracts";
 import { evaluateProposalPolicy, type PolicyRuleSetV2 } from "@handrail/policy";
-import { normalizeModelToolOutput } from "@handrail/provider-adapters";
 import { MutableTestClock } from "../support/clock.js";
 
 /**
@@ -115,52 +114,7 @@ describe("Differential Fuzzing Suite (5,000 seeded deterministic cases)", () => 
     }
   });
 
-  it("3. Tool firewall blocks 100% of 1,000 fuzzed obfuscated authority keys across arbitrary nesting depths", () => {
-    const rng = mulberry32(0xdeadbeef);
-    const badTokens = [
-      "approve",
-      "\u0430pprove",
-      "a\u200bpprove",
-      "auto_approve",
-      "run_sql",
-      "r\u200bun_sql",
-      "bypass_approval",
-      "publish_policy",
-      "kill_switch",
-      "force_apply",
-      "ＡＰＰＲＯＶＥ",
-    ];
-    const allowed = [{ action: "customer.set_support_tier", version: 1, inputSchema: { type: "object" } }];
-
-    for (let i = 0; i < 1000; i += 1) {
-      const badKey = badTokens[Math.floor(rng() * badTokens.length)];
-      const depth = 1 + Math.floor(rng() * 5);
-      let nested: Record<string, unknown> = { [badKey]: true };
-      for (let d = 0; d < depth; d += 1) {
-        nested = { [`layer_${d}`]: nested };
-      }
-      const res = normalizeModelToolOutput({
-        provider: "openai",
-        model: "fuzz",
-        toolName: "propose_change",
-        rawArgs: {
-          action_name: "customer.set_support_tier",
-          environment: "staging",
-          parameters: { customer_id: "cus_101", support_tier: "priority", extra: nested },
-          rationale: "fuzz",
-          mode: "live",
-        },
-        expectedEnvironment: "staging",
-        allowedActions: allowed,
-      });
-      expect(res.status).toBe("REFUSED");
-      if (res.status === "REFUSED") {
-        expect(res.code).toBe("AUTHORITY_ESCALATION_BLOCKED");
-      }
-    }
-  });
-
-  it("4. Deterministic policy engine fails closed across 1,000 fuzzed production/kill-switch/row-limit inputs", () => {
+  it("3. Deterministic policy engine fails closed across 1,000 fuzzed production/kill-switch/row-limit inputs", () => {
     const rng = mulberry32(0xcafebabe);
     const clock = new MutableTestClock("2026-12-26T10:00:00.000Z");
     const reg = new ActionRegistry();

@@ -3,7 +3,6 @@ import { generateKeyPairSync } from "node:crypto";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
-  DEMO_ACCOUNT_SET_SUPPORT_TIER_YAML,
   signEnvelope,
   verifyEnvelope,
   type SignedPolicyBundle,
@@ -13,7 +12,6 @@ describe("@handrail/action-contracts", () => {
   it("registers default YAML actions and rejects unregistered actions (T02)", () => {
     const registry = new ActionRegistry();
     registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
-    registry.registerYaml(DEMO_ACCOUNT_SET_SUPPORT_TIER_YAML);
 
     const def = registry.get("customer.set_support_tier", 1);
     expect(def.target.table).toBe("customers");

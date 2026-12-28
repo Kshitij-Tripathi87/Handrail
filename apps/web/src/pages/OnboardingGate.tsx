@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Building2, CheckCircle2, KeyRound, MailPlus, PlusCircle } from "lucide-react";
-import { consoleApi, ConsoleApiError, type IdentitySessionInfo, type SessionInfo } from "./api";
-import { DeploymentBoundaryBanner } from "./components/DeploymentBoundaryBanner";
+import { consoleApi, ConsoleApiError, type IdentitySessionInfo, type SessionInfo } from "../api";
+import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
 
 /**
  * First-Login Unbound Identity Onboarding Gate.

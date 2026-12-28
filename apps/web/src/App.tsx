@@ -9,7 +9,6 @@ import {
   CreditCard,
   Database,
   FileText,
-  FlaskConical,
   KeyRound,
   LayoutDashboard,
   Menu,
@@ -18,8 +17,8 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { OnboardingGate } from "./OnboardingGate";
-import { OrganizationPage } from "./OrganizationConsole";
+import { OnboardingGate } from "./pages/OnboardingGate";
+import { OrganizationPage } from "./pages/OrganizationPage";
 import { StatusBadge } from "./components/StatusBadge";
 import { isReadOnlyObserver } from "./lib/rbac";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -28,7 +27,6 @@ import { ActionsPage } from "./pages/ActionsPage";
 import { PoliciesPage } from "./pages/PoliciesPage";
 import { SystemsPage } from "./pages/SystemsPage";
 import { AgentsPage } from "./pages/AgentsPage";
-import { EvaluationsPage } from "./pages/EvaluationsPage";
 import { EvidencePage } from "./pages/EvidencePage";
 import { BillingPage } from "./pages/BillingPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -68,7 +66,6 @@ const NAV_ITEMS: readonly NavItem[] = [
   { to: "/actions", label: "Actions", icon: Activity, group: "Operations" },
   { to: "/policies", label: "Policies", icon: Shield, group: "Governance" },
   { to: "/evidence", label: "Evidence", icon: FileText, group: "Governance" },
-  { to: "/evaluations", label: "Evaluations", icon: FlaskConical, group: "Governance", demoOnly: true },
   { to: "/systems", label: "Systems", icon: Database, group: "Infrastructure" },
   { to: "/agents", label: "Agents", icon: Bot, group: "Infrastructure" },
   { to: "/organization", label: "Organization", icon: Building2, group: "Account" },
@@ -330,10 +327,6 @@ function ConsoleShell({
                 element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
               />
               <Route path="/billing" element={<BillingPage session={session} />} />
-              <Route
-                path="/evaluations"
-                element={demoStatus?.enabled ? <EvaluationsPage /> : <NotFoundPage />}
-              />
               <Route path="/evidence" element={<EvidencePage session={session} />} />
               <Route
                 path="/settings"

@@ -1,6 +1,0 @@
-# Compatibility wrapper pointing developers to the isolated local synthetic demo.
-# For partner pilot deployments, NEVER use this file; deploy the split manifests:
-#   1. deploy/compose/compose.pilot-control-plane.yaml
-#   2. deploy/compose/compose.pilot-edge.yaml
-include:
-  - path: ./compose.local-demo.yaml

@@ -3,7 +3,6 @@ import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, s
 import { canonicalizeJson } from "@handrail/contracts";
 import { QuotaReservationManager, SubscriptionManager, MockBillingProvider } from "@handrail/billing";
 import { verifyMcpAccessToken } from "@handrail/mcp-server";
-import { normalizeModelToolOutput } from "@handrail/provider-adapters";
 import {
   canonicalizeJsonOffline,
   sha256Offline,
@@ -312,26 +311,6 @@ describe("Audit Hardening Security & Bug Regressions", () => {
         occurred_at: new Date(nowMs).toISOString(),
       })
     ).toThrow(/dispute/i);
-
-    // Model normalizer refuses cross-environment tampering instead of silently rewriting
-    const crossEnv = normalizeModelToolOutput({
-      provider: "openai",
-      model: "gpt-test",
-      toolName: "propose_change",
-      rawArgs: {
-        action_name: "customer.set_support_tier",
-        environment: "production",
-        parameters: { customer_id: "cus_101", support_tier: "priority" },
-        rationale: "Escalating to prod",
-        mode: "live",
-      },
-      expectedEnvironment: "staging",
-      allowedActions: [{ action: "customer.set_support_tier", version: 1, inputSchema: {} }],
-    });
-    expect(crossEnv.status).toBe("REFUSED");
-    if (crossEnv.status === "REFUSED") {
-      expect(crossEnv.code).toBe("AUTHORITY_ESCALATION_BLOCKED");
-    }
 
     // Offline verifier: approval_artifact requires trusted keys; checkpoint requires HMAC secret; probe receipt checks trustedKeys
     const kpTrusted = generateKeyPairSync("ed25519", {

@@ -14,10 +14,10 @@ import {
   Undo2,
   XCircle,
 } from "lucide-react";
-import type { ProposalDetailResponse, ProposalEventRow, SessionInfo } from "./api";
-import { CopyExample } from "./components/CopyExample";
-import { buildPortableEvidenceBundle, triggerJsonDownload } from "./lib/evidenceBundle";
-import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "./lib/rbac";
+import type { ProposalDetailResponse, ProposalEventRow, SessionInfo } from "../api";
+import { CopyExample } from "./CopyExample";
+import { buildPortableEvidenceBundle, triggerJsonDownload } from "../lib/evidenceBundle";
+import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "../lib/rbac";
 
 type StageState = "done" | "active" | "blocked" | "skipped" | "pending";
 
