@@ -9,7 +9,7 @@ import { EdgeGateway, EdgeLocalStore } from "@handrail/edge-gateway-core";
 import { createSqliteAdapter } from "@handrail/db-adapters";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createInjectEdgeClient, createFullPilotHarness } from "../support/integration-harness.js";
+import { createFullPilotHarness, createInjectEdgeClient } from "../support/integration-harness.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const WEB_DIST = resolve(ROOT, "apps/web/dist");
@@ -235,7 +235,11 @@ describe("real Chromium shadow observer console", () => {
       });
       expect(proposal.statusCode).toBe(202);
 
-      browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, args: ["--no-sandbox"] });
+      browser = await chromium.launch({
+        headless: true,
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        args: ["--no-sandbox"],
+      });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       page.on("pageerror", (err: Error) => browserErrors.push(err.message));
 
@@ -450,13 +454,16 @@ describe("real Chromium shadow observer console", () => {
       const apiUrl = await api.listen({ host: "127.0.0.1", port: 0 });
       apiPort = Number(new URL(apiUrl).port);
 
-      browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, args: ["--no-sandbox"] });
+      browser = await chromium.launch({
+        headless: true,
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        args: ["--no-sandbox"],
+      });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       page.on("pageerror", (err: Error) => browserErrors.push(err.message));
 
-      await page.clock.setFixedTime(harness.clock.nowDate());
-
       // 1. OIDC PKCE first login with 0 existing orgs -> lands directly on OnboardingGate
+      await page.clock.setFixedTime(harness.clock.nowDate());
       await page.goto(`${baseUrl}/settings`);
       await page.getByRole("link", { name: /Sign In with OIDC/i }).click();
       await page.getByRole("link", { name: "Continue as founder" }).click();
@@ -466,43 +473,80 @@ describe("real Chromium shadow observer console", () => {
       await page.getByRole("button", { name: "Create organization" }).click();
 
       // 2. Lands inside Console -> Enroll outbound-only Edge Gateway on /systems
-      await page.getByRole("link", { name: "Systems" }).waitFor({ state: "visible", timeout: 15_000 });
-      await page.getByRole("link", { name: "Systems" }).click();
+      const nav = page.getByRole("navigation", { name: "Main navigation" });
+      await nav.getByRole("link", { name: "Systems", exact: true }).waitFor({ state: "visible", timeout: 15_000 });
+      await nav.getByRole("link", { name: "Systems", exact: true }).click();
       await page.getByPlaceholder("edge-aws-prod-shadow-01").fill("edge-veridian-01");
-      const enrollment = page.waitForResponse((r: {url(): string}) => r.url().endsWith("/edges/enroll"));
+      const enrollment = page.waitForResponse((r: { url(): string }) => r.url().endsWith("/edges/enroll"));
       await page.getByRole("button", { name: "Enroll Edge" }).click();
-      const {edge: credential, enrollment_env: vars, token} = await (await enrollment).json();
+      const { edge: credential, enrollment_env: vars, token } = await (await enrollment).json();
       await page.getByText(/HANDRAIL_EDGE_TOKEN=hr_edg_/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByRole("tab", { name: "Kubernetes Helm" }).click();
+      await page.getByText(/helm upgrade --install/i).waitFor({ state: "visible" });
+      await page.getByRole("button", { name: "Hide credential" }).click();
 
-      // 3. Register least-privilege scoped agent on /agents
-      await page.getByRole("link", { name: "Agents" }).click();
+      // 3. Register least-privilege scoped agent on /agents and inspect TS + Python SDK snippets
+      await nav.getByRole("link", { name: "Agents", exact: true }).click();
       await page.getByPlaceholder("agent-support-triage").fill("agent-veridian-shadow");
-      const registration = page.waitForResponse((r: {url(): string; request(): {method(): string}}) => r.url().endsWith("/v1/agents") && r.request().method() === "POST");
+      const registration = page.waitForResponse(
+        (r: { url(): string; request(): { method(): string } }) =>
+          r.url().endsWith("/v1/agents") && r.request().method() === "POST"
+      );
       await page.getByRole("button", { name: "Register agent" }).click();
       const agent = await (await registration).json();
       const sample = await page.getByLabel("TypeScript example").textContent();
-      const pythonSample = await page.getByLabel("Python example").textContent();
       expect(sample).toContain("proposeChange");
       expect(sample.includes(agent.token)).toBe(false);
-      await page.getByRole("link", { name: "Overview", exact: true }).click();
+
+      await page.getByRole("tab", { name: "Python SDK" }).click();
+      const pythonSample = await page.getByLabel("Python example").textContent();
+      expect(pythonSample).toContain("propose_change");
+      expect(pythonSample.includes(agent.token)).toBe(false);
+      await page.getByRole("button", { name: "Hide token" }).click();
+
+      // 3b. Overview resumes live checklist: Edge is enrolled but MUST show Waiting for first heartbeat
+      await nav.getByRole("link", { name: "Overview", exact: true }).click();
       await page.reload();
-      await page.getByText("Waiting for first heartbeat").waitFor();
+      await page.getByText(/Waiting for first heartbeat/i).first().waitFor({ state: "visible", timeout: 10_000 });
+      const evidenceDir = join(ROOT, "test-results");
+      mkdirSync(evidenceDir, { recursive: true });
+      await page.screenshot({ path: join(evidenceDir, "activation-waiting-heartbeat.png"), fullPage: true });
       for (const width of [390, 768, 1440]) {
-        await page.setViewportSize({width, height: 844});
+        await page.setViewportSize({ width, height: 844 });
         expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
       }
+      // Verify mobile collapsible menu toggles cleanly at 390px
+      await page.setViewportSize({ width: 390, height: 844 });
+      const mobileMenuBtn = page.getByRole("button", { name: "Toggle navigation menu" });
+      await mobileMenuBtn.click();
+      expect(await mobileMenuBtn.getAttribute("aria-expanded")).toBe("true");
+      await page.keyboard.press("Escape");
+      expect(await mobileMenuBtn.getAttribute("aria-expanded")).toBe("false");
+      await page.setViewportSize({ width: 1440, height: 1000 });
+
+      // 3c. Run real Edge Gateway heartbeat + execute copied TS & Python snippets live -> verify zero target writes
       const local = new EdgeLocalStore(":memory:");
       try {
         const edge = new EdgeGateway({
-          config: {edgeId: credential.edge_id, tenantId: vars.HANDRAIL_TENANT_ID,
-            environmentId: credential.environment_id, environmentName: vars.HANDRAIL_ENVIRONMENT_NAME,
-            shadowOnly: true, policyBundleMaxAgeSeconds: 300, undoWindowSeconds: 3600,
-            preimageKeyId: harness.preimageKeyId, preimageKeysById: harness.preimageKeysById},
+          config: {
+            edgeId: credential.edge_id,
+            tenantId: vars.HANDRAIL_TENANT_ID,
+            environmentId: credential.environment_id,
+            environmentName: vars.HANDRAIL_ENVIRONMENT_NAME,
+            shadowOnly: true,
+            policyBundleMaxAgeSeconds: 300,
+            undoWindowSeconds: 3600,
+            preimageKeyId: harness.preimageKeyId,
+            preimageKeysById: harness.preimageKeysById,
+          },
           client: createInjectEdgeClient(() => harness.app, token, vars.HANDRAIL_TENANT_ID, credential.environment_id),
-          adapters: {crm_primary: createSqliteAdapter(harness.targetHandle.db)}, localStore: local,
+          adapters: { crm_primary: createSqliteAdapter(harness.targetHandle.db) },
+          localStore: local,
           now: () => harness.clock.nowDate(),
         });
         await edge.refreshBundle();
+
+        // Expired Edge credential check-in is rejected
         const currentTime = harness.clock.nowIso();
         harness.clock.setIso(credential.expires_at);
         try {
@@ -510,40 +554,73 @@ describe("real Chromium shadow observer console", () => {
         } finally {
           harness.clock.setIso(currentTime);
         }
+
+        // Valid Edge heartbeat succeeds
         await edge.sendHeartbeat();
         const before = harness.queryTarget("SELECT * FROM customers WHERE customer_id = ?", ["cus_101"]);
         expect(before).toHaveLength(1);
+
+        // Execute copied TypeScript and Python snippets live against the running Control Plane
         const run = promisify(execFile);
-        const env = {...process.env, HANDRAIL_CUSTOMER_ID: "cus_101", HANDRAIL_TOKEN: agent.token,
-          PYTHONPATH: resolve(ROOT, "packages/sdk-python/src")};
-        const js = await run(process.execPath, ["--input-type=module", "--eval", sample], {cwd: resolve(ROOT, "tests"), env});
-        const py = await run("python", ["-c", pythonSample], {env});
+        const sdkEnv = {
+          ...process.env,
+          HANDRAIL_CUSTOMER_ID: "cus_101",
+          HANDRAIL_TOKEN: agent.token,
+          PYTHONPATH: resolve(ROOT, "packages/sdk-python/src"),
+          NO_PROXY: "127.0.0.1,localhost",
+          HTTP_PROXY: "",
+          HTTPS_PROXY: "",
+          http_proxy: "",
+          https_proxy: "",
+        };
+        const js = await run(process.execPath, ["--input-type=module", "--eval", sample], {
+          cwd: resolve(ROOT, "tests"),
+          env: sdkEnv,
+        });
+        const py = await run("python", ["-c", pythonSample], { env: sdkEnv });
         expect(js.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+        // Same Idempotency-Key returns exact same proposal ID
         expect(py.stdout.trim()).toBe(js.stdout.trim());
+
         expect(await edge.pollOnce()).toBe(true);
         expect(harness.queryTarget("SELECT * FROM customers WHERE customer_id = ?", ["cus_101"])).toEqual(before);
         expect(harness.queryTarget("SELECT * FROM handrail_execution_receipt")).toHaveLength(0);
+
+        // Inspect verified shadow preview & policy decision from Overview deep link
         await page.reload();
-        await page.getByRole("link", {name: "Inspect shadow result"}).click();
-        await page.getByText("Shadow-only (no write)", {exact: true}).waitFor();
-        await page.getByText("Policy decision: REQUIRE_APPROVAL", {exact: true}).waitFor();
-        await page.getByRole("link", {name: "Systems", exact: true}).click();
-        await page.getByRole("button", {name: "Revoke", exact: true}).click();
-        await page.getByText("Revoked", {exact: true}).first().waitFor();
+        await page.getByRole("link", { name: "Inspect shadow result" }).first().click();
+        await page.getByText("Shadow-only (no write)", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByText("Policy decision: REQUIRE_APPROVAL", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "shadow-proposal-inspector.png"), fullPage: true });
+
+        // Revoke Edge credential via confirmation dialog -> subsequent heartbeats rejected -> Overview reflects revoked state
+        await nav.getByRole("link", { name: "Systems", exact: true }).click();
+        await page.getByRole("button", { name: "Revoke", exact: true }).click();
+        await page.getByLabel(/Audit Reason/i).fill("Rotate shadow Edge token");
+        await page.getByRole("button", { name: "Revoke Credential" }).click();
+        await page.getByText("Revoked", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
         await expect(edge.sendHeartbeat()).rejects.toThrow();
-        await page.getByRole("link", {name: "Overview", exact: true}).click();
-        await page.getByText(/Credential expired or revoked/).waitFor();
+
+        await nav.getByRole("link", { name: "Overview", exact: true }).click();
+        await page.getByText(/Credential expired or revoked/i).waitFor({ state: "visible", timeout: 10_000 });
       } finally {
         local.close();
       }
 
       // 4. Deterministic Policy Simulation on /policies
-      await page.getByRole("link", { name: "Policies" }).click();
+      await nav.getByRole("link", { name: "Policies", exact: true }).click();
       await page.getByRole("button", { name: /Simulate policy/i }).click();
       await page.getByText(/Decision: REQUIRE_APPROVAL/i).waitFor({ state: "visible", timeout: 10_000 });
 
-      // 5. Organization Console & Gate G7 boundary verification
-      await page.getByRole("link", { name: "Organization" }).click();
+      // 5. Usage & Billing clarity + Evidence + Organization Console & Gate G7 boundary verification
+      await nav.getByRole("link", { name: "Usage & Billing", exact: true }).click();
+      await page.getByRole("heading", { name: /Usage & Billing/i }).waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
+
+      await nav.getByRole("link", { name: "Evidence", exact: true }).click();
+      await page.getByText(/Verification Boundary Disclosure/i).waitFor({ state: "visible", timeout: 10_000 });
+
+      await nav.getByRole("link", { name: "Organization", exact: true }).click();
       await page.getByText("Veridian Labs").first().waitFor({ state: "visible", timeout: 10_000 });
       await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
       expect(await page.getByRole("button", { name: /Enable.*Write/i }).count()).toBe(0);
@@ -556,8 +633,6 @@ describe("real Chromium shadow observer console", () => {
       expect(horizontalOverflow).toBeLessThanOrEqual(1);
       expect(browserErrors).toEqual([]);
 
-      const evidenceDir = join(ROOT, "test-results");
-      mkdirSync(evidenceDir, { recursive: true });
       await page.screenshot({ path: join(evidenceDir, "hosted-onboarding-console.png"), fullPage: true });
     } finally {
       if (browser) await browser.close().catch(() => undefined);

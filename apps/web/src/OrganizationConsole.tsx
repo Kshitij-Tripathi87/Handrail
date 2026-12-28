@@ -7,6 +7,7 @@ import {
   Lock,
   MailPlus,
   PlusCircle,
+  RefreshCw,
   Settings2,
   ShieldAlert,
   Users,
@@ -24,8 +25,23 @@ import {
   type ProposalEventRow,
   type SessionInfo,
 } from "./api";
+import { ConfirmationDialog } from "./components/ConfirmationDialog";
+import { HUMAN_ROLE_DEFINITIONS } from "./lib/roles";
 
 const HUMAN_ROLE_OPTIONS = ["auditor", "reviewer", "policy_admin", "security_admin", "org_owner"] as const;
+
+function inviteStatusBadge(status: OrganizationInvitationInfo["status"]): string {
+  switch (status) {
+    case "accepted":
+      return "bg-emerald-100 text-emerald-900";
+    case "pending":
+      return "bg-sky-100 text-sky-900";
+    case "revoked":
+      return "bg-rose-100 text-rose-900";
+    default:
+      return "bg-slate-200 text-slate-700";
+  }
+}
 
 export function OrganizationPage({
   session,
@@ -42,6 +58,7 @@ export function OrganizationPage({
   const [orgAudit, setOrgAudit] = useState<ProposalEventRow[]>([]);
   const [usage, setUsage] = useState<OrganizationUsageInfo | null>(null);
   const [subInfo, setSubInfo] = useState<OrganizationSubscriptionInfo | null>(null);
+  const [loading, setLoading] = useState(true);
 
   // Settings form state
   const [editOpen, setEditOpen] = useState(false);
@@ -61,10 +78,14 @@ export function OrganizationPage({
   const [lifecycleReason, setLifecycleReason] = useState("");
   const [lifecycleTarget, setLifecycleTarget] = useState<"suspended" | "active" | "closing" | null>(null);
 
-  // Member role editor state
+  // Member role editor & status confirmation state
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
   const [memberDraftRoles, setMemberDraftRoles] = useState<string[]>([]);
   const [memberReason, setMemberReason] = useState("");
+  const [memberStatusTarget, setMemberStatusTarget] = useState<{
+    member: OrganizationMemberInfo;
+    nextStatus: "active" | "suspended";
+  } | null>(null);
 
   // Invitations state
   const [inviteEmail, setInviteEmail] = useState("");
@@ -72,6 +93,7 @@ export function OrganizationPage({
   const [lastIssuedToken, setLastIssuedToken] = useState<string | null>(null);
   const [acceptToken, setAcceptToken] = useState("");
 
+  const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -80,6 +102,7 @@ export function OrganizationPage({
 
   const loadAll = useCallback(async () => {
     if (!session) return;
+    setLoading(true);
     setErr(null);
     try {
       const [orgRes, memRes, invRes, usageRes, subRes, notifRes, auditRes] = await Promise.all([
@@ -97,12 +120,12 @@ export function OrganizationPage({
       setEditRetention(String(orgRes.organization.retention_days));
       setEditIdpIssuer(orgRes.organization.idp_issuer ?? "");
       setEditLegalHold(orgRes.organization.legal_hold);
-      setMembers(memRes.members);
-      setInvitations(invRes.invitations);
+      setMembers(Array.isArray(memRes?.members) ? memRes.members : []);
+      setInvitations(Array.isArray(invRes?.invitations) ? invRes.invitations : []);
       setUsage(usageRes);
       setSubInfo(subRes);
-      setNotifications(notifRes.notifications);
-      setOrgAudit(auditRes.events);
+      setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
+      setOrgAudit(Array.isArray(auditRes?.events) ? auditRes.events : []);
       try {
         const discovered = await consoleApi.listIdentityOrganizations();
         setIdentityOrgs(Array.isArray(discovered.organizations) ? discovered.organizations : []);
@@ -111,6 +134,8 @@ export function OrganizationPage({
       }
     } catch (e) {
       setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Failed to load organization data");
+    } finally {
+      setLoading(false);
     }
   }, [session]);
 
@@ -129,6 +154,7 @@ export function OrganizationPage({
   }, [loadAll]);
 
   const handleSwitchOrg = async (tenantId: string) => {
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -138,11 +164,14 @@ export function OrganizationPage({
       setMsg("Switched active organization. Server resolved current roles.");
     } catch (e) {
       setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Organization switch failed");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCreateOrg = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -160,12 +189,15 @@ export function OrganizationPage({
       );
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to create organization");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSaveOrgSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session) return;
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -182,12 +214,15 @@ export function OrganizationPage({
       await loadAll();
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to update organization settings");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleLifecycleTransition = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session || !lifecycleTarget) return;
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -204,11 +239,14 @@ export function OrganizationPage({
       await loadAll();
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Lifecycle transition failed");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSaveMemberRoles = async (userId: string) => {
     if (!session) return;
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -224,30 +262,15 @@ export function OrganizationPage({
       await loadAll();
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to update member roles");
-    }
-  };
-
-  const handleMemberStatus = async (member: OrganizationMemberInfo, nextStatus: "active" | "suspended" | "revoked") => {
-    if (!session) return;
-    setErr(null);
-    setMsg(null);
-    try {
-      await consoleApi.updateMemberStatus(
-        session.tenant_id,
-        member.user_id,
-        nextStatus,
-        `Status set to ${nextStatus} by operator`
-      );
-      setMsg(`Updated membership for ${member.external_subject} to ${nextStatus}.`);
-      await loadAll();
-    } catch (ex) {
-      setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to update member status");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session) return;
+    setBusy(true);
     setErr(null);
     setMsg(null);
     setLastIssuedToken(null);
@@ -261,11 +284,14 @@ export function OrganizationPage({
       await loadAll();
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Invitation failed");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleRevokeInvite = async (inviteId: string) => {
     if (!session) return;
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -274,11 +300,14 @@ export function OrganizationPage({
       await loadAll();
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to revoke invitation");
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleAcceptInvite = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBusy(true);
     setErr(null);
     setMsg(null);
     try {
@@ -289,6 +318,8 @@ export function OrganizationPage({
       setMsg(`Joined ${res.membership.organization_name} with role(s): ${res.membership.roles.join(", ")}`);
     } catch (ex) {
       setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to accept invitation");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -299,7 +330,7 @@ export function OrganizationPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <h1 className="text-xl font-semibold text-slate-900">Organization &amp; Access</h1>
+        <h1 className="text-xl font-semibold text-slate-900">Organization &amp; Team</h1>
         <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           Sign in on the{" "}
           <Link to="/settings" className="underline font-semibold">
@@ -311,14 +342,16 @@ export function OrganizationPage({
     );
   }
 
+  const pendingInvitationsCount = invitations.filter((inv) => inv.status === "pending").length;
+
   return (
-    <div className="space-y-6 min-w-0 overflow-x-hidden">
+    <div className="space-y-5 min-w-0 overflow-x-hidden">
       {/* Header & Organization Switcher / Creation */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <Building2 className="w-5 h-5 text-sky-700" />
-            Organization, Members &amp; Governance
+            <Building2 className="w-5 h-5 text-[#0b5cad]" />
+            Organization, Team &amp; Access
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
             Tenant scope, memberships, and roles are resolved server-side per request under PostgreSQL FORCE RLS.
@@ -331,6 +364,7 @@ export function OrganizationPage({
               <span>Organization:</span>
               <select
                 aria-label="Switch active organization"
+                disabled={busy}
                 value={session.tenant_id}
                 onChange={(e) => void handleSwitchOrg(e.target.value)}
                 className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
@@ -345,17 +379,28 @@ export function OrganizationPage({
           )}
           <button
             type="button"
+            disabled={loading}
+            onClick={() => void loadAll()}
+            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
+          <button
+            type="button"
             onClick={() => setCreateOpen((v) => !v)}
             className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
           >
-            <PlusCircle className="w-3.5 h-3.5 text-sky-700" />
+            <PlusCircle className="w-3.5 h-3.5 text-[#0b5cad]" />
             Create organization
           </button>
         </div>
       </div>
 
       {msg && (
-        <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">{msg}</div>
+        <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+          {msg}
+        </div>
       )}
       {err && (
         <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
@@ -387,7 +432,7 @@ export function OrganizationPage({
               type="text"
               value={newOrgRegion}
               onChange={(e) => setNewOrgRegion(e.target.value)}
-              placeholder="Region (us-east-1)"
+              placeholder="Region metadata (us-east-1)"
               className="rounded border border-slate-300 bg-white px-3 py-1.5 text-sm"
             />
           </div>
@@ -405,7 +450,8 @@ export function OrganizationPage({
             </label>
             <button
               type="submit"
-              className="rounded bg-sky-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800"
+              disabled={busy}
+              className="rounded bg-[#0b5cad] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
             >
               Provision organization
             </button>
@@ -420,14 +466,22 @@ export function OrganizationPage({
         </form>
       )}
 
-      {isOrgAdmin && <Link to="/" className="block text-sm text-sky-800 underline">Organization onboarding progress</Link>}
+      {/* Link to live activation checklist on Overview */}
+      <div className="rounded-md border border-[#dce3ec] bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-slate-600">
+          Track live shadow environment, Edge heartbeat, agent registration, and first proposal readiness on Overview.
+        </span>
+        <Link to="/" className="font-medium text-[#0b5cad] underline">
+          Organization onboarding progress
+        </Link>
+      </div>
 
       {/* Organization Profile, Settings, Lifecycle + Gate G7 Boundary */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-sm">
+        <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3 text-sm">
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-semibold text-slate-900 flex items-center gap-1.5">
-              <Settings2 className="w-4 h-4 text-sky-700" />
+              <Settings2 className="w-4 h-4 text-[#0b5cad]" />
               Organization profile
             </h2>
             {isOrgAdmin && org && org.lifecycle_status !== "closed" && (
@@ -452,7 +506,7 @@ export function OrganizationPage({
                     {org.lifecycle_status.toUpperCase()}
                   </span>
                 </dd>
-                <dt className="text-slate-500">Region</dt>
+                <dt className="text-slate-500">Region metadata</dt>
                 <dd className="font-mono">{org.region}</dd>
                 <dt className="text-slate-500">Evidence retention</dt>
                 <dd className="tabular-nums">{org.retention_days} days</dd>
@@ -514,7 +568,7 @@ export function OrganizationPage({
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label htmlFor="org-region" className="block text-slate-700 mb-1">
-                    Region
+                    Region metadata
                   </label>
                   <input
                     id="org-region"
@@ -564,7 +618,8 @@ export function OrganizationPage({
               <div className="flex gap-2 pt-1">
                 <button
                   type="submit"
-                  className="rounded bg-sky-700 px-3 py-1.5 font-medium text-white hover:bg-sky-800"
+                  disabled={busy}
+                  className="rounded bg-[#0b5cad] px-3 py-1.5 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
                 >
                   Save settings
                 </button>
@@ -605,7 +660,8 @@ export function OrganizationPage({
               <div className="flex gap-2">
                 <button
                   type="submit"
-                  className="rounded bg-rose-700 px-3 py-1 font-medium text-white hover:bg-rose-800"
+                  disabled={busy}
+                  className="rounded bg-rose-700 px-3 py-1 font-medium text-white hover:bg-rose-800 disabled:opacity-50"
                 >
                   Confirm transition
                 </button>
@@ -626,7 +682,7 @@ export function OrganizationPage({
           {!org && <p className="text-xs text-slate-500">Loading profile...</p>}
         </section>
 
-        <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-sm">
+        <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3 text-sm">
           <h2 className="font-semibold text-slate-900 flex items-center gap-1.5">
             <Lock className="w-4 h-4 text-slate-700" />
             Gate G7 Readiness (Read-Only)
@@ -646,14 +702,16 @@ export function OrganizationPage({
         </section>
       </div>
 
-      {/* Usage, Quotas & Entitlement Visibility (Payments Deferred) */}
-      <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+      {/* Plan, Active Seats & Usage Summary (links to dedicated Billing page) */}
+      <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-            <CreditCard className="w-4 h-4 text-sky-700" />
+            <CreditCard className="w-4 h-4 text-[#0b5cad]" />
             Usage, Quotas &amp; Plan Limits
           </h2>
-          <span className="text-xs text-slate-500">Payment gateway integration deferred until post-demo</span>
+          <Link to="/billing" className="text-xs font-medium text-[#0b5cad] hover:underline">
+            Open Usage &amp; Billing details
+          </Link>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
           <div className="rounded border border-slate-200 p-3">
@@ -664,8 +722,10 @@ export function OrganizationPage({
             <div className="font-mono text-slate-500 mt-0.5">
               {subInfo?.subscription.plan_code ?? "shadow_pilot_v1"} ({subInfo?.subscription.state ?? "trialing"})
             </div>
-            <div className="mt-1 text-slate-500">
-              Active human seats: {subInfo?.active_human_seats ?? "Unavailable"}
+            <div className="mt-1 text-slate-600 tabular-nums">
+              Current active human seats:{" "}
+              <strong>{typeof subInfo?.active_human_seats === "number" ? subInfo.active_human_seats : "Unavailable"}</strong>
+              {pendingInvitationsCount > 0 ? ` · ${pendingInvitationsCount} pending invite(s) excluded` : ""}
             </div>
           </div>
           <div className="rounded border border-slate-200 p-3">
@@ -675,28 +735,31 @@ export function OrganizationPage({
               {usage?.monthly_proposal_quota ?? subInfo?.plan.monthly_proposal_quota ?? 10000}
             </div>
             <div className="text-slate-500 mt-0.5 tabular-nums">
-              Approvals: {usage?.totals_by_metric?.["approval.task_created"] ?? 0} | Verified executions:{" "}
+              Approvals: {usage?.totals_by_metric?.["approval.task_created"] ?? 0} · Verified executions:{" "}
               {usage?.totals_by_metric?.["execution.verified"] ?? 0}
             </div>
           </div>
           <div className="rounded border border-slate-200 p-3">
-            <div className="text-slate-500">Entitlement boundary</div>
+            <div className="text-slate-500">Commercial scope</div>
             <div className="font-semibold text-slate-900 mt-1">Zero write authority</div>
             <div className="text-slate-500 mt-0.5">
-              Read-only fallback: {subInfo?.subscription.read_only_enforced ? "ENFORCED" : "Inactive"}
+              Payment checkout &amp; monthly seat-day invoicing deferred. Read-only fallback:{" "}
+              {subInfo?.subscription.read_only_enforced ? "ENFORCED" : "Inactive"}
             </div>
           </div>
         </div>
       </section>
 
       {/* Members & Interactive Role Bindings */}
-      <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+      <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-            <Users className="w-4 h-4 text-sky-700" />
+            <Users className="w-4 h-4 text-[#0b5cad]" />
             Members &amp; Role Bindings ({members.length})
           </h2>
-          <span className="text-xs text-slate-500">Human allowlist only; last org_owner is protected</span>
+          <span className="text-xs text-slate-500">
+            Human allowlist only; suspended members are excluded from active seats and last org_owner is protected
+          </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
@@ -715,53 +778,74 @@ export function OrganizationPage({
                   <React.Fragment key={m.user_id}>
                     <tr className="border-b border-slate-100">
                       <td className="py-2 pr-3 font-mono">{m.external_subject}</td>
-                      <td className="py-2 pr-3">{m.membership_status}</td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[11px] font-medium uppercase ${
+                            m.membership_status === "active"
+                              ? "bg-emerald-100 text-emerald-900"
+                              : m.membership_status === "suspended"
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-rose-100 text-rose-900"
+                          }`}
+                        >
+                          {m.membership_status}
+                        </span>
+                      </td>
                       <td className="py-2 pr-3 font-mono">{m.roles.length > 0 ? m.roles.join(", ") : "none"}</td>
                       {isOrgAdmin && (
-                        <td className="py-2 pr-3 flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingMemberId(isEditing ? null : m.user_id);
-                              setMemberDraftRoles(m.roles.length > 0 ? [...m.roles] : ["auditor"]);
-                              setMemberReason("");
-                            }}
-                            className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-50"
-                          >
-                            {isEditing ? "Cancel" : "Edit roles"}
-                          </button>
-                          {m.membership_status === "active" ? (
+                        <td className="py-2 pr-3 align-middle">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => void handleMemberStatus(m, "suspended")}
-                              className="rounded border border-amber-300 px-2 py-0.5 text-amber-800 hover:bg-amber-50"
+                              onClick={() => {
+                                setEditingMemberId(isEditing ? null : m.user_id);
+                                setMemberDraftRoles(m.roles.length > 0 ? [...m.roles] : ["auditor"]);
+                                setMemberReason("");
+                              }}
+                              className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                             >
-                              Suspend
+                              {isEditing ? "Cancel" : "Edit roles"}
                             </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleMemberStatus(m, "active")}
-                              className="rounded border border-emerald-300 px-2 py-0.5 text-emerald-800 hover:bg-emerald-50"
-                            >
-                              Reactivate
-                            </button>
-                          )}
+                            {m.membership_status === "active" ? (
+                              <button
+                                type="button"
+                                onClick={() => setMemberStatusTarget({ member: m, nextStatus: "suspended" })}
+                                className="rounded border border-amber-300 px-2 py-0.5 text-amber-800 hover:bg-amber-50 whitespace-nowrap"
+                              >
+                                Suspend
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setMemberStatusTarget({ member: m, nextStatus: "active" })}
+                                className="rounded border border-emerald-300 px-2 py-0.5 text-emerald-800 hover:bg-emerald-50 whitespace-nowrap"
+                              >
+                                Reactivate
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
                     </tr>
                     {isEditing && (
                       <tr className="border-b border-slate-200 bg-slate-50">
-                        <td colSpan={4} className="p-3 space-y-2">
-                          <div className="flex flex-wrap gap-3">
-                            {HUMAN_ROLE_OPTIONS.map((role) => (
-                              <label key={role} className="inline-flex items-center gap-1">
+                        <td colSpan={4} className="p-3 space-y-2.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {HUMAN_ROLE_DEFINITIONS.map((roleDef) => (
+                              <label
+                                key={roleDef.key}
+                                className="flex items-start gap-2 rounded border border-slate-200 bg-white p-2 cursor-pointer"
+                              >
                                 <input
                                   type="checkbox"
-                                  checked={memberDraftRoles.includes(role)}
-                                  onChange={() => toggleRoleIn(memberDraftRoles, setMemberDraftRoles, role)}
+                                  className="mt-0.5"
+                                  checked={memberDraftRoles.includes(roleDef.key)}
+                                  onChange={() => toggleRoleIn(memberDraftRoles, setMemberDraftRoles, roleDef.key)}
                                 />
-                                <span className="font-mono">{role}</span>
+                                <div className="min-w-0">
+                                  <div className="font-mono font-semibold text-slate-900">{roleDef.key}</div>
+                                  <div className="text-[11px] text-slate-600">{roleDef.summary}</div>
+                                </div>
                               </label>
                             ))}
                           </div>
@@ -775,8 +859,9 @@ export function OrganizationPage({
                             />
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() => void handleSaveMemberRoles(m.user_id)}
-                              className="rounded bg-sky-700 px-3 py-1 font-medium text-white hover:bg-sky-800"
+                              className="rounded bg-[#0b5cad] px-3 py-1 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
                             >
                               Save roles
                             </button>
@@ -792,44 +877,71 @@ export function OrganizationPage({
         </div>
       </section>
 
-      {/* Invitations & Encrypted Notification Delivery Log */}
-      <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-          <MailPlus className="w-4 h-4 text-sky-700" />
-          Organization Invitations &amp; Delivery Queue
-        </h2>
+      {/* Invitations & Role Reference Guide */}
+      <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <MailPlus className="w-4 h-4 text-[#0b5cad]" />
+            Organization Invitations &amp; Delivery Queue
+          </h2>
+          <span className="text-xs text-slate-500">
+            Pending invitations do not count toward active human seats until accepted.
+          </span>
+        </div>
 
         {isOrgAdmin && (
-          <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-3 max-w-lg border-b border-slate-200 pb-4">
-            <div className="text-xs font-medium text-slate-700">Issue one-time invitation (fresh MFA required)</div>
-            <input
-              type="email"
-              required
-              value={inviteEmail}
-              onChange={(e) => setInviteEmail(e.target.value)}
-              placeholder="colleague@company.example"
-              className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
-            />
-            <div className="flex flex-wrap gap-3 text-xs">
-              {HUMAN_ROLE_OPTIONS.map((role) => (
-                <label key={role} className="inline-flex items-center gap-1">
+          <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-3 border-b border-slate-200 pb-4">
+            <div className="text-xs font-medium text-slate-700">
+              Invite a teammate (one-time token · fresh MFA required)
+            </div>
+            <div className="max-w-lg">
+              <label htmlFor="invite-email" className="sr-only">
+                Invitee email address
+              </label>
+              <input
+                id="invite-email"
+                type="email"
+                required
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="colleague@company.example"
+                className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+              {HUMAN_ROLE_DEFINITIONS.filter((r) => HUMAN_ROLE_OPTIONS.includes(r.key)).map((roleDef) => (
+                <label
+                  key={roleDef.key}
+                  className={`flex items-start gap-2 rounded border p-2.5 cursor-pointer ${
+                    inviteRoles.includes(roleDef.key)
+                      ? "border-sky-300 bg-sky-50/60"
+                      : "border-slate-200 bg-white hover:bg-slate-50"
+                  }`}
+                >
                   <input
                     type="checkbox"
-                    checked={inviteRoles.includes(role)}
-                    onChange={() => toggleRoleIn(inviteRoles, setInviteRoles, role)}
+                    className="mt-0.5"
+                    checked={inviteRoles.includes(roleDef.key)}
+                    onChange={() => toggleRoleIn(inviteRoles, setInviteRoles, roleDef.key)}
                   />
-                  <span className="font-mono">{role}</span>
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-slate-900">{roleDef.key}</div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">{roleDef.capabilities}</div>
+                  </div>
                 </label>
               ))}
             </div>
+
             <button
               type="submit"
-              className="rounded bg-sky-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800"
+              disabled={busy}
+              className="rounded bg-[#0b5cad] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
             >
               Send Invitation
             </button>
             {lastIssuedToken && (
-              <div className="rounded border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-950 break-all">
+              <div className="rounded border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-950 break-all max-w-xl">
                 <div className="font-semibold">One-time demo token (shown once in non-production):</div>
                 <code className="mt-1 block">{lastIssuedToken}</code>
               </div>
@@ -838,26 +950,53 @@ export function OrganizationPage({
         )}
 
         {invitations.length > 0 ? (
-          <ul className="divide-y divide-slate-100 text-xs">
-            {invitations.map((inv) => (
-              <li key={inv.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-mono">{inv.email_normalized}</span> —{" "}
-                  <span className="font-mono">{inv.roles.join(", ")}</span> —{" "}
-                  <span className="uppercase font-medium">{inv.status}</span>
-                </div>
-                {isOrgAdmin && inv.status === "pending" && (
-                  <button
-                    type="button"
-                    onClick={() => void handleRevokeInvite(inv.id)}
-                    className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50"
-                  >
-                    Revoke
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-2 pr-3">Email</th>
+                  <th className="py-2 pr-3">Roles</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3">Expires</th>
+                  {isOrgAdmin && <th className="py-2 pr-3">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {invitations.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="py-2 pr-3 font-mono">{inv.email_normalized}</td>
+                    <td className="py-2 pr-3 font-mono">{inv.roles.join(", ")}</td>
+                    <td className="py-2 pr-3">
+                      <span
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium uppercase ${inviteStatusBadge(
+                          inv.status
+                        )}`}
+                      >
+                        {inv.status}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 tabular-nums text-slate-600">{inv.expires_at}</td>
+                    {isOrgAdmin && (
+                      <td className="py-2 pr-3">
+                        {inv.status === "pending" ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRevokeInvite(inv.id)}
+                            className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                          >
+                            Revoke
+                          </button>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <p className="text-xs text-slate-500">No invitations recorded.</p>
         )}
@@ -892,7 +1031,8 @@ export function OrganizationPage({
             />
             <button
               type="submit"
-              className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+              disabled={busy || !acceptToken.trim()}
+              className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               Accept
             </button>
@@ -901,10 +1041,10 @@ export function OrganizationPage({
       </section>
 
       {/* Organization Security & Admin Audit Feed */}
-      <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+      <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-            <Activity className="w-4 h-4 text-sky-700" />
+            <Activity className="w-4 h-4 text-[#0b5cad]" />
             Organization Audit &amp; Security Activity ({orgAudit.length})
           </h2>
           <ShieldAlert className="w-4 h-4 text-slate-400" />
@@ -927,6 +1067,47 @@ export function OrganizationPage({
           </div>
         )}
       </section>
+
+      <ConfirmationDialog
+        open={memberStatusTarget !== null}
+        title={
+          memberStatusTarget?.nextStatus === "suspended"
+            ? "Suspend Organization Member"
+            : "Reactivate Organization Member"
+        }
+        description={
+          memberStatusTarget?.nextStatus === "suspended"
+            ? `Suspending ${memberStatusTarget.member.external_subject} immediately blocks their access on the next request and removes them from the active human seat count.`
+            : `Reactivating ${memberStatusTarget?.member.external_subject ?? ""} restores their tenant access under their assigned roles.`
+        }
+        confirmLabel={memberStatusTarget?.nextStatus === "suspended" ? "Suspend Member" : "Reactivate Member"}
+        danger={memberStatusTarget?.nextStatus === "suspended"}
+        busy={busy}
+        error={err}
+        onCancel={() => setMemberStatusTarget(null)}
+        onConfirm={async (reason) => {
+          if (!memberStatusTarget || !session) return;
+          setBusy(true);
+          setErr(null);
+          try {
+            await consoleApi.updateMemberStatus(
+              session.tenant_id,
+              memberStatusTarget.member.user_id,
+              memberStatusTarget.nextStatus,
+              reason
+            );
+            setMsg(
+              `Updated membership for ${memberStatusTarget.member.external_subject} to ${memberStatusTarget.nextStatus}.`
+            );
+            setMemberStatusTarget(null);
+            await loadAll();
+          } catch (ex) {
+            setErr(ex instanceof ConsoleApiError ? `${ex.code}: ${ex.message}` : "Failed to update member status");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

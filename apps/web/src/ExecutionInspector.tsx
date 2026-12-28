@@ -1,9 +1,12 @@
 import React, { useState } from "react";
-import { canonicalizeJson } from "@handrail/contracts";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Download,
   FileCheck2,
   Lock,
   ShieldAlert,
@@ -12,6 +15,8 @@ import {
   XCircle,
 } from "lucide-react";
 import type { ProposalDetailResponse, ProposalEventRow, SessionInfo } from "./api";
+import { CopyExample } from "./components/CopyExample";
+import { buildPortableEvidenceBundle, triggerJsonDownload } from "./lib/evidenceBundle";
 import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "./lib/rbac";
 
 type StageState = "done" | "active" | "blocked" | "skipped" | "pending";
@@ -21,6 +26,36 @@ interface StageItem {
   label: string;
   detail: string;
   state: StageState;
+}
+
+const EVENT_LABELS: Record<string, string> = {
+  "proposal.created": "Proposal submitted by agent",
+  "proposal.shadow_preview_recorded": "Shadow preview and policy decision recorded (no target write)",
+  "proposal.shadow_no_op_recorded": "Shadow no-op recorded (target already matches)",
+  "proposal.no_op_recorded": "No-op recorded (no change required)",
+  "proposal.policy_denied": "Denied by deterministic policy",
+  "proposal.preview_failed": "Edge preview failed",
+  "proposal.pending_review": "Queued for human reviewer approval",
+  "proposal.auto_approved_non_prod": "Auto-approved by non-production policy",
+  "proposal.approved": "Signed human approval bound to exact diff",
+  "proposal.rejected": "Rejected by human reviewer",
+  "proposal.cancelled": "Cancelled before dispatch",
+  "proposal.invalidated_policy_drift": "Invalidated due to policy version drift",
+  "proposal.apply_queued": "Approved execution queued for Edge Gateway",
+  "proposal.applied": "Committed on target and verified by independent readback",
+  "proposal.stale": "Aborted as stale (target version changed after preview; 0 target receipts)",
+  "proposal.reconciliation_required": "Uncertain outcome flagged — target receipt reconciliation required",
+  "proposal.reconciled_applied": "Reconciled against target receipt ledger and verified as applied",
+  "proposal.reconciled_by_operator": "Resolved by security administrator after receipt check",
+  "proposal.failed": "Execution failed without verified commit",
+  "proposal.undo_requested": "Conditional undo requested by human reviewer",
+  "proposal.undone": "Compensating undo verified on target",
+  "proposal.undo_blocked": "Undo blocked (target changed after Handrail applied)",
+  "proposal.undo_failed": "Undo failed",
+};
+
+function describeEvent(ev: ProposalEventRow): string {
+  return EVENT_LABELS[ev.event_type] ?? ev.event_type;
 }
 
 function buildStages(detail: ProposalDetailResponse, chainValid: boolean | null): StageItem[] {
@@ -98,14 +133,19 @@ function buildStages(detail: ProposalDetailResponse, chainValid: boolean | null)
     stage4Detail = "Uncertain outcome; reconcile";
   } else if (proposal.status === "STALE") {
     stage4State = "blocked";
-    stage4Detail = "Target drifted before apply";
+    stage4Detail = "Target drifted before apply (0 receipts)";
   } else if (proposal.status === "FAILED") {
     stage4State = "blocked";
     stage4Detail = latestExec?.error_code ?? "Execution failed";
   } else if (proposal.status === "APPLYING") {
     stage4State = "active";
     stage4Detail = "Dispatched to Edge";
-  } else if (proposal.status === "APPLIED" || proposal.status === "UNDONE" || proposal.status === "UNDO_BLOCKED" || proposal.status === "UNDO_PENDING") {
+  } else if (
+    proposal.status === "APPLIED" ||
+    proposal.status === "UNDONE" ||
+    proposal.status === "UNDO_BLOCKED" ||
+    proposal.status === "UNDO_PENDING"
+  ) {
     stage4State = "done";
     stage4Detail = latestComp
       ? `Applied; undo ${latestComp.status.toLowerCase()}`
@@ -182,12 +222,17 @@ export function ExecutionInspector({
   onReconcile,
   onDemoDispatchApply,
 }: ExecutionInspectorProps) {
+  const [showRawDiff, setShowRawDiff] = useState(false);
   const [showReceiptJson, setShowReceiptJson] = useState(false);
+  const [showVerifyCli, setShowVerifyCli] = useState(false);
   const [downloadError, setDownloadError] = useState(false);
+
   const { proposal, snapshot, approval, executions = [], attempts = [], compensations = [], environment } = detail;
   const chainValid = typeof eventsData?.chain_valid?.valid === "boolean" ? eventsData.chain_valid.valid : null;
   const eventList = Array.isArray(eventsData?.events) ? eventsData.events : [];
-  const policyDecision = eventList.find((event) => typeof event.payload?.policy_decision === "string")?.payload.policy_decision;
+  const policyEvent = eventList.find((event) => typeof event.payload?.policy_decision === "string");
+  const policyDecision =
+    typeof policyEvent?.payload?.policy_decision === "string" ? policyEvent.payload.policy_decision : null;
   const stages = buildStages(detail, chainValid);
 
   const isObserver = isReadOnlyObserver(session);
@@ -197,6 +242,7 @@ export function ExecutionInspector({
   const latestExec = executions[executions.length - 1];
   const latestAttempt = attempts[attempts.length - 1];
   const latestComp = compensations[compensations.length - 1];
+  const hadReconciliationEvent = eventList.some((e) => e.event_type === "proposal.reconciliation_required");
 
   const receiptSummary = {
     proposal_id: proposal.id,
@@ -207,6 +253,7 @@ export function ExecutionInspector({
     request_digest: proposal.request_digest,
     preview_digest: proposal.preview_digest,
     policy_version: proposal.policy_version,
+    policy_decision: policyDecision,
     approval: approval
       ? {
           id: approval.id,
@@ -228,39 +275,80 @@ export function ExecutionInspector({
     compensation: latestComp ?? null,
     audit_chain_verified: chainValid,
     audit_event_count: eventList.length,
+    checkpoint_status: "not_provided",
   };
 
   const downloadEvidence = async () => {
     setDownloadError(false);
     try {
-      const events = eventList.filter((event) => event.aggregate_id === proposal.id);
-      if (!chainValid || events.length !== eventList.length || !events.length) {
-        throw new Error("The selected proposal does not have a complete audit chain");
-      }
-      const contents = {
-        proposal: {
-          id: proposal.id, action: receiptSummary.action, environment: receiptSummary.environment,
-          mode: proposal.mode, status: proposal.status, request_digest: proposal.request_digest,
-          preview_digest: proposal.preview_digest, policy_version: proposal.policy_version,
-        },
-        approval: receiptSummary.approval,
-        execution_receipts: executions,
-        verification: attempts,
-        events,
-      };
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalizeJson(contents)));
-      const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      const bundle = { ...contents, manifest: { version: 1, proposal_id: proposal.id, sha256 } };
-      const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `handrail-evidence-${proposal.id}.json`;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const bundle = await buildPortableEvidenceBundle(detail, eventsData);
+      triggerJsonDownload(`handrail-evidence-${proposal.id}.json`, bundle);
     } catch {
       setDownloadError(true);
     }
   };
+
+  const outcomeBanner = (() => {
+    if (isShadow) {
+      return {
+        tone: "border-sky-200 bg-sky-50/70 text-sky-950",
+        title: "Shadow-only observation — zero target writes performed",
+        body: snapshot
+          ? `Edge previewed ${snapshot.row_count} matched row(s) with PII redacted. Policy v${proposal.policy_version}${
+              policyDecision ? ` returned ${policyDecision}` : " evaluated the proposal"
+            }. Customer target records were not modified.`
+          : "Proposal received in shadow-only mode and queued for read-only Edge preview. No writes will be attempted.",
+      };
+    }
+    if (proposal.reconciliation_required) {
+      return {
+        tone: "border-indigo-300 bg-indigo-50 text-indigo-950",
+        title: "Uncertain outcome — target receipt reconciliation required",
+        body: "An execution attempt lost acknowledgement or failed ambiguously. Handrail never blindly retries ambiguous writes; check the target receipt ledger before resolving.",
+      };
+    }
+    if (proposal.status === "STALE") {
+      return {
+        tone: "border-orange-300 bg-orange-50 text-orange-950",
+        title: "Aborted as Stale — zero target receipts committed",
+        body: "The target record version changed between preview and execution. Optimistic concurrency aborted the write cleanly; submit a fresh proposal if the change is still needed.",
+      };
+    }
+    if (proposal.status === "APPLIED" && hadReconciliationEvent) {
+      return {
+        tone: "border-emerald-300 bg-emerald-50 text-emerald-950",
+        title: "Reconciled and Verified — exactly one committed effect",
+        body: "After an uncertain acknowledgement, Edge queried the target receipt ledger and independent readback confirmed the expected postcondition without duplicate writes.",
+      };
+    }
+    if (proposal.status === "APPLIED") {
+      return {
+        tone: "border-emerald-200 bg-emerald-50/70 text-emerald-950",
+        title: "Applied and verified via independent readback",
+        body: `Target receipt ${latestExec?.receipt_id ?? "recorded"} confirmed ${
+          latestExec?.affected_row_count ?? 1
+        } affected row(s).`,
+      };
+    }
+    if (proposal.status === "REJECTED" && proposal.terminal_reason === "policy_denied") {
+      return {
+        tone: "border-rose-200 bg-rose-50 text-rose-950",
+        title: "Blocked by deterministic policy — zero target writes",
+        body: "Policy evaluation rejected this proposal before human review or execution.",
+      };
+    }
+    if (proposal.status === "REJECTED" && proposal.terminal_reason === "no_op") {
+      return {
+        tone: "border-slate-200 bg-slate-50 text-slate-800",
+        title: "No-op — target already matches proposed values",
+        body: "No mutation or dispatch was required because the target already reflects the requested state.",
+      };
+    }
+    return null;
+  })();
+
+  const diffRows = snapshot?.redacted_diff ?? [];
+  const redactedCols = diffRows[0]?.redacted_columns ?? [];
 
   return (
     <div className="space-y-5">
@@ -286,10 +374,21 @@ export function ExecutionInspector({
             </span>
             <span>Policy v{proposal.policy_version}</span>
             <span>Rows: {snapshot?.row_count ?? "Awaiting preview"}</span>
-            {typeof policyDecision === "string" && <span>Policy decision: {policyDecision}</span>}
+            {policyDecision && (
+              <span className="font-medium text-slate-900">Policy decision: {policyDecision}</span>
+            )}
+            <span>Expires: {proposal.expires_at}</span>
           </div>
         </div>
       </div>
+
+      {/* Plain-language outcome callout */}
+      {outcomeBanner && (
+        <div className={`rounded-md border px-3.5 py-2.5 text-xs space-y-0.5 ${outcomeBanner.tone}`}>
+          <div className="font-semibold">{outcomeBanner.title}</div>
+          <p className="leading-relaxed opacity-90">{outcomeBanner.body}</p>
+        </div>
+      )}
 
       {/* 5-Stage Lifecycle Stepper */}
       <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5" aria-label="Execution lifecycle stages">
@@ -325,49 +424,100 @@ export function ExecutionInspector({
           <p className="mt-1.5 text-slate-700 leading-relaxed">
             {proposal.reason || "No requester rationale provided."}
           </p>
-          <div className="mt-2 text-[11px] text-slate-500">
-            Agent principal: <code>{proposal.agent_id}</code>
+          <div className="mt-2 text-[11px] text-slate-500 break-all">
+            Agent principal: <code>{proposal.agent_id}</code> · Request digest:{" "}
+            <code>{(proposal.request_digest ?? "").slice(0, 14)}</code>
           </div>
         </div>
       </div>
 
-      {/* Before / After Diff Preview with explicit PII redaction */}
+      {/* Before / After Diff Preview with human-readable table + explicit PII redaction */}
       {snapshot ? (
         <div className="rounded-md border border-slate-200 bg-white p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-slate-900">
               Redacted Diff Preview ({snapshot.row_count} matched row{snapshot.row_count === 1 ? "" : "s"})
             </h3>
-            <div className="text-xs text-slate-600">
-              Suppressed PII columns:{" "}
-              <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800">
-                {snapshot.redacted_diff[0]?.redacted_columns.join(", ") || "none"}
-              </code>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+              <span>
+                Suppressed PII columns:{" "}
+                <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800">
+                  {redactedCols.join(", ") || "none"}
+                </code>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowRawDiff((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#0b5cad] hover:underline"
+              >
+                {showRawDiff ? "Hide raw JSON" : "Show raw JSON"}
+                {showRawDiff ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            <div>
-              <div className="mb-1 text-[11px] font-medium text-slate-600">Before (observed at preview)</div>
-              <pre className="rounded bg-slate-50 p-3 border border-slate-200 overflow-x-auto">
-                {JSON.stringify(
-                  snapshot.redacted_diff.map((d) => d.before),
-                  null,
-                  2
-                )}
-              </pre>
+          {diffRows.length > 0 && (
+            <div className="overflow-x-auto rounded border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2">Field</th>
+                    <th className="px-3 py-2">Before (observed at preview)</th>
+                    <th className="px-3 py-2">After (proposed change)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {diffRows.flatMap((row, rowIdx) => {
+                    const keys = Array.from(new Set([...Object.keys(row.before), ...Object.keys(row.after)]));
+                    return keys.map((key) => {
+                      const beforeVal = row.before[key];
+                      const afterVal = row.after[key];
+                      const changed = JSON.stringify(beforeVal) !== JSON.stringify(afterVal);
+                      return (
+                        <tr key={`${rowIdx}:${key}`} className={changed ? "bg-emerald-50/50" : ""}>
+                          <td className="px-3 py-2 font-mono text-slate-800 font-medium">{key}</td>
+                          <td className="px-3 py-2 font-mono text-slate-600">{String(beforeVal ?? "—")}</td>
+                          <td className={`px-3 py-2 font-mono ${changed ? "text-emerald-900 font-semibold" : "text-slate-600"}`}>
+                            {String(afterVal ?? "—")}
+                            {changed && (
+                              <span className="ml-2 rounded bg-emerald-100 px-1.5 py-0.5 font-sans text-[10px] font-medium text-emerald-900">
+                                Changed
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    });
+                  })}
+                </tbody>
+              </table>
             </div>
-            <div>
-              <div className="mb-1 text-[11px] font-medium text-emerald-800">After (proposed change)</div>
-              <pre className="rounded bg-emerald-50 p-3 border border-emerald-200 overflow-x-auto">
-                {JSON.stringify(
-                  snapshot.redacted_diff.map((d) => d.after),
-                  null,
-                  2
-                )}
-              </pre>
+          )}
+
+          {showRawDiff && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-slate-600">Before (raw JSON)</div>
+                <pre className="rounded bg-slate-50 p-3 border border-slate-200 overflow-x-auto">
+                  {JSON.stringify(
+                    diffRows.map((d) => d.before),
+                    null,
+                    2
+                  )}
+                </pre>
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-emerald-800">After (raw JSON)</div>
+                <pre className="rounded bg-emerald-50 p-3 border border-emerald-200 overflow-x-auto">
+                  {JSON.stringify(
+                    diffRows.map((d) => d.after),
+                    null,
+                    2
+                  )}
+                </pre>
+              </div>
             </div>
-          </div>
+          )}
 
           {proposal.preview_digest && (
             <div className="text-[11px] text-slate-500 break-all">
@@ -377,11 +527,15 @@ export function ExecutionInspector({
         </div>
       ) : (
         <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-          Waiting for Edge Gateway read-only preview snapshot.
+          Waiting for Edge Gateway read-only preview snapshot. Check Edge heartbeat status in{" "}
+          <Link to="/systems" className="text-[#0b5cad] underline">
+            Systems
+          </Link>{" "}
+          if this persists.
         </div>
       )}
 
-      {/* Human authorization / shadow boundary / controls */}
+      {/* Human authorization decision */}
       {approval && (
         <div
           className={`rounded-md border p-3.5 text-xs ${
@@ -410,7 +564,7 @@ export function ExecutionInspector({
         <div className="rounded-md border border-slate-200 bg-white p-4 space-y-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold text-slate-900 flex items-center gap-1.5">
-              <FileCheck2 className="w-4 h-4 text-sky-700" />
+              <FileCheck2 className="w-4 h-4 text-[#0b5cad]" />
               Edge execution and independent readback
             </h3>
             {latestAttempt && (
@@ -488,7 +642,7 @@ export function ExecutionInspector({
             <button
               type="button"
               onClick={onDemoDispatchApply}
-              className="rounded bg-sky-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-800"
+              className="rounded bg-[#0b5cad] px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-800"
             >
               Dispatch approved execution via demo agent
             </button>
@@ -514,44 +668,72 @@ export function ExecutionInspector({
         </div>
       )}
 
-      {/* Audit Timeline & Receipt Verification */}
+      {/* Audit Timeline & Portable Evidence Verification */}
       {eventsData && eventList.length > 0 && (
         <div className="rounded-md border border-slate-200 bg-white p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-900">Audit Timeline ({proposal.id})</span>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               <span
                 className={`inline-flex items-center gap-1 font-medium ${
                   chainValid ? "text-emerald-700" : "text-rose-700"
                 }`}
               >
-                {chainValid ? (
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                ) : (
-                  <ShieldAlert className="w-3.5 h-3.5" />
-                )}
+                {chainValid ? <ShieldCheck className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5" />}
                 Chain Integrity: {chainValid ? "Verified" : "Broken"}
               </span>
               <button
                 type="button"
+                disabled={!chainValid}
+                onClick={() => void downloadEvidence()}
+                className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Download className="w-3 h-3" />
+                Download evidence
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowVerifyCli((prev) => !prev)}
+                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {showVerifyCli ? "Hide verify command" : "Verify offline"}
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowReceiptJson((prev) => !prev)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
               >
                 {showReceiptJson ? "Hide evidence receipt" : "Inspect evidence receipt"}
-              </button>
-              <button type="button" disabled={!chainValid} onClick={() => void downloadEvidence()}
-                className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium disabled:opacity-50">
-                Download evidence
               </button>
             </div>
           </div>
 
-          {downloadError && <p role="alert" className="text-xs text-rose-700">Evidence download failed. Refresh the proposal and try again.</p>}
+          {downloadError && (
+            <p role="alert" className="text-xs text-rose-700">
+              Evidence download failed. Refresh the proposal and try again.
+            </p>
+          )}
+
+          {showVerifyCli && (
+            <div className="rounded border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+              <CopyExample
+                label="Offline verifier command"
+                value={`node packages/verify/dist/cli.js --bundle handrail-evidence-${proposal.id}.json`}
+                compact
+              />
+              <p className="text-[11px] text-slate-600">
+                <strong>Trust boundary disclosure:</strong> The SHA-256 manifest detects tampering with the downloaded
+                file. No external checkpoint is attached by default — supply an independent WORM/HMAC checkpoint via{" "}
+                <code>--checkpoint</code> to detect privileged database tail rewrites.
+              </p>
+            </div>
+          )}
+
           {showReceiptJson && (
             <div className="space-y-1.5">
               <div className="text-[11px] text-slate-500">
-                Run <code>handrail-verify --bundle handrail-evidence-{proposal.id}.json</code>.
-                The report shows audit chain integrity and whether an independent checkpoint was supplied.
+                Run <code>node packages/verify/dist/cli.js --bundle handrail-evidence-{proposal.id}.json</code> to
+                verify offline. Checkpoint status: <strong>Not provided (unanchored tail)</strong>.
               </div>
               <pre className="max-h-64 overflow-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
                 {JSON.stringify(receiptSummary, null, 2)}
@@ -559,23 +741,26 @@ export function ExecutionInspector({
             </div>
           )}
 
-          <div className="space-y-1.5 text-xs font-mono">
+          <ol className="space-y-1.5 text-xs">
             {eventList.map((ev) => (
-              <div
+              <li
                 key={ev.id}
-                className="rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 flex flex-wrap items-baseline justify-between gap-2"
+                className="rounded border border-slate-100 bg-slate-50 px-3 py-2 flex flex-wrap items-baseline justify-between gap-2"
               >
-                <div className="break-all">
-                  <span className="font-semibold text-slate-900">#{ev.sequence}</span>{" "}
-                  <span className="text-sky-800">[{ev.event_type}]</span> by {ev.actor_role} ({ev.actor_id}) @{" "}
-                  {ev.occurred_at}
+                <div className="min-w-0">
+                  <span className="font-mono font-semibold text-slate-900">#{ev.sequence}</span>{" "}
+                  <span className="font-medium text-slate-900">{describeEvent(ev)}</span>
+                  <span className="ml-2 font-mono text-[11px] text-sky-800">[{ev.event_type}]</span>
+                  <div className="text-[11px] text-slate-500 font-mono mt-0.5 break-all">
+                    actor={ev.actor_role} ({ev.actor_id}) · {ev.occurred_at}
+                  </div>
                 </div>
-                <span className="text-[10px] text-slate-500" title={ev.digest}>
+                <span className="text-[10px] font-mono text-slate-500 shrink-0" title={ev.digest}>
                   sha256:{ev.digest.slice(0, 12)}
                 </span>
-              </div>
+              </li>
             ))}
-          </div>
+          </ol>
         </div>
       )}
     </div>
