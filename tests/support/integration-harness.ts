@@ -535,24 +535,40 @@ export async function createFullPilotHarness(
     preimageKeysById,
     keys: { kid, publicKey: keyPair.publicKey, privateKey: keyPair.privateKey },
     async loginAndCsrf(username: string, password = "correct-horse-battery", tenantId = tenantAId) {
+      // The login endpoint itself is CSRF-protected. Obtain a token for the anonymous
+      // browser context, submit it with the login request, then mint a fresh token for
+      // the authenticated identity before the harness performs any protected writes.
+      const anonymousCsrfRes = await app.inject({ method: "GET", url: "/auth/csrf" });
+      if (anonymousCsrfRes.statusCode !== 200) {
+        throw new Error(`Could not mint anonymous CSRF token: ${anonymousCsrfRes.statusCode}`);
+      }
+      const anonymousJar = extractCookies(anonymousCsrfRes.headers["set-cookie"]);
+      const anonymousCsrf = anonymousCsrfRes.json() as { csrfToken: string };
+      const anonymousCookieHeader = Object.entries(anonymousJar)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+
       const loginRes = await app.inject({
         method: "POST",
         url: "/auth/login",
+        headers: { cookie: anonymousCookieHeader, "x-csrf-token": anonymousCsrf.csrfToken },
         payload: { tenant_id: tenantId, username, password },
       });
       if (loginRes.statusCode !== 200) {
         throw new Error(`Login failed for ${username}: ${loginRes.statusCode} ${loginRes.body}`);
       }
-      const jar = extractCookies(loginRes.headers["set-cookie"]);
+      const jar = { ...anonymousJar, ...extractCookies(loginRes.headers["set-cookie"]) };
+      const authenticatedCookieHeader = Object.entries(jar)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
       const csrfRes = await app.inject({
         method: "GET",
         url: "/auth/csrf",
-        headers: {
-          cookie: Object.entries(jar)
-            .map(([k, v]) => `${k}=${v}`)
-            .join("; "),
-        },
+        headers: { cookie: authenticatedCookieHeader },
       });
+      if (csrfRes.statusCode !== 200) {
+        throw new Error(`Could not mint authenticated CSRF token: ${csrfRes.statusCode}`);
+      }
       Object.assign(jar, extractCookies(csrfRes.headers["set-cookie"]));
       const { csrfToken } = csrfRes.json() as { csrfToken: string };
       return {
