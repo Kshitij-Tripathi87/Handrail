@@ -1814,9 +1814,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     await opts.service.getOrganization(human, id);
     const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
     const plan = subscriptionManager.getPlan(subscription.plan_code);
+    const activeHumanSeats = await opts.store.countActiveHumanSeats?.(human.tenantId) ?? null;
     return {
       subscription,
       plan,
+      active_human_seats: activeHumanSeats,
       billing_audit: subscriptionManager.listAudit(human.tenantId),
       g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
     };

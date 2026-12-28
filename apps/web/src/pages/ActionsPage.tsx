@@ -95,6 +95,16 @@ export function ActionsPage({
             hash chain.
           </p>
         </div>
+        <button
+          type="button"
+          className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs hover:bg-slate-50"
+          onClick={() => {
+            void load();
+            if (selectedId) void loadSelected(selectedId);
+          }}
+        >
+          Refresh actions
+        </button>
         <select
           aria-label="Filter status"
           value={filter}

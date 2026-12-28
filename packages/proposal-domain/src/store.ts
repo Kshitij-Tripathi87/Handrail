@@ -546,6 +546,7 @@ export interface ControlPlaneStore {
   }): Promise<EdgeCredentialRow | null>;
   recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
+  countActiveHumanSeats?(tenantId: string): Promise<number | null>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;

@@ -101,10 +101,11 @@ export function ApprovalsPage({
           reason
         );
         if (demoStatus?.enabled) {
-          await consoleApi.triggerDemoScenario("dispatch_apply", detail.proposal.id).catch(() => undefined);
+          const dispatch = await consoleApi.triggerDemoScenario("dispatch_apply", detail.proposal.id)
+            .then((result) => result.summary, () => "Dispatch could not be confirmed. Check the action timeline.");
           await onRefreshDemo();
           setNotice(
-            `Approved proposal ${detail.proposal.id} and dispatched to live Edge Gateway for verified execution.`
+            `Approved proposal ${detail.proposal.id}. ${dispatch}`
           );
         } else {
           setNotice(`Approved proposal ${detail.proposal.id}`);

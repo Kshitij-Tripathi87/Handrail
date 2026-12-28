@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { canonicalizeJson } from "@handrail/contracts";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -182,6 +183,7 @@ export function ExecutionInspector({
   onDemoDispatchApply,
 }: ExecutionInspectorProps) {
   const [showReceiptJson, setShowReceiptJson] = useState(false);
+  const [downloadError, setDownloadError] = useState(false);
   const { proposal, snapshot, approval, executions = [], attempts = [], compensations = [], environment } = detail;
   const chainValid = typeof eventsData?.chain_valid?.valid === "boolean" ? eventsData.chain_valid.valid : null;
   const eventList = Array.isArray(eventsData?.events) ? eventsData.events : [];
@@ -225,6 +227,38 @@ export function ExecutionInspector({
     compensation: latestComp ?? null,
     audit_chain_verified: chainValid,
     audit_event_count: eventList.length,
+  };
+
+  const downloadEvidence = async () => {
+    setDownloadError(false);
+    try {
+      const events = eventList.filter((event) => event.aggregate_id === proposal.id);
+      if (!chainValid || events.length !== eventList.length || !events.length) {
+        throw new Error("The selected proposal does not have a complete audit chain");
+      }
+      const contents = {
+        proposal: {
+          id: proposal.id, action: receiptSummary.action, environment: receiptSummary.environment,
+          mode: proposal.mode, status: proposal.status, request_digest: proposal.request_digest,
+          preview_digest: proposal.preview_digest, policy_version: proposal.policy_version,
+        },
+        approval: receiptSummary.approval,
+        execution_receipts: executions,
+        verification: attempts,
+        events,
+      };
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalizeJson(contents)));
+      const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const bundle = { ...contents, manifest: { version: 1, proposal_id: proposal.id, sha256 } };
+      const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `handrail-evidence-${proposal.id}.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setDownloadError(true);
+    }
   };
 
   return (
@@ -503,14 +537,19 @@ export function ExecutionInspector({
               >
                 {showReceiptJson ? "Hide evidence receipt" : "Inspect evidence receipt"}
               </button>
+              <button type="button" disabled={!chainValid} onClick={() => void downloadEvidence()}
+                className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium disabled:opacity-50">
+                Download evidence
+              </button>
             </div>
           </div>
 
+          {downloadError && <p role="alert" className="text-xs text-rose-700">Evidence download failed. Refresh the proposal and try again.</p>}
           {showReceiptJson && (
             <div className="space-y-1.5">
               <div className="text-[11px] text-slate-500">
-                Portable evidence summary. Verify offline against exported WORM checkpoints using{" "}
-                <code>@handrail/verify</code>.
+                Run <code>handrail-verify --bundle handrail-evidence-{proposal.id}.json</code>.
+                The report shows audit chain integrity and whether an independent checkpoint was supplied.
               </div>
               <pre className="max-h-64 overflow-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
                 {JSON.stringify(receiptSummary, null, 2)}

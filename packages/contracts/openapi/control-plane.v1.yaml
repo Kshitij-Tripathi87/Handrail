@@ -803,7 +803,19 @@ paths:
           required: true
           schema: { type: string, format: uuid }
       responses:
-        "200": { description: Subscription and plan state }
+        "200":
+          description: Subscription and plan state, including the current active human membership count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subscription, plan, active_human_seats, billing_audit, g7_customer_writes_enabled]
+                properties:
+                  subscription: { type: object }
+                  plan: { type: object }
+                  active_human_seats: { type: [integer, "null"], minimum: 0 }
+                  billing_audit: { type: array, items: { type: object } }
+                  g7_customer_writes_enabled: { type: boolean }
   /auth/identity:
     get:
       summary: Inspect authenticated federated identity and discoverable organizations (works even before tenant selection)

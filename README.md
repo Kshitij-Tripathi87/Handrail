@@ -17,6 +17,20 @@ pnpm -r --filter '!@handrail/tests' test
 pnpm --filter @handrail/tests test
 ```
 
+## Synthetic demo
+
+After building, run `pnpm demo:live` and open [Settings](http://127.0.0.1:4173/settings). Sign in with OIDC as the synthetic reviewer. In **Overview**, prepare a stale version or a lost acknowledgement. Approve the resulting proposal in **Approvals**, then open **Actions → Events** to inspect the decision and execution timeline. The stale case should end in **Stale**. The lost acknowledgement case should record reconciliation followed by **Applied** with verified readback.
+
+Choose **Download evidence** in the action timeline and verify the file offline:
+
+```sh
+node packages/verify/dist/cli.js --bundle handrail-evidence-<proposal-id>.json
+```
+
+Use the downloaded filename in the command. The bundle holds the proposal and approval records, target receipt references and effect digests, verification attempts, and audit events. The manifest detects edits to the exported contents. An independently supplied checkpoint is needed to anchor the audit chain.
+
+Run `pnpm demo:live --smoke-exit` to check that a stale attempt produces zero target receipts and a reconciled attempt produces exactly one.
+
 ## Product Layout
 
 | Path | Responsibility |

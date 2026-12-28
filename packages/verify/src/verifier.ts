@@ -65,6 +65,7 @@ export interface SignedEnvelopeInput extends Record<string, unknown> {
 
 export interface EvidenceBundleInput {
   events: ExportedAuditEvent[];
+  manifest?: { version: number; proposal_id: string; sha256: string };
   signed_envelopes?: Array<{ label: string; envelope: SignedEnvelopeInput }>;
   linkage?: Array<{
     proposal_id: string;
@@ -100,6 +101,7 @@ export interface AggregateVerificationReport {
 
 export interface OfflineVerificationResult {
   ok: boolean;
+  manifest_status?: "valid" | "invalid";
   aggregates: AggregateVerificationReport[];
   envelopes_checked: number;
   envelopes_failed: Array<{ label: string; reason: string }>;
@@ -155,6 +157,14 @@ export function verifyOfflineBundle(params: {
   checkpointHmacSecret?: string;
 }): OfflineVerificationResult {
   const keys = params.keys ?? [];
+  const { manifest, ...contents } = params.bundle;
+  const manifestOk = manifest === undefined || (
+    manifest?.version === 1 &&
+    typeof manifest.proposal_id === "string" &&
+    params.bundle.events.length > 0 &&
+    params.bundle.events.every((event) => event.aggregate_id === manifest.proposal_id) &&
+    sha256Offline(contents) === manifest.sha256
+  );
   const byAgg = new Map<string, ExportedAuditEvent[]>();
   for (const ev of params.bundle.events) {
     const list = byAgg.get(ev.aggregate_id) ?? [];
@@ -163,7 +173,7 @@ export function verifyOfflineBundle(params: {
   }
 
   const aggregates: AggregateVerificationReport[] = [];
-  let allChainsOk = true;
+  let allChainsOk = manifestOk;
 
   for (const [aggId, rawEvents] of byAgg.entries()) {
     const events = [...rawEvents].sort((a, b) => a.sequence - b.sequence);
@@ -332,6 +342,7 @@ export function verifyOfflineBundle(params: {
 
   return {
     ok: allChainsOk && envelopesFailed.length === 0 && linkageFailed.length === 0,
+    ...(manifest !== undefined ? { manifest_status: manifestOk ? "valid" : "invalid" } : {}),
     aggregates,
     envelopes_checked: envelopes.length,
     envelopes_failed: envelopesFailed,

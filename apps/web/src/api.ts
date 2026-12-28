@@ -160,6 +160,7 @@ export interface OrganizationUsageInfo {
 }
 
 export interface OrganizationSubscriptionInfo {
+  active_human_seats?: number | null;
   subscription: {
     id: string;
     plan_code: string;
@@ -286,6 +287,8 @@ export interface ProposalDetailResponse {
 
 export interface ProposalEventRow {
   id: string;
+  aggregate_id?: string;
+  prev_hash?: string | null;
   sequence: number;
   event_type: string;
   actor_id: string;
@@ -659,7 +662,7 @@ export const consoleApi = {
       return null;
     }
   },
-  triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply", proposalId?: string) =>
+  triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply" | "stale_version" | "lost_ack", proposalId?: string) =>
     requestJson<{ proposal_id: string; status: string; summary: string }>(
       "POST",
       "/demo/trigger-scenario",

@@ -274,6 +274,16 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       const preAcceptMe = await env.app.inject({ method: "GET", url: "/auth/me", headers: { cookie: alice.cookie } });
       expect(preAcceptMe.statusCode).toBe(401);
 
+      const activeSeats = async () => {
+        const response = await env.app.inject({
+          method: "GET",
+          url: `/v1/organizations/${env.harness.tenantAId}/subscription`,
+          headers: { cookie: owner.cookie },
+        });
+        expect(response.statusCode).toBe(200);
+        return Number(response.json().active_human_seats);
+      };
+      expect(await activeSeats()).toBe(1);
       const acceptRes = await env.app.inject({
         method: "POST",
         url: "/v1/invitations/accept",
@@ -283,6 +293,7 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       expect(acceptRes.statusCode).toBe(200);
       expect(acceptRes.json().membership.tenant_id).toBe(h.tenantAId);
       expect(acceptRes.json().membership.roles.sort()).toEqual(["auditor", "reviewer"]);
+      expect(await activeSeats()).toBe(2);
       const aliceTenantACookie = [
         extractCookies(acceptRes.headers["set-cookie"]),
         alice.cookie.split("; ").find((c) => c.startsWith("_csrf=")) ?? "",
@@ -298,6 +309,7 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
         payload: { token: delivery_token },
       });
       expect(replayAccept.statusCode).toBe(409);
+      expect(await activeSeats()).toBe(2);
 
       // 5. Link Alice into tenantB as well -> verify multi-tenant discovery & explicit org switching
       const aliceId = await h.store.findActiveFederatedIdentityId!("https://idp.hosted.example", "alice-sub");
@@ -346,6 +358,17 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       h.clock.advanceByMs(120_000);
       const expiredMeA = await env.app.inject({ method: "GET", url: "/auth/me", headers: { cookie: aliceTenantACookie } });
       expect(expiredMeA.statusCode).toBe(403);
+
+      const suspendSeat = await env.app.inject({
+        method: "PATCH",
+        url: `/v1/organizations/${h.tenantAId}/members/${aliceMemberA}`,
+        headers: { cookie: owner.cookie, "x-csrf-token": owner.csrf },
+        payload: { status: "suspended", reason: "Suspend the tenant A membership" },
+      });
+      expect(suspendSeat.statusCode).toBe(200);
+      expect(await activeSeats()).toBe(1);
+      const unaffectedInB = await env.app.inject({ method: "GET", url: "/auth/me", headers: { cookie: aliceTenantBCookie } });
+      expect(unaffectedInB.statusCode).toBe(200);
 
       // 7. Global identity disable revokes access across ALL tenants on next request
       await h.store.disableFederatedIdentity!(aliceId!);

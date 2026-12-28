@@ -3855,6 +3855,17 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return { duplicate: Number(res.changes) === 0 };
   }
 
+  async countActiveHumanSeats(tenantId: string): Promise<number | null> {
+    if (!this.hasIdentitySchema) return null;
+    const row = this.db.prepare(
+      `SELECT COUNT(DISTINCT m.user_id) AS total
+       FROM identity_memberships m
+       JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+       WHERE m.tenant_id = ? AND m.status = 'active' AND u.status = 'active'`
+    ).get(tenantId) as { total: number } | undefined;
+    return row?.total ?? 0;
+  }
+
   async summarizeDurableUsage(tenantId: string, sinceIso?: string): Promise<Record<string, number>> {
     if (!this.hasBillingSchema) return {};
     const rows = sinceIso

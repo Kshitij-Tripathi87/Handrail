@@ -55,7 +55,7 @@ export function OverviewPage({
     void loadOverview();
   }, [loadOverview]);
 
-  const runDemoScenario = async (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op") => {
+  const runDemoScenario = async (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "stale_version" | "lost_ack") => {
     setDemoBusy(true);
     setDemoNotice(null);
     setErr(null);
@@ -147,6 +147,14 @@ export function OverviewPage({
                 className="rounded bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
               >
                 Send synthetic review proposal
+              </button>
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("stale_version")}
+                className="rounded border border-amber-300 bg-white px-3 py-1.5 text-xs text-amber-950 disabled:opacity-50">
+                Prepare stale version
+              </button>
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("lost_ack")}
+                className="rounded border border-amber-300 bg-white px-3 py-1.5 text-xs text-amber-950 disabled:opacity-50">
+                Prepare lost acknowledgement
               </button>
               <button
                 type="button"

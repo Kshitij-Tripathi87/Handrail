@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
@@ -32,6 +33,10 @@ import {
   EXPECTED_SYNTHETIC_DATASET_DIGEST,
   resetSyntheticSqliteTarget,
 } from "../support/synthetic-demo-fixture.js";
+import { TestFaultInjector } from "../support/failpoints.js";
+
+const demoScenarios = ["shadow", "live_approval", "policy_deny", "no_op", "dispatch_apply", "stale_version", "lost_ack"] as const;
+type DemoScenario = (typeof demoScenarios)[number];
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const WEB_DIST = resolve(ROOT, "apps/web/dist");
@@ -502,6 +507,20 @@ async function main() {
 
   // Start two real live Edge Gateways (shadowOnly=true on pilot-shadow; synthetic target on synthetic-demo)
   const targetAdapter = createSqliteAdapter(targetDb);
+  const lostAcknowledgements = new Set<string>();
+  const syntheticAdapter: typeof targetAdapter = {
+    ...targetAdapter,
+    apply(plan, snapshot, lease, faultInjector) {
+      if (!lostAcknowledgements.delete(lease.proposalId)) {
+        return targetAdapter.apply(plan, snapshot, lease, faultInjector);
+      }
+      const fault = new TestFaultInjector();
+      fault.injectOnce("after_db_commit_before_sync", () => {
+        throw new Error("Synthetic demo: target committed before acknowledgement was received");
+      });
+      return targetAdapter.apply(plan, snapshot, lease, fault);
+    },
+  };
   const preimageKey = randomBytes(32);
 
   const shadowEdgeClient = createInjectEdgeClient(app, shadowEdgeToken, tenantAId, shadowEnvId);
@@ -538,7 +557,7 @@ async function main() {
       preimageKeysById: { "demo-pi-k1": preimageKey },
     },
     client: liveEdgeClient,
-    adapters: { crm_primary: targetAdapter },
+    adapters: { crm_primary: syntheticAdapter },
     localStore: liveLocalStore,
   });
 
@@ -563,15 +582,19 @@ async function main() {
     sent_at: nowIso,
   });
 
-  const pumpEdges = async () => {
-    await shadowEdge.pollOnce().catch(() => undefined);
-    await liveEdge.pollOnce().catch(() => undefined);
-    await notificationQueue.drainOnce(mailSink).catch(() => undefined);
+  let pendingPoll = Promise.resolve();
+  const pumpEdges = () => {
+    pendingPoll = pendingPoll.then(async () => {
+      await shadowEdge.pollOnce().catch(() => undefined);
+      await liveEdge.pollOnce().catch(() => undefined);
+      await notificationQueue.drainOnce(mailSink).catch(() => undefined);
+    });
+    return pendingPoll;
   };
 
   let scenarioSeq = 1;
   const runScenario = async (
-    scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply",
+    scenario: DemoScenario,
     existingProposalId?: string
   ) => {
     const idemp = `demo-${scenario}-${scenarioSeq++}-${randomBytes(4).toString("hex")}`;
@@ -582,6 +605,7 @@ async function main() {
         headers: { authorization: `Bearer ${demoAgent.token}` },
       });
       await pumpEdges();
+      if (applyRes.statusCode >= 400) throw new Error(`Dispatch rejected (HTTP ${applyRes.statusCode})`);
       const det = await app.inject({
         method: "GET",
         url: `/v1/change-proposals/${encodeURIComponent(existingProposalId)}`,
@@ -591,7 +615,7 @@ async function main() {
       return {
         proposal_id: existingProposalId,
         status,
-        summary: "Dispatched approved proposal to Edge Gateway and verified target readback.",
+        summary: `Control Plane reported ${status} after dispatch.`,
       };
     }
 
@@ -617,12 +641,13 @@ async function main() {
       };
     }
 
-    if (scenario === "live_approval") {
-      const targetRow = (
-        targetDb
-          .prepare(`SELECT customer_id, support_tier FROM customers WHERE support_tier = 'standard' ORDER BY customer_id ASC LIMIT 1`)
-          .get() as { customer_id: string; support_tier: string } | undefined
-      ) ?? { customer_id: "cus_102", support_tier: "standard" };
+    if (scenario === "dispatch_apply") throw new Error("Dispatch requires an approved proposal ID");
+
+    if (scenario === "live_approval" || scenario === "stale_version" || scenario === "lost_ack") {
+      const targetId = scenario === "stale_version" ? "cus_104" : scenario === "lost_ack" ? "cus_105" : "cus_102";
+      const targetRow = targetDb.prepare("SELECT customer_id FROM customers WHERE customer_id = ? AND support_tier = 'standard'")
+        .get(targetId) as { customer_id: string } | undefined;
+      if (!targetRow) throw new Error("Reset the synthetic target before repeating this scenario");
       const res = await app.inject({
         method: "POST",
         url: "/v1/change-proposals",
@@ -636,11 +661,26 @@ async function main() {
         },
       });
       await pumpEdges();
-      const body = res.json() as { proposal_id: string; status: string };
+      const body = res.json() as { proposal_id?: string };
+      if (res.statusCode >= 400 || !body.proposal_id) throw new Error("Synthetic proposal was rejected");
+      const { proposal } = await service.getProposalDetails(tenantAId, body.proposal_id);
+      if (proposal.status !== "PENDING_REVIEW") {
+        throw new Error(`Synthetic proposal is ${proposal.status}. Check the target before retrying.`);
+      }
+      if (scenario === "stale_version") {
+        targetDb.prepare("UPDATE customers SET version = version + 1, updated_at = ? WHERE customer_id = ?")
+          .run(new Date().toISOString(), targetRow.customer_id);
+      } else if (scenario === "lost_ack") {
+        lostAcknowledgements.add(body.proposal_id);
+      }
       return {
         proposal_id: body.proposal_id,
-        status: "PENDING_REVIEW",
-        summary: `Queued ${targetRow.customer_id} upgrade for human review in Approvals with redacted PII diff.`,
+        status: proposal.status,
+        summary: scenario === "stale_version"
+          ? "The synthetic target version advanced after preview. Approve and inspect the execution outcome."
+          : scenario === "lost_ack"
+            ? "The first execution will lose its acknowledgement after commit. Approve and inspect the reconciliation events."
+            : `Queued ${targetRow.customer_id} upgrade for human review in Approvals with redacted PII diff.`,
       };
     }
 
@@ -939,10 +979,11 @@ async function main() {
         void (async () => {
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
-              scenario?: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply";
+              scenario?: DemoScenario;
               proposal_id?: string;
             };
-            const out = await runScenario(parsed.scenario ?? "shadow", parsed.proposal_id);
+            if (!parsed.scenario || !demoScenarios.includes(parsed.scenario)) throw new Error("Unknown demo scenario");
+            const out = await runScenario(parsed.scenario, parsed.proposal_id);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify(out));
           } catch (e) {
@@ -1017,6 +1058,7 @@ async function main() {
     clearInterval(pollTimer);
     server.closeAllConnections?.();
     await new Promise<void>((r) => server.close(() => r()));
+    await pendingPoll;
     await app.close().catch(() => undefined);
     shadowLocalStore.close();
     liveLocalStore.close();
@@ -1059,8 +1101,58 @@ async function main() {
       await shutdown();
       throw new Error("Smoke verification failed");
     }
-    console.log("Smoke check PASSED: Control Plane, Synthetic Demo OIDC IdP, Guarded Reset, Edge Gateways, and Web Console healthy.");
-    await shutdown();
+    try {
+      const sendScenario = async (scenario: DemoScenario, proposalId?: string) => {
+        const response = await fetch(`${baseUrl}/demo/trigger-scenario`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ scenario, proposal_id: proposalId }),
+        });
+        assert.equal(response.status, 200);
+        return await response.json() as { proposal_id: string };
+      };
+      for (const [scenario, targetId, expectedStatus, expectedReceipts, expectedEvent] of [
+        ["live_approval", "cus_102", "APPLIED", 1, "proposal.applied"],
+        ["stale_version", "cus_104", "STALE", 0, "proposal.stale"],
+        ["lost_ack", "cus_105", "APPLIED", 1, "proposal.reconciled_applied"],
+      ] as const) {
+        const row = () => targetDb.prepare("SELECT version, support_tier FROM customers WHERE customer_id = ?")
+          .get(targetId) as { version: number; support_tier: string };
+        const before = row();
+        const { proposal_id: id } = await sendScenario(scenario);
+        const { proposal } = await service.getProposalDetails(tenantAId, id);
+        await service.approveProposal({ id: reviewerAId, tenantId: tenantAId, role: "reviewer", mfaVerified: true }, id, {
+          preview_digest: proposal.preview_digest,
+          policy_version: proposal.policy_version,
+          reason: "Synthetic rehearsal approval",
+        });
+        await sendScenario("dispatch_apply", id);
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const detail = await service.getProposalDetails(tenantAId, id);
+          if (detail.proposal.status === expectedStatus) break;
+          await pumpEdges();
+        }
+        const detail = await service.getProposalDetails(tenantAId, id);
+        const { events, chain_valid } = await service.getProposalEvents(tenantAId, id);
+        assert.equal(detail.proposal.status, expectedStatus);
+        assert.equal(detail.proposal.reconciliation_required, false);
+        assert.ok(chain_valid.valid);
+        assert.ok(events.some((event) => event.event_type === expectedEvent));
+        if (scenario === "lost_ack") {
+          assert.ok(events.some((event) => event.event_type === "proposal.reconciliation_required"));
+        }
+        if (expectedReceipts) assert.ok(detail.attempts.some((attempt) => attempt.verification_status === "verified"));
+        const receiptCount = targetDb.prepare("SELECT COUNT(*) AS total FROM handrail_execution_receipt WHERE proposal_id = ?")
+          .get(id) as { total: number };
+        assert.equal(receiptCount.total, expectedReceipts);
+        assert.equal(row().version, before.version + 1);
+        assert.equal(row().support_tier, expectedReceipts ? "priority" : before.support_tier);
+        console.log(`Synthetic rehearsal passed: ${scenario}, ${id}, ${detail.proposal.status}, ${expectedReceipts} target receipt(s).`);
+      }
+    } finally {
+      await shutdown();
+    }
+    console.log("Smoke check PASSED: health, synthetic execution, stale rejection, and lost acknowledgement reconciliation.");
     process.exit(0);
   }
 

@@ -718,6 +718,9 @@ export function OrganizationPage({
             <div className="font-mono text-slate-500 mt-0.5">
               {subInfo?.subscription.plan_code ?? "shadow_pilot_v1"} ({subInfo?.subscription.state ?? "trialing"})
             </div>
+            <div className="mt-1 text-slate-500">
+              Active human seats: {subInfo?.active_human_seats ?? "Unavailable"}
+            </div>
           </div>
           <div className="rounded border border-slate-200 p-3">
             <div className="text-slate-500">Monthly proposal usage ({usage?.period_key ?? "current"})</div>
