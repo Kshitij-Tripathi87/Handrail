@@ -368,7 +368,8 @@ function isOriginAllowed(origin: string | undefined, allowedOrigins?: string[]):
   }
   try {
     const u = new URL(origin);
-    return u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1";
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
   } catch {
     return false;
   }
@@ -501,6 +502,11 @@ export function createHttpMcpServer(
     }
 
     if (req.method === "POST" && urlPath === "/mcp") {
+      // Authenticate caller BEFORE buffering or parsing the JSON-RPC body so unauthenticated
+      // traffic cannot trigger JSON parsing DoS or body buffering work.
+      const preAuth = await authenticateHttp(req, res, "");
+      if (!preAuth) return;
+
       const chunks: Buffer[] = [];
       const maxBodyBytes = oauth.maxRequestBytes ?? 262_144;
       let receivedBytes = 0;
@@ -525,7 +531,10 @@ export function createHttpMcpServer(
       }
 
       const requiredScope = core.getRequiredScope(rpc);
-      const authed = await authenticateHttp(req, res, requiredScope);
+      const authed =
+        !requiredScope || preAuth.principal.scopes.includes(requiredScope)
+          ? preAuth
+          : await authenticateHttp(req, res, requiredScope);
       if (!authed) return;
 
       // Resolve or create Mcp-Session-Id bound strictly to authenticated subject
@@ -537,13 +546,29 @@ export function createHttpMcpServer(
         return;
       }
       if (!session) {
+        const nowMs = (oauth.now ? oauth.now() : new Date()).getTime();
+        // Evict idle sessions older than 1 hour or oldest idle session if cap reached
+        const maxSessions = 1024;
+        if (sessions.size >= maxSessions) {
+          for (const [sid, s] of sessions.entries()) {
+            if (s.inFlight === 0 && s.sseStreams.size === 0 && (nowMs - s.createdAtMs > 3_600_000 || sessions.size >= maxSessions)) {
+              sessions.delete(sid);
+              if (sessions.size < maxSessions) break;
+            }
+          }
+        }
+        if (sessions.size >= maxSessions) {
+          res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" });
+          res.end(JSON.stringify({ error: "too_many_sessions", message: "Maximum active MCP sessions reached" }));
+          return;
+        }
         sessionId = randomUUID();
         session = {
           sessionId,
           subject: authed.principal.sub,
           inFlight: 0,
           sseStreams: new Set(),
-          createdAtMs: (oauth.now ? oauth.now() : new Date()).getTime(),
+          createdAtMs: nowMs,
         };
         sessions.set(sessionId, session);
       }

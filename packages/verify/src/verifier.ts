@@ -8,6 +8,9 @@ import { createHash, createHmac, createPublicKey, timingSafeEqual, verify as cry
 
 export function canonicalizeJsonOffline(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return canonicalizeJsonOffline((value as { toJSON(): unknown }).toJSON());
+  }
   if (Array.isArray(value)) return `[${value.map(canonicalizeJsonOffline).join(",")}]`;
   const obj = value as Record<string, unknown>;
   return `{${Object.keys(obj)
@@ -57,10 +60,12 @@ export interface SignedEnvelopeInput extends Record<string, unknown> {
   approved_at?: string;
   published_at?: string;
   executed_at?: string;
+  issued_at?: string;
 }
 
 export interface EvidenceBundleInput {
   events: ExportedAuditEvent[];
+  manifest?: { version: number; proposal_id: string; sha256: string };
   signed_envelopes?: Array<{ label: string; envelope: SignedEnvelopeInput }>;
   linkage?: Array<{
     proposal_id: string;
@@ -96,6 +101,7 @@ export interface AggregateVerificationReport {
 
 export interface OfflineVerificationResult {
   ok: boolean;
+  manifest_status?: "valid" | "invalid";
   aggregates: AggregateVerificationReport[];
   envelopes_checked: number;
   envelopes_failed: Array<{ label: string; reason: string }>;
@@ -115,9 +121,19 @@ export function verifySignedEnvelopeWithKeyHistory(
   if (keyEntry.status === "revoked") {
     return { ok: false, reason: `Signing key '${envelope.kid}' is revoked` };
   }
-  const signedAt = envelope.approved_at ?? envelope.published_at ?? envelope.executed_at;
-  if (keyEntry.not_after && signedAt && Date.parse(signedAt) > Date.parse(keyEntry.not_after)) {
-    return { ok: false, reason: `Envelope timestamp ${signedAt} is past key not_after ${keyEntry.not_after}` };
+  const signedAt = envelope.approved_at ?? envelope.published_at ?? envelope.executed_at ?? envelope.issued_at;
+  if (keyEntry.not_after) {
+    const notAfterMs = Date.parse(keyEntry.not_after);
+    if (!Number.isFinite(notAfterMs)) {
+      return { ok: false, reason: `Signing key '${envelope.kid}' has invalid not_after timestamp` };
+    }
+    if (!signedAt) {
+      return { ok: false, reason: `Envelope signed with bounded key '${envelope.kid}' is missing a timestamp` };
+    }
+    const signedAtMs = Date.parse(signedAt);
+    if (!Number.isFinite(signedAtMs) || signedAtMs > notAfterMs) {
+      return { ok: false, reason: `Envelope timestamp '${signedAt}' is invalid or past key not_after ${keyEntry.not_after}` };
+    }
   }
   const { signature, ...rest } = envelope;
   try {
@@ -141,6 +157,14 @@ export function verifyOfflineBundle(params: {
   checkpointHmacSecret?: string;
 }): OfflineVerificationResult {
   const keys = params.keys ?? [];
+  const { manifest, ...contents } = params.bundle;
+  const manifestOk = manifest === undefined || (
+    manifest?.version === 1 &&
+    typeof manifest.proposal_id === "string" &&
+    params.bundle.events.length > 0 &&
+    params.bundle.events.every((event) => event.aggregate_id === manifest.proposal_id) &&
+    sha256Offline(contents) === manifest.sha256
+  );
   const byAgg = new Map<string, ExportedAuditEvent[]>();
   for (const ev of params.bundle.events) {
     const list = byAgg.get(ev.aggregate_id) ?? [];
@@ -149,7 +173,7 @@ export function verifyOfflineBundle(params: {
   }
 
   const aggregates: AggregateVerificationReport[] = [];
-  let allChainsOk = true;
+  let allChainsOk = manifestOk;
 
   for (const [aggId, rawEvents] of byAgg.entries()) {
     const events = [...rawEvents].sort((a, b) => a.sequence - b.sequence);
@@ -190,7 +214,10 @@ export function verifyOfflineBundle(params: {
     let unanchoredTailEvents = events.length;
 
     const cp = params.checkpoints?.find((c) => !c.aggregate_id || c.aggregate_id === aggId);
-    if (cp && params.checkpointHmacSecret) {
+    if (cp && !params.checkpointHmacSecret) {
+      checkpointStatus = "invalid_signature";
+      allChainsOk = false;
+    } else if (cp && params.checkpointHmacSecret) {
       const expectedHmac = createHmac("sha256", params.checkpointHmacSecret)
         .update(`${cp.lastSeq}:${cp.lastEventDigest}`, "utf8")
         .digest("hex");
@@ -233,6 +260,27 @@ export function verifyOfflineBundle(params: {
     });
   }
 
+  for (const cp of params.checkpoints ?? []) {
+    if (!params.checkpointHmacSecret) {
+      allChainsOk = false;
+    }
+    if (cp.aggregate_id && !byAgg.has(cp.aggregate_id)) {
+      allChainsOk = false;
+      aggregates.push({
+        aggregate_id: cp.aggregate_id,
+        event_count: 0,
+        sequence_contiguous: false,
+        chain_valid: false,
+        broken_at_sequence: null,
+        last_sequence: 0,
+        last_digest: null,
+        checkpoint_status: "missing_anchor",
+        anchored_events: 0,
+        unanchored_tail_events: 0,
+      });
+    }
+  }
+
   const envelopesFailed: Array<{ label: string; reason: string }> = [];
   const envelopes = params.bundle.signed_envelopes ?? [];
   for (const item of envelopes) {
@@ -254,18 +302,23 @@ export function verifyOfflineBundle(params: {
         linkageFailed.push({ proposal_id: link.proposal_id, reason: "Approval artifact request_digest mismatch" });
         continue;
       }
-      if (keys.length > 0) {
-        const sigRes = verifySignedEnvelopeWithKeyHistory(
-          link.approval_artifact as unknown as SignedEnvelopeInput,
-          keys
-        );
-        if (!sigRes.ok) {
-          linkageFailed.push({
-            proposal_id: link.proposal_id,
-            reason: `Approval signature invalid: ${sigRes.reason}`,
-          });
-          continue;
-        }
+      if (keys.length === 0) {
+        linkageFailed.push({
+          proposal_id: link.proposal_id,
+          reason: "Approval artifact signature cannot be verified without trusted signing keys",
+        });
+        continue;
+      }
+      const sigRes = verifySignedEnvelopeWithKeyHistory(
+        link.approval_artifact as unknown as SignedEnvelopeInput,
+        keys
+      );
+      if (!sigRes.ok) {
+        linkageFailed.push({
+          proposal_id: link.proposal_id,
+          reason: `Approval signature invalid: ${sigRes.reason}`,
+        });
+        continue;
       }
     }
     if (link.target_receipt) {
@@ -289,6 +342,7 @@ export function verifyOfflineBundle(params: {
 
   return {
     ok: allChainsOk && envelopesFailed.length === 0 && linkageFailed.length === 0,
+    ...(manifest !== undefined ? { manifest_status: manifestOk ? "valid" : "invalid" } : {}),
     aggregates,
     envelopes_checked: envelopes.length,
     envelopes_failed: envelopesFailed,
@@ -298,11 +352,14 @@ export function verifyOfflineBundle(params: {
   };
 }
 
-export function verifySignedProbeReceipt(receipt: Record<string, unknown>): { ok: boolean; reason?: string } {
+export function verifySignedProbeReceipt(
+  receipt: Record<string, unknown>,
+  trustedKeys?: KeyHistoryEntry[]
+): { ok: boolean; reason?: string; self_signed_untrusted?: boolean; warning?: string } {
   const pubPem = typeof receipt.public_key_pem === "string" ? receipt.public_key_pem : null;
   const sig = typeof receipt.signature === "string" ? receipt.signature : null;
   const kid = typeof receipt.kid === "string" ? receipt.kid : null;
-  if (!pubPem || !sig || !kid) {
+  if (!sig || !kid || (!pubPem && (!trustedKeys || trustedKeys.length === 0))) {
     return { ok: false, reason: "Probe receipt missing kid, public_key_pem, or signature" };
   }
   const { signature: _s, ...unsigned } = receipt;
@@ -313,8 +370,17 @@ export function verifySignedProbeReceipt(receipt: Record<string, unknown>): { ok
   if (sha256Offline(core) !== receipt_digest) {
     return { ok: false, reason: "Probe receipt_digest does not match canonical body" };
   }
-  return verifySignedEnvelopeWithKeyHistory(
+  if (trustedKeys && trustedKeys.length > 0) {
+    return verifySignedEnvelopeWithKeyHistory(receipt as SignedEnvelopeInput, trustedKeys);
+  }
+  const res = verifySignedEnvelopeWithKeyHistory(
     receipt as SignedEnvelopeInput,
-    [{ kid, public_key_pem: pubPem, status: "active" }]
+    [{ kid, public_key_pem: pubPem!, status: "active" }]
   );
+  if (!res.ok) return res;
+  return {
+    ok: true,
+    self_signed_untrusted: true,
+    warning: "Verified against embedded self-supplied public key only; supply trustedKeys to authenticate producer identity.",
+  };
 }

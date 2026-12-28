@@ -35,6 +35,7 @@ export type HandrailHistogramName =
 export const DEFAULT_HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
 
 const FORBIDDEN_ATTR_PATTERN = /(email|phone|payment|secret|token|password|authorization|cookie|preimage)/i;
+const SENSITIVE_VALUE_PATTERN = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|edg|del|inv)_[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,})\b/i;
 
 const HIGH_CARDINALITY_LABEL_KEYS = new Set([
   "proposal_id",
@@ -70,7 +71,11 @@ export function redactTelemetryAttributes(
   const blockedSet = new Set(additionalRedactKeys.map((k) => k.toLowerCase()));
   const safe: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(attrs)) {
-    if (blockedSet.has(k.toLowerCase()) || FORBIDDEN_ATTR_PATTERN.test(k)) {
+    if (
+      blockedSet.has(k.toLowerCase()) ||
+      FORBIDDEN_ATTR_PATTERN.test(k) ||
+      (typeof v === "string" && SENSITIVE_VALUE_PATTERN.test(v))
+    ) {
       safe[k] = "[REDACTED]";
     } else {
       safe[k] = v;
@@ -145,16 +150,18 @@ export class HandrailTelemetry {
   private readonly counters = new Map<HandrailCounterName, number>();
   private readonly labeledCounters = new Map<string, { name: string; labels: Record<string, string>; value: number }>();
   private readonly histograms = new Map<string, FixedBucketHistogram>();
-  private readonly spanRing: Array<TelemetrySpan | undefined>;
+  private readonly spanRing: Array<{ seq: number; span: TelemetrySpan } | undefined>;
   private readonly maxSpans: number;
   private spanHead = 0;
   private spanCount = 0;
+  private spanSeq = 0;
+  private lastFlushedSpanSeq = 0;
   private readonly otlpEndpoint?: string;
   private readonly serviceName: string;
 
   constructor(options: HandrailTelemetryOptions = {}) {
     this.maxSpans = Math.max(1, options.maxSpans ?? 2048);
-    this.spanRing = new Array<TelemetrySpan | undefined>(this.maxSpans);
+    this.spanRing = new Array<{ seq: number; span: TelemetrySpan } | undefined>(this.maxSpans);
     this.otlpEndpoint = options.otlpEndpoint;
     this.serviceName = options.serviceName ?? "handrail-control-plane";
     for (const metric of HANDRAIL_CORE_METRICS) {
@@ -215,7 +222,8 @@ export class HandrailTelemetry {
       durationMs,
       recordedAt: nowIso,
     };
-    this.spanRing[this.spanHead] = span;
+    this.spanSeq += 1;
+    this.spanRing[this.spanHead] = { seq: this.spanSeq, span };
     this.spanHead = (this.spanHead + 1) % this.maxSpans;
     if (this.spanCount < this.maxSpans) {
       this.spanCount += 1;
@@ -223,13 +231,13 @@ export class HandrailTelemetry {
     return span;
   }
 
-  private getOrderedSpans(): TelemetrySpan[] {
+  private getOrderedSpans(sinceSeq = 0): TelemetrySpan[] {
     const out: TelemetrySpan[] = [];
     const start = this.spanCount < this.maxSpans ? 0 : this.spanHead;
     for (let i = 0; i < this.spanCount; i += 1) {
       const idx = (start + i) % this.maxSpans;
       const item = this.spanRing[idx];
-      if (item) out.push(item);
+      if (item && item.seq > sinceSeq) out.push(item.span);
     }
     return out;
   }
@@ -270,17 +278,28 @@ export class HandrailTelemetry {
       lines.push(`# TYPE ${m} counter`);
       lines.push(`${m} ${this.counters.get(m) ?? 0}`);
     }
-    const seenLabeled = new Set<string>();
+    const labeledByName = new Map<string, Array<{ labels: Record<string, string>; value: number }>>();
     for (const entry of this.labeledCounters.values()) {
-      if (!seenLabeled.has(entry.name)) {
-        lines.push(`# TYPE ${entry.name} counter`);
-        seenLabeled.add(entry.name);
+      const group = labeledByName.get(entry.name) ?? [];
+      group.push({ labels: entry.labels, value: entry.value });
+      labeledByName.set(entry.name, group);
+    }
+    for (const [metricName, entries] of labeledByName.entries()) {
+      lines.push(`# TYPE ${metricName} counter`);
+      for (const entry of entries) {
+        const labelStr = Object.entries(entry.labels)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(
+            ([k, v]) =>
+              `${k}="${v
+                .replaceAll("\\", "\\\\")
+                .replaceAll('"', '\\"')
+                .replaceAll("\n", "\\n")
+                .replaceAll("\r", "\\r")}"`
+          )
+          .join(",");
+        lines.push(`${metricName}{${labelStr}} ${entry.value}`);
       }
-      const labelStr = Object.entries(entry.labels)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => `${k}="${v.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`)
-        .join(",");
-      lines.push(`${entry.name}{${labelStr}} ${entry.value}`);
     }
     for (const [k, h] of this.histograms.entries()) {
       lines.push(`# TYPE ${k} histogram`);
@@ -298,8 +317,8 @@ export class HandrailTelemetry {
    * Builds an OTLP/HTTP JSON trace payload from the bounded span ring buffer
    * and optionally exports it without blocking the request path.
    */
-  buildOtlpTracePayload(): Record<string, unknown> {
-    const spans = this.getOrderedSpans().map((s) => {
+  buildOtlpTracePayload(onlyUnflushed = false): Record<string, unknown> {
+    const spans = this.getOrderedSpans(onlyUnflushed ? this.lastFlushedSpanSeq : 0).map((s) => {
       const endNs = BigInt(Date.parse(s.recordedAt) || 0) * 1_000_000n;
       const durNs = BigInt(Math.max(0, Math.round(s.durationMs * 1_000_000)));
       const startNs = endNs > durNs ? endNs - durNs : 0n;
@@ -336,12 +355,16 @@ export class HandrailTelemetry {
 
   async flushOtlp(endpoint = this.otlpEndpoint, fetchImpl: typeof fetch = fetch): Promise<boolean> {
     if (!endpoint) return false;
+    const highWaterSeq = this.spanSeq;
     const res = await fetchImpl(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(this.buildOtlpTracePayload()),
+      body: JSON.stringify(this.buildOtlpTracePayload(true)),
       signal: AbortSignal.timeout(5_000),
     });
+    if (res.ok) {
+      this.lastFlushedSpanSeq = Math.max(this.lastFlushedSpanSeq, highWaterSeq);
+    }
     return res.ok;
   }
 }

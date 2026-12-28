@@ -224,6 +224,13 @@ export function sha256Canonical(val: unknown): string {
   return createHash("sha256").update(canonicalizeJson(val), "utf8").digest("hex");
 }
 
+export function canonicalValueEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "boolean" && (b === 0 || b === 1)) return (a ? 1 : 0) === b;
+  if (typeof b === "boolean" && (a === 0 || a === 1)) return (b ? 1 : 0) === a;
+  return canonicalizeJson(a) === canonicalizeJson(b);
+}
+
 export function buildPreviewSnapshot(plan: CompiledPlan, rawRows: Array<Record<string, unknown>>): PreviewResult {
   if (rawRows.length === 0) {
     return { status: "ZERO_MATCH" };
@@ -306,7 +313,7 @@ export function classifyPreApplyRows(
 
     const beforeValues = pickColumns(cur.values, plan.updateColumns);
     const appliedValues = pickColumns(plan.updateValues, plan.updateColumns);
-    const changed = plan.updateColumns.some((col) => cur.values[col] !== plan.updateValues[col]);
+    const changed = plan.updateColumns.some((col) => !canonicalValueEqual(cur.values[col], plan.updateValues[col]));
     if (changed) {
       rowsToMutate.push(cur);
     } else {
@@ -350,9 +357,9 @@ export function classifyUndoRows(
 
     const restoreValues: Record<string, unknown> = {};
     for (const [col, appliedVal] of Object.entries(pRow.appliedValues)) {
-      if (current[col] !== appliedVal) {
+      if (!canonicalValueEqual(current[col], appliedVal)) {
         divergedColumns.add(col);
-      } else if (col in pRow.beforeValues && pRow.beforeValues[col] !== appliedVal) {
+      } else if (col in pRow.beforeValues && !canonicalValueEqual(pRow.beforeValues[col], appliedVal)) {
         restoreValues[col] = pRow.beforeValues[col];
       }
     }

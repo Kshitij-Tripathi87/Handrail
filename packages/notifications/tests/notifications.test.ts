@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   EncryptedNotificationQueue,
+  HttpRelayNotificationProvider,
   InMemoryNotificationProvider,
   renderInvitationEmail,
 } from "../src/index.js";
@@ -78,5 +79,47 @@ describe("@handrail/notifications encrypted invitation delivery", () => {
         expiresAtIso: "2026-12-29T12:00:00.000Z",
       })
     ).toThrow(/HTTPS/);
+  });
+
+  it("enforces HTTPS + SSRF checks and HMAC signing on HttpRelayNotificationProvider", async () => {
+    expect(
+      () =>
+        new HttpRelayNotificationProvider({
+          endpointUrl: "http://relay.example/send",
+          fromAddress: "no-reply@handrail.example",
+        })
+    ).toThrow(/HTTPS/);
+
+    expect(
+      () =>
+        new HttpRelayNotificationProvider({
+          endpointUrl: "https://127.0.0.1/send",
+          fromAddress: "no-reply@handrail.example",
+        })
+    ).toThrow(/SSRF/);
+
+    let capturedHeaders: Record<string, string> = {};
+    const relay = new HttpRelayNotificationProvider({
+      endpointUrl: "https://mail-relay.example/v1/send",
+      fromAddress: "no-reply@handrail.example",
+      apiKey: `rk_${randomBytes(16).toString("hex")}`,
+      signingSecret: randomBytes(24).toString("hex"),
+      fetchFn: async (_input, init) => {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(JSON.stringify({ id: "relay_msg_42" }), { status: 200 });
+      },
+    });
+
+    const receipt = await relay.sendEmail({
+      idempotencyKey: "invite:inv-relay-1",
+      to: "ops@partner.example",
+      subject: "Invitation",
+      textBody: "Welcome",
+    });
+    expect(receipt.provider).toBe("https_email_relay");
+    expect(receipt.messageId).toBe("relay_msg_42");
+    expect(receipt.recipientDomain).toBe("partner.example");
+    expect(capturedHeaders["idempotency-key"]).toBe("invite:inv-relay-1");
+    expect(capturedHeaders["x-handrail-notification-signature"]).toMatch(/^[0-9a-f]{64}$/);
   });
 });

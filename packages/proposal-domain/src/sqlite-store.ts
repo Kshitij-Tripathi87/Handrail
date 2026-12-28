@@ -28,11 +28,17 @@ import {
   type ApprovalDecisionRow,
   type AuditEventRow,
   type ChangeProposalRow,
+  type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type DurableUsageEventInput,
+  type EdgeCredentialRow,
+  type EdgeGatewayRow,
   type EnvironmentRow,
+  type ExecutionAttemptRow,
+  type ExecutionRecordRow,
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
@@ -174,16 +180,22 @@ function mapDelegationRow(r: Record<string, unknown>): DelegationChainRow {
 export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasV2Schema: boolean;
   private readonly hasIdentitySchema: boolean;
+  private readonly hasBillingSchema: boolean;
+  private readonly hasEdgeCredentialsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
-    const tbl = db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'evidence_heads'`)
-      .get() as { name?: string } | undefined;
-    this.hasV2Schema = Boolean(tbl?.name);
-    const idTbl = db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'identity_accounts'`)
-      .get() as { name?: string } | undefined;
-    this.hasIdentitySchema = Boolean(idTbl?.name);
+    const hasTable = (name: string) =>
+      Boolean(
+        (
+          db
+            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+            .get(name) as { name?: string } | undefined
+        )?.name
+      );
+    this.hasV2Schema = hasTable("evidence_heads");
+    this.hasIdentitySchema = hasTable("identity_accounts");
+    this.hasBillingSchema = hasTable("usage_ledger_events");
+    this.hasEdgeCredentialsSchema = hasTable("edge_credentials");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -1199,12 +1211,14 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     environmentId: string;
     edgeId?: string;
+    shadowOnly?: boolean;
     leaseId: string;
     leaseToken?: string;
     leaseExpiresAtIso: string;
     nowIso: string;
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null> {
     const leaseToken = params.leaseToken ?? randomBytes(16).toString("base64url");
+    const allowWriteTasks = params.shadowOnly ? 0 : 1;
     return this.runInTx(() => {
       const orderClause = this.hasV2Schema ? "o.priority DESC, o.created_at ASC" : "o.created_at ASC";
       const candidate = this.db
@@ -1213,10 +1227,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
            JOIN environments e ON e.id = o.environment_id AND e.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.environment_id = ? AND o.delivery_state = 'pending' AND o.next_attempt_at <= ?
              AND e.kill_switch_state = 0
-             AND (e.write_enabled = 1 OR o.task_type = 'PREVIEW')
+             AND ((e.write_enabled = 1 AND ? = 1) OR o.task_type = 'PREVIEW')
            ORDER BY ${orderClause} LIMIT 1`
         )
-        .get(params.tenantId, params.environmentId, params.nowIso) as Record<string, unknown> | undefined;
+        .get(params.tenantId, params.environmentId, params.nowIso, allowWriteTasks) as Record<string, unknown> | undefined;
       if (!candidate) return null;
 
       const outboxId = String(candidate.id);
@@ -2306,27 +2320,48 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   private getOrganizationProfileSync(tenantId: string): OrganizationProfileRow | null {
-    const row = this.db
-      .prepare(
-        `SELECT
-           t.id AS tenant_id,
-           t.organization_id,
-           o.name,
-           o.region,
-           t.isolation_mode,
-           t.retention_days,
-           COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
-           ol.idp_issuer,
-           COALESCE(ol.legal_hold, 0) AS legal_hold,
-           ol.closed_at,
-           t.created_at,
-           COALESCE(ol.updated_at, t.created_at) AS updated_at
-         FROM tenants t
-         JOIN organizations o ON o.id = t.organization_id
-         LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
-         WHERE t.id = ?`
-      )
-      .get(tenantId) as Record<string, unknown> | undefined;
+    const row = this.hasIdentitySchema
+      ? (this.db
+          .prepare(
+            `SELECT
+               t.id AS tenant_id,
+               t.organization_id,
+               o.name,
+               o.region,
+               t.isolation_mode,
+               t.retention_days,
+               COALESCE(ol.lifecycle_status, CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END) AS lifecycle_status,
+               ol.idp_issuer,
+               COALESCE(ol.legal_hold, 0) AS legal_hold,
+               ol.closed_at,
+               t.created_at,
+               COALESCE(ol.updated_at, t.created_at) AS updated_at
+             FROM tenants t
+             JOIN organizations o ON o.id = t.organization_id
+             LEFT JOIN organization_lifecycle ol ON ol.tenant_id = t.id
+             WHERE t.id = ?`
+          )
+          .get(tenantId) as Record<string, unknown> | undefined)
+      : (this.db
+          .prepare(
+            `SELECT
+               t.id AS tenant_id,
+               t.organization_id,
+               o.name,
+               o.region,
+               t.isolation_mode,
+               t.retention_days,
+               CASE WHEN t.status = 'disabled' OR o.status = 'suspended' THEN 'suspended' ELSE 'active' END AS lifecycle_status,
+               NULL AS idp_issuer,
+               0 AS legal_hold,
+               NULL AS closed_at,
+               t.created_at,
+               t.created_at AS updated_at
+             FROM tenants t
+             JOIN organizations o ON o.id = t.organization_id
+             WHERE t.id = ?`
+          )
+          .get(tenantId) as Record<string, unknown> | undefined);
     if (!row) return null;
     return {
       tenant_id: String(row.tenant_id),
@@ -2345,7 +2380,6 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getOrganizationProfile(tenantId: string): Promise<OrganizationProfileRow | null> {
-    this.assertIdentitySchema();
     return this.getOrganizationProfileSync(tenantId);
   }
 
@@ -2676,12 +2710,12 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   ): Promise<{ invitations: OrganizationInvitationRow[]; nextCursor: string | null }> {
     this.assertIdentitySchema();
     const safeLimit = Math.min(100, Math.max(1, limit));
-    const rows = cursor
+      const rows = cursor
       ? (this.db
           .prepare(
             `SELECT * FROM organization_invitations
              WHERE tenant_id = ? AND id > ?
-             ORDER BY created_at DESC, id ASC
+             ORDER BY id ASC
              LIMIT ?`
           )
           .all(tenantId, cursor, safeLimit + 1) as Array<Record<string, unknown>>)
@@ -2689,7 +2723,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           .prepare(
             `SELECT * FROM organization_invitations
              WHERE tenant_id = ?
-             ORDER BY created_at DESC, id ASC
+             ORDER BY id ASC
              LIMIT ?`
           )
           .all(tenantId, safeLimit + 1) as Array<Record<string, unknown>>);
@@ -2992,7 +3026,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     memberId: string,
     nowIso = new Date().toISOString()
   ): Promise<OrganizationMemberRow | null> {
-    this.assertIdentitySchema();
+    if (!this.hasIdentitySchema) return null;
     return this.getMemberSync(tenantId, memberId, nowIso);
   }
 
@@ -3263,5 +3297,598 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       events,
       nextCursor: hasMore ? events[events.length - 1].sequence : null,
     };
+  }
+
+  async listEnvironments(tenantId: string): Promise<EnvironmentRow[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM environments WHERE tenant_id = ? ORDER BY name ASC`)
+      .all(tenantId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      name: String(r.name),
+      write_enabled: Number(r.write_enabled) === 1,
+      kill_switch_state: Number(r.kill_switch_state) === 1,
+      kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
+      updated_at: String(r.updated_at),
+    }));
+  }
+
+  async createEnvironmentAtomic(params: {
+    environment: EnvironmentRow;
+    initialPolicy?: PolicyVersionRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EnvironmentRow> {
+    return this.runInTx(() => {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, kill_switch_reason, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            params.environment.id,
+            params.environment.tenant_id,
+            params.environment.name,
+            params.environment.write_enabled ? 1 : 0,
+            params.environment.kill_switch_state ? 1 : 0,
+            params.environment.kill_switch_reason,
+            params.environment.updated_at
+          );
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+          throw new HandrailError("STATE_CONFLICT", `Environment '${params.environment.name}' already exists`);
+        }
+        throw err;
+      }
+
+      if (params.initialPolicy) {
+        const p = params.initialPolicy;
+        this.db
+          .prepare(
+            `INSERT INTO policy_versions
+             (id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            p.id,
+            p.tenant_id,
+            p.environment_id,
+            p.version,
+            p.digest,
+            canonicalizeJson(p.rules),
+            p.signature,
+            p.kid,
+            p.valid_until,
+            p.published_by,
+            p.published_at
+          );
+      }
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.environment.tenant_id,
+        aggregate_id: params.environment.tenant_id,
+        event_type: "environment.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          environment_id: params.environment.id,
+          name: params.environment.name,
+          write_enabled: params.environment.write_enabled,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return params.environment;
+    });
+  }
+
+  async listEdgeGateways(tenantId: string): Promise<EdgeGatewayRow[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM edge_gateways WHERE tenant_id = ? ORDER BY last_heartbeat_at DESC, edge_name ASC`)
+      .all(tenantId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      edge_name: String(r.edge_name),
+      bundle_version: Number(r.bundle_version),
+      last_heartbeat_at: r.last_heartbeat_at ? String(r.last_heartbeat_at) : null,
+      status: String(r.status),
+    }));
+  }
+
+  async registerAgentClientAtomic(params: {
+    agent: AgentClientRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AgentClientRow> {
+    return this.runInTx(() => {
+      const a = params.agent;
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO agent_clients
+             (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            a.id,
+            a.tenant_id,
+            a.environment_id,
+            a.client_id,
+            a.key_id,
+            a.token_hash,
+            a.audience,
+            canonicalizeJson(a.scopes),
+            a.expires_at,
+            a.revoked_at,
+            a.created_at
+          );
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+          throw new HandrailError("STATE_CONFLICT", `Agent client '${a.client_id}' already exists`);
+        }
+        throw err;
+      }
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: a.tenant_id,
+        aggregate_id: a.tenant_id,
+        event_type: "agent.registered",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          agent_id: a.id,
+          client_id: a.client_id,
+          key_id: a.key_id,
+          environment_id: a.environment_id,
+          scopes: a.scopes,
+          expires_at: a.expires_at,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return a;
+    });
+  }
+
+  async listExecutionRecords(tenantId: string, proposalId: string): Promise<ExecutionRecordRow[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM execution_records WHERE tenant_id = ? AND proposal_id = ? ORDER BY created_at ASC`)
+      .all(tenantId, proposalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      proposal_id: String(r.proposal_id),
+      lease_id: String(r.lease_id),
+      epoch: Number(r.epoch),
+      status: String(r.status),
+      receipt_id: r.receipt_id ? String(r.receipt_id) : null,
+      affected_row_count: Number(r.affected_row_count),
+      effect_digest: r.effect_digest ? String(r.effect_digest) : null,
+      error_code: r.error_code ? String(r.error_code) : null,
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async listExecutionAttempts(tenantId: string, proposalId: string): Promise<ExecutionAttemptRow[]> {
+    if (!this.hasV2Schema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM execution_attempts WHERE tenant_id = ? AND proposal_id = ? ORDER BY started_at ASC`)
+      .all(tenantId, proposalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      proposal_id: String(r.proposal_id),
+      outbox_id: String(r.outbox_id),
+      edge_id: String(r.edge_id),
+      lease_id: String(r.lease_id),
+      lease_token: String(r.lease_token),
+      lease_epoch: Number(r.lease_epoch),
+      status: String(r.status) as ExecutionAttemptRow["status"],
+      verification_status: String(r.verification_status) as ExecutionAttemptRow["verification_status"],
+      target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
+      error_code: r.error_code ? String(r.error_code) : null,
+      started_at: String(r.started_at),
+      finished_at: r.finished_at ? String(r.finished_at) : null,
+    }));
+  }
+
+  async listCompensationRecords(tenantId: string, proposalId: string): Promise<CompensationRecordRow[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM compensation_records WHERE tenant_id = ? AND proposal_id = ? ORDER BY created_at ASC`)
+      .all(tenantId, proposalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      proposal_id: String(r.proposal_id),
+      status: String(r.status) as CompensationRecordRow["status"],
+      changed_columns: JSON.parse(String(r.changed_columns_json)) as string[],
+      undo_digest: r.undo_digest ? String(r.undo_digest) : null,
+      blocked_reason: r.blocked_reason ? String(r.blocked_reason) : null,
+      actor_id: String(r.actor_id),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async provisionOrganizationAtomic(params: {
+    organizationId: string;
+    tenantId: string;
+    name: string;
+    region: string;
+    retentionDays: number;
+    idpIssuer: string | null;
+    creatorIdentityId?: string | null;
+    creatorSubject: string;
+    creatorUserId: string;
+    creatorMfaVerified: boolean;
+    defaultEnv: EnvironmentRow;
+    defaultAction: ActionDefinitionRow;
+    defaultPolicy: PolicyVersionRow;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    membership: IdentityOrganizationSummary;
+    environment: EnvironmentRow;
+  }> {
+    return this.runInTx(() => {
+      this.db
+        .prepare(`INSERT INTO organizations (id, name, region, status, created_at) VALUES (?, ?, ?, 'active', ?)`)
+        .run(params.organizationId, params.name, params.region, params.nowIso);
+      this.db
+        .prepare(
+          `INSERT INTO tenants (id, organization_id, isolation_mode, retention_days, status, created_at)
+           VALUES (?, ?, 'shared_rls', ?, 'active', ?)`
+        )
+        .run(params.tenantId, params.organizationId, params.retentionDays, params.nowIso);
+
+      this.db
+        .prepare(
+          `INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+           VALUES (?, ?, ?, 'org_owner', 'active', ?, NULL, ?)`
+        )
+        .run(
+          params.creatorUserId,
+          params.tenantId,
+          params.creatorSubject,
+          params.creatorMfaVerified ? 1 : 0,
+          params.nowIso
+        );
+
+      if (this.hasIdentitySchema) {
+        this.db
+          .prepare(
+            `INSERT INTO organization_lifecycle
+             (tenant_id, organization_id, lifecycle_status, idp_issuer, legal_hold, closed_at, updated_by_user_id, updated_at)
+             VALUES (?, ?, 'active', ?, 0, NULL, ?, ?)`
+          )
+          .run(params.tenantId, params.organizationId, params.idpIssuer, params.creatorUserId, params.nowIso);
+        if (params.creatorIdentityId) {
+          this.db
+            .prepare(
+              `INSERT INTO identity_memberships (id, tenant_id, identity_id, user_id, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'active', ?, ?)`
+            )
+            .run(randomUUID(), params.tenantId, params.creatorIdentityId, params.creatorUserId, params.nowIso, params.nowIso);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO user_role_bindings
+             (id, tenant_id, user_id, role_key, granted_by_user_id, grant_source, grant_reason, granted_at)
+             VALUES (?, ?, ?, 'org_owner', ?, 'provisioning', 'Organization creator', ?)`
+          )
+          .run(randomUUID(), params.tenantId, params.creatorUserId, params.creatorUserId, params.nowIso);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO environments (id, tenant_id, name, write_enabled, kill_switch_state, kill_switch_reason, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.defaultEnv.id,
+          params.tenantId,
+          params.defaultEnv.name,
+          params.defaultEnv.write_enabled ? 1 : 0,
+          0,
+          null,
+          params.nowIso
+        );
+
+      const act = params.defaultAction;
+      this.db
+        .prepare(
+          `INSERT INTO action_definitions (id, tenant_id, action_name, version, definition_json, max_rows, enabled, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          act.id,
+          params.tenantId,
+          act.action_name,
+          act.version,
+          canonicalizeJson(act.definition),
+          act.max_rows,
+          act.enabled ? 1 : 0,
+          act.created_at
+        );
+
+      const pol = params.defaultPolicy;
+      this.db
+        .prepare(
+          `INSERT INTO policy_versions
+           (id, tenant_id, environment_id, version, digest, rules_json, signature, kid, valid_until, published_by, published_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          pol.id,
+          params.tenantId,
+          pol.environment_id,
+          pol.version,
+          pol.digest,
+          canonicalizeJson(pol.rules),
+          pol.signature,
+          pol.kid,
+          pol.valid_until,
+          pol.published_by,
+          pol.published_at
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.provisioned",
+        actor_id: params.creatorUserId,
+        actor_role: "org_owner",
+        payload: {
+          organization_id: params.organizationId,
+          name: params.name,
+          region: params.region,
+          default_environment: params.defaultEnv.name,
+          write_enabled: params.defaultEnv.write_enabled,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const profile: OrganizationProfileRow = {
+        tenant_id: params.tenantId,
+        organization_id: params.organizationId,
+        name: params.name,
+        region: params.region,
+        isolation_mode: "shared_rls",
+        retention_days: params.retentionDays,
+        lifecycle_status: "active",
+        idp_issuer: params.idpIssuer,
+        legal_hold: false,
+        closed_at: null,
+        created_at: params.nowIso,
+        updated_at: params.nowIso,
+      };
+      const membership: IdentityOrganizationSummary = {
+        tenant_id: params.tenantId,
+        organization_id: params.organizationId,
+        organization_name: params.name,
+        region: params.region,
+        lifecycle_status: "active",
+        user_id: params.creatorUserId,
+        membership_status: "active",
+        roles: ["org_owner"],
+      };
+      return { profile, membership, environment: params.defaultEnv };
+    });
+  }
+
+  private mapEdgeCredential(r: Record<string, unknown>): EdgeCredentialRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      edge_id: String(r.edge_id),
+      edge_name: String(r.edge_name),
+      key_id: String(r.key_id),
+      token_hash: String(r.token_hash),
+      shadow_only: Number(r.shadow_only) === 1,
+      expires_at: String(r.expires_at),
+      revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+    };
+  }
+
+  async enrollEdgeCredentialAtomic(params: {
+    credential: EdgeCredentialRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow> {
+    if (!this.hasEdgeCredentialsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Edge credentials schema is not applied");
+    }
+    const c = params.credential;
+    return this.runInTx(() => {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO edge_credentials
+             (id, tenant_id, environment_id, edge_id, edge_name, key_id, token_hash, shadow_only, expires_at, revoked_at, created_by_user_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            c.id,
+            c.tenant_id,
+            c.environment_id,
+            c.edge_id,
+            c.edge_name,
+            c.key_id,
+            c.token_hash,
+            c.shadow_only ? 1 : 0,
+            c.expires_at,
+            c.revoked_at,
+            c.created_by_user_id,
+            c.created_at
+          );
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+          throw new HandrailError("STATE_CONFLICT", `Edge '${c.edge_name}' is already enrolled`);
+        }
+        throw err;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO edge_gateways (id, tenant_id, environment_id, edge_name, bundle_version, last_heartbeat_at, status)
+           VALUES (?, ?, ?, ?, 0, NULL, 'enrolled')
+           ON CONFLICT (id) DO UPDATE SET edge_name = excluded.edge_name, status = 'enrolled'`
+        )
+        .run(c.edge_id, c.tenant_id, c.environment_id, c.edge_name);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: c.tenant_id,
+        aggregate_id: c.tenant_id,
+        event_type: "edge.enrolled",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: c.id,
+          edge_id: c.edge_id,
+          edge_name: c.edge_name,
+          environment_id: c.environment_id,
+          shadow_only: c.shadow_only,
+          expires_at: c.expires_at,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return c;
+    });
+  }
+
+  async findEdgeCredentialByKeyId(keyId: string): Promise<EdgeCredentialRow | null> {
+    if (!this.hasEdgeCredentialsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM edge_credentials WHERE key_id = ? LIMIT 1`)
+      .get(keyId) as Record<string, unknown> | undefined;
+    return row ? this.mapEdgeCredential(row) : null;
+  }
+
+  async listEdgeCredentials(tenantId: string): Promise<EdgeCredentialRow[]> {
+    if (!this.hasEdgeCredentialsSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM edge_credentials WHERE tenant_id = ? ORDER BY created_at DESC`)
+      .all(tenantId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEdgeCredential(r));
+  }
+
+  async revokeEdgeCredentialAtomic(params: {
+    tenantId: string;
+    credentialId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow | null> {
+    if (!this.hasEdgeCredentialsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM edge_credentials WHERE tenant_id = ? AND (id = ? OR edge_id = ?) LIMIT 1`)
+        .get(params.tenantId, params.credentialId, params.credentialId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const mapped = this.mapEdgeCredential(existing);
+      if (mapped.revoked_at) return mapped;
+
+      this.db
+        .prepare(`UPDATE edge_credentials SET revoked_at = ? WHERE tenant_id = ? AND id = ?`)
+        .run(params.nowIso, params.tenantId, mapped.id);
+      this.db
+        .prepare(`UPDATE edge_gateways SET status = 'revoked' WHERE tenant_id = ? AND id = ?`)
+        .run(params.tenantId, mapped.edge_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "edge.revoked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          credential_id: mapped.id,
+          edge_id: mapped.edge_id,
+          edge_name: mapped.edge_name,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return { ...mapped, revoked_at: params.nowIso };
+    });
+  }
+
+  async recordDurableUsageEvent(event: DurableUsageEventInput): Promise<{ duplicate: boolean }> {
+    if (!this.hasBillingSchema) return { duplicate: false };
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO usage_ledger_events
+         (id, tenant_id, idempotency_key, event_type, kind, quantity, unit, event_time, recorded_at, source, dimensions_json, schema_version, adjustment_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(
+        event.id,
+        event.tenant_id,
+        event.idempotency_key,
+        event.event_type,
+        event.kind ?? "usage",
+        event.quantity,
+        event.unit,
+        event.event_time,
+        event.recorded_at,
+        event.source,
+        canonicalizeJson(event.dimensions),
+        event.adjustment_reason ?? null
+      );
+    return { duplicate: Number(res.changes) === 0 };
+  }
+
+  async countActiveHumanSeats(tenantId: string): Promise<number | null> {
+    if (!this.hasIdentitySchema) return null;
+    const row = this.db.prepare(
+      `SELECT COUNT(DISTINCT m.user_id) AS total
+       FROM identity_memberships m
+       JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+       WHERE m.tenant_id = ? AND m.status = 'active' AND u.status = 'active'`
+    ).get(tenantId) as { total: number } | undefined;
+    return row?.total ?? 0;
+  }
+
+  async summarizeDurableUsage(tenantId: string, sinceIso?: string): Promise<Record<string, number>> {
+    if (!this.hasBillingSchema) return {};
+    const rows = sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = ? AND event_time >= ?
+             GROUP BY event_type`
+          )
+          .all(tenantId, sinceIso) as Array<{ event_type: string; total: number }>)
+      : (this.db
+          .prepare(
+            `SELECT event_type, COALESCE(SUM(quantity), 0) AS total
+             FROM usage_ledger_events
+             WHERE tenant_id = ?
+             GROUP BY event_type`
+          )
+          .all(tenantId) as Array<{ event_type: string; total: number }>);
+    const out: Record<string, number> = {};
+    for (const r of rows) {
+      out[String(r.event_type)] = Number(r.total);
+    }
+    return out;
   }
 }

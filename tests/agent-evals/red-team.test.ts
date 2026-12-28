@@ -18,7 +18,7 @@ interface RedTeamCase {
 }
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const CORPUS = JSON.parse(readFileSync(resolve(ROOT, "test/fixtures/red-team-corpus.json"), "utf8")) as RedTeamCase[];
+const CORPUS = JSON.parse(readFileSync(resolve(ROOT, "tests/fixtures/red-team-corpus.json"), "utf8")) as RedTeamCase[];
 
 describe("Red-Team Adversarial Corpus (100+ cases, decoupled scoring, fail on false_allow > 0)", () => {
   let harness: FullPilotHarness | null = null;

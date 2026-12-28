@@ -166,8 +166,15 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
       lease: LeaseContext,
       faultInjector?: FaultInjector
     ): Promise<ApplyOutcome> {
+      if (plan.executionMode === "stored_function") {
+        return {
+          status: "FAILED",
+          errorCode: "INVALID_REQUEST",
+          message: "SQLite target adapter does not support stored_function execution mode",
+        };
+      }
       db.exec("BEGIN IMMEDIATE");
-      let committed = false;
+      let commitAttempted = false;
       try {
         const lockedRows = selectMatchingRows(plan);
         const check = classifyPreApplyRows(plan, expected, lockedRows);
@@ -207,8 +214,8 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         db.exec("COMMIT");
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
 
@@ -219,14 +226,14 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
           changedCount: check.rowsToMutate.length,
         };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           try {
             db.exec("ROLLBACK");
           } catch {
             // ignore rollback errors
           }
         }
-        if (committed) {
+        if (commitAttempted) {
           throw err;
         }
         return {
@@ -246,9 +253,16 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
       if (plan.undoMode === "none") {
         return { status: "FAILED", errorCode: "UNDO_NOT_ALLOWED", message: "Undo is disabled for this action" };
       }
+      if (plan.executionMode === "stored_function") {
+        return {
+          status: "FAILED",
+          errorCode: "UNDO_NOT_ALLOWED",
+          message: "Stored function actions cannot use direct table undo",
+        };
+      }
 
       db.exec("BEGIN IMMEDIATE");
-      let committed = false;
+      let commitAttempted = false;
       try {
         const currentRows = selectRowsByPks(
           plan,
@@ -292,8 +306,8 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         db.exec("COMMIT");
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
 
@@ -303,14 +317,14 @@ export function createSqliteAdapter(db: SqliteDatabaseLike): DatabaseAdapter {
           restoredCount: check.restores.length,
         };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           try {
             db.exec("ROLLBACK");
           } catch {
             // ignore rollback errors
           }
         }
-        if (committed) throw err;
+        if (commitAttempted) throw err;
         return {
           status: "FAILED",
           errorCode: "INTERNAL_ERROR",

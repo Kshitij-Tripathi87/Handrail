@@ -100,6 +100,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig005);
     const mig006 = readFileSync(resolve(ROOT, "db/migrations/006_billing_metering_and_subscriptions.sql"), "utf8");
     await adminPool.query(mig006);
+    const mig007 = readFileSync(resolve(ROOT, "db/migrations/007_edge_credentials_and_enrollment.sql"), "utf8");
+    await adminPool.query(mig007);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -345,6 +347,13 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     });
 
     // Claim & complete preview to move proposal to PENDING_REVIEW
+    const sampleRedactedDiff = [
+      {
+        before: { customer_id: "cus_101", support_tier: "standard" },
+        after: { customer_id: "cus_101", support_tier: "priority" },
+        redacted_columns: ["email", "phone", "payment_reference"],
+      },
+    ];
     let assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
     while (assignment && assignment.proposal.proposal_id !== proposal.id) {
       await service.edgeCompleteWork(tenantA, {
@@ -358,7 +367,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         target_set_digest: sha256Hex(["cus_101"]),
         preview_digest: sha256Hex({ p: assignment.proposal.proposal_id }),
         policy_decision: "REQUIRE_APPROVAL",
-        redacted_diff: [],
+        redacted_diff: sampleRedactedDiff,
       });
       assignment = await service.edgeClaimWork(tenantA, envA, "edge-race-1");
     }
@@ -375,7 +384,7 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       target_set_digest: sha256Hex(["cus_101"]),
       preview_digest: previewDigest,
       policy_decision: "REQUIRE_APPROVAL",
-      redacted_diff: [],
+      redacted_diff: sampleRedactedDiff,
     });
 
     const settled = await Promise.allSettled(
@@ -969,6 +978,156 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       expect(table.relrowsecurity, table.relname).toBe(true);
       expect(table.relforcerowsecurity, table.relname).toBe(true);
     }
+  });
+
+  it("19. Provisions a new organization, environment, and scoped agent strictly under handrail_cp_runtime FORCE RLS with zero cross-tenant leakage", async () => {
+    const founderSub = "pg-founder-" + randomUUID();
+    const founderIdentityId = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-founder.example/",
+      subject: founderSub,
+      email: "founder.pg@example.test",
+      emailVerified: true,
+    });
+
+    const provisioned = await service.provisionOrganization(
+      {
+        identityId: founderIdentityId,
+        subject: founderSub,
+        mfaVerified: true,
+      },
+      { name: "PgProvisionedOrg", region: "eu-central-1", retention_days: 120 }
+    );
+    const newTenantId = provisioned.profile.tenant_id;
+    expect(provisioned.environment.name).toBe("pilot-shadow");
+    expect(provisioned.environment.write_enabled).toBe(false);
+
+    // Founder discovers the newly provisioned org via SECURITY DEFINER helper
+    const orgs = await store.listIdentityOrganizations(founderIdentityId);
+    expect(orgs.some((o) => o.tenant_id === newTenantId && o.roles.includes("org_owner"))).toBe(true);
+
+    // Create a second shadow environment and register an agent under handrail_cp_runtime
+    const founderHuman = {
+      id: provisioned.membership.user_id,
+      tenantId: newTenantId,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const secondEnv = await service.createEnvironment(
+      founderHuman,
+      { name: "qa-shadow", write_enabled: false },
+      { allowWriteEnabled: false }
+    );
+    expect(secondEnv.environment.name).toBe("qa-shadow");
+
+    const envListing = await service.listEnvironmentsWithEdges(newTenantId);
+    expect(envListing.environments.map((e) => e.name).sort()).toEqual(["pilot-shadow", "qa-shadow"]);
+
+    const agentReg = await service.registerAgent(founderHuman, {
+      client_id: "pg-founder-agent",
+      environment_id: provisioned.environment.id,
+      scopes: ["propose", "read"],
+    });
+    expect(agentReg.token.startsWith("hr_ag_")).toBe(true);
+
+    // Cross-tenant FORCE RLS isolation: tenantA cannot see PgProvisionedOrg environments or agents
+    const tenantAEnvs = await store.listEnvironments(tenantA);
+    expect(tenantAEnvs.some((e) => e.id === provisioned.environment.id)).toBe(false);
+    const tenantAAgents = await store.listAgents(tenantA);
+    expect(tenantAAgents.some((a) => a.client_id === "pg-founder-agent")).toBe(false);
+  });
+
+  it("20. Enforces PostgreSQL 16 migration 007 FORCE RLS for dynamic Edge credentials and durable usage ledger under handrail_cp_runtime", async () => {
+    const rls007 = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity " +
+      "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+      "WHERE n.nspname = 'public' AND c.relname = 'edge_credentials'"
+    );
+    expect(rls007.rows).toHaveLength(1);
+    expect(rls007.rows[0].relrowsecurity).toBe(true);
+    expect(rls007.rows[0].relforcerowsecurity).toBe(true);
+
+    const edgeAdminUserId = randomUUID();
+    await adminPool.query(
+      "INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at) " +
+      "VALUES ($1, $2, $3, 'org_owner', 'active', TRUE, NULL, $4)",
+      [edgeAdminUserId, tenantA, "pg-edge-admin-" + edgeAdminUserId, clock.nowIso()]
+    );
+
+    const adminHuman = {
+      id: edgeAdminUserId,
+      tenantId: tenantA,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+
+    const enrolled = await service.enrollEdge(adminHuman, envA, {
+      edge_name: "pg-edge-dynamic-01",
+      shadow_only: true,
+      ttl_days: 30,
+    });
+    expect(enrolled.token.startsWith("hr_edg_")).toBe(true);
+
+    // Runtime role authenticates via SECURITY DEFINER handrail_lookup_edge_credential_by_key_id
+    const authOk = await service.authenticateEdgeToken(enrolled.token);
+    expect(authOk).not.toBeNull();
+    expect(authOk?.tenantId).toBe(tenantA);
+    expect(authOk?.environmentId).toBe(envA);
+    expect(authOk?.edgeId).toBe(enrolled.edge.edge_id);
+
+    // Cross-tenant FORCE RLS isolation: tenantB cannot list tenantA's enrolled Edge credentials
+    const tenantBHuman = {
+      id: randomUUID(),
+      tenantId: tenantB,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const tenantBEdges = await service.listEdges(tenantBHuman);
+    expect(tenantBEdges.credentials.some((e) => e.id === enrolled.edge.id)).toBe(false);
+    const tenantAEdges = await service.listEdges(adminHuman);
+    expect(tenantAEdges.credentials.some((e) => e.id === enrolled.edge.id)).toBe(true);
+
+    // Revocation immediately invalidates the Edge token
+    const revoked = await service.revokeEdge(adminHuman, enrolled.edge.id, { reason: "PG rotation test" });
+    expect(revoked.revoked).toBe(true);
+    await expect(service.authenticateEdgeToken(enrolled.token)).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+
+    // Durable usage ledger under FORCE RLS (idempotent insert + tenant isolation)
+    const nowIso = clock.nowIso();
+    await store.recordDurableUsageEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      idempotency_key: "pg-usage-1",
+      event_type: "proposal.submitted",
+      kind: "usage",
+      quantity: 1,
+      unit: "count",
+      event_time: nowIso,
+      recorded_at: nowIso,
+      source: "pg-test",
+      dimensions: { env: "staging" },
+    });
+    await store.recordDurableUsageEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      idempotency_key: "pg-usage-1",
+      event_type: "proposal.submitted",
+      kind: "usage",
+      quantity: 1,
+      unit: "count",
+      event_time: nowIso,
+      recorded_at: nowIso,
+      source: "pg-test",
+      dimensions: { env: "staging" },
+    });
+    const summaryA = await store.summarizeDurableUsage(tenantA);
+    const summaryB = await store.summarizeDurableUsage(tenantB);
+    expect(summaryA["proposal.submitted"]).toBe(1);
+    expect(summaryB["proposal.submitted"] ?? 0).toBe(0);
   });
 
 });

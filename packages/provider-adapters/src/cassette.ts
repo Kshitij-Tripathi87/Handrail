@@ -11,11 +11,17 @@ import type { ModelPromptInput, ModelProviderAdapter, NormalizedIntentResult, Pr
 
 const SECRET_KEY_RE = /(api[_-]?key|token|secret|password|authorization|cookie|email|phone|ssn|payment)/i;
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const BEARER_RE = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|del)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{12,})\b/gi;
+const BEARER_RE = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|edg|del|inv)_[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,})\b/gi;
+const PHONE_RE = /(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\w)/g;
+const CARD_RE = /\b(?:\d[ -]*?){13,19}\b/g;
 
 export function scrubForCassette(value: unknown): unknown {
   if (typeof value === "string") {
-    return value.replace(EMAIL_RE, "[REDACTED_EMAIL]").replace(BEARER_RE, "[REDACTED_TOKEN]");
+    return value
+      .replace(EMAIL_RE, "[REDACTED_EMAIL]")
+      .replace(BEARER_RE, "[REDACTED_TOKEN]")
+      .replace(CARD_RE, "[REDACTED_CARD]")
+      .replace(PHONE_RE, "[REDACTED_PHONE]");
   }
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(scrubForCassette);

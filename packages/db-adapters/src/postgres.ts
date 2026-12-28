@@ -32,9 +32,21 @@ function buildPgWhere(cols: string[], values: Record<string, unknown>, startIdx 
   return { clause: parts.join(" AND "), params };
 }
 
+function parsePositiveTimeoutMs(raw: unknown, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(60_000, Math.max(100, Math.trunc(num)));
+}
+
 export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions = {}): DatabaseAdapter {
-  const statementTimeoutMs = opts.statementTimeoutMs ?? Number(process.env.HANDRAIL_DB_STATEMENT_TIMEOUT_MS ?? 5000);
-  const lockTimeoutMs = opts.lockTimeoutMs ?? Number(process.env.HANDRAIL_DB_LOCK_TIMEOUT_MS ?? 1500);
+  const statementTimeoutMs = parsePositiveTimeoutMs(
+    opts.statementTimeoutMs ?? process.env.HANDRAIL_DB_STATEMENT_TIMEOUT_MS,
+    5000
+  );
+  const lockTimeoutMs = parsePositiveTimeoutMs(
+    opts.lockTimeoutMs ?? process.env.HANDRAIL_DB_LOCK_TIMEOUT_MS,
+    1500
+  );
 
   const capabilities: Capabilities = {
     engine: "postgres",
@@ -144,7 +156,7 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
       faultInjector?: FaultInjector
     ): Promise<ApplyOutcome> {
       const client = await pool.connect();
-      let committed = false;
+      let commitAttempted = false;
       try {
         await client.query("BEGIN");
         await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
@@ -224,8 +236,8 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         await client.query("COMMIT");
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
 
@@ -236,16 +248,22 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
           changedCount: check.rowsToMutate.length,
         };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           await client.query("ROLLBACK").catch(() => undefined);
         }
-        if (committed) throw err;
+        if (commitAttempted) throw err;
         const pgErr = err as { code?: string; message: string };
-        if (pgErr.code === "55P03" || pgErr.code === "40P01" || pgErr.code === "40001") {
+        if (pgErr.code === "40001") {
+          return {
+            status: "STALE",
+            reason: `Concurrent update conflict under REPEATABLE READ (${pgErr.code}): ${pgErr.message}`,
+          };
+        }
+        if (pgErr.code === "55P03" || pgErr.code === "40P01") {
           return {
             status: "FAILED",
             errorCode: "RATE_LIMITED",
-            message: `Lock/serialization failure (${pgErr.code}): ${pgErr.message}`,
+            message: `Lock/deadlock failure (${pgErr.code}): ${pgErr.message}`,
           };
         }
         return { status: "FAILED", errorCode: "INTERNAL_ERROR", message: pgErr.message };
@@ -263,9 +281,16 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
       if (plan.undoMode === "none") {
         return { status: "FAILED", errorCode: "UNDO_NOT_ALLOWED", message: "Undo is disabled for this action" };
       }
+      if (plan.executionMode === "stored_function") {
+        return {
+          status: "FAILED",
+          errorCode: "UNDO_NOT_ALLOWED",
+          message: "Stored function actions cannot use direct table undo",
+        };
+      }
 
       const client = await pool.connect();
-      let committed = false;
+      let commitAttempted = false;
       try {
         await client.query("BEGIN");
         await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
@@ -318,16 +343,16 @@ export function createPostgresAdapter(pool: Pool, opts: PostgresAdapterOptions =
         );
 
         await faultInjector?.check("before_db_commit");
+        commitAttempted = true;
         await client.query("COMMIT");
-        committed = true;
 
         await faultInjector?.check("after_db_commit_before_sync");
         return { status: "UNDONE", receipt, restoredCount: check.restores.length };
       } catch (err) {
-        if (!committed) {
+        if (!commitAttempted) {
           await client.query("ROLLBACK").catch(() => undefined);
         }
-        if (committed) throw err;
+        if (commitAttempted) throw err;
         return { status: "FAILED", errorCode: "INTERNAL_ERROR", message: (err as Error).message };
       } finally {
         client.release();
@@ -562,7 +587,7 @@ export async function verifyReadOnlyPostgresRole(pool: Pool): Promise<{
   const writeGrants = await pool.query<{ privilege_type: string; table_name: string }>(
     `SELECT privilege_type, table_name
        FROM information_schema.role_table_grants
-      WHERE grantee = current_user
+      WHERE grantee IN (current_user, 'PUBLIC')
         AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')`
   );
   probes.push({

@@ -35,29 +35,54 @@ export interface OAuthVerifierConfig {
   maxRequestBytes?: number;
 }
 
+function lookupStaticToken(
+  staticTokens: Record<string, VerifiedMcpToken> | undefined,
+  rawToken: string
+): VerifiedMcpToken | undefined {
+  if (!staticTokens) return undefined;
+  const rawDigest = createHash("sha256").update(rawToken, "utf8").digest();
+  let matched: VerifiedMcpToken | undefined;
+  for (const [key, val] of Object.entries(staticTokens)) {
+    if (!Object.hasOwn(staticTokens, key)) continue;
+    const keyDigest = createHash("sha256").update(key, "utf8").digest();
+    if (timingSafeEqual(rawDigest, keyDigest)) {
+      matched = val;
+    }
+  }
+  return matched;
+}
+
 export class DynamicJwksResolver {
   private cachedKeys: Record<string, string> = {};
   private fetchedAtMs = 0;
+  private lastRefreshAttemptMs = 0;
 
   constructor(
     private readonly jwksUri: string,
     private readonly ttlMs = 300_000,
     private readonly fetchImpl: typeof fetch = fetch,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    private readonly minRefreshCooldownMs = 30_000
   ) {}
 
   async getPublicKeyPem(kid: string): Promise<string | undefined> {
-    const expired = this.now().getTime() - this.fetchedAtMs >= this.ttlMs;
-    if (!expired && this.cachedKeys[kid]) {
+    const nowMs = this.now().getTime();
+    const expired = nowMs - this.fetchedAtMs >= this.ttlMs;
+    if (!expired && Object.hasOwn(this.cachedKeys, kid)) {
       return this.cachedKeys[kid];
     }
+    if (this.lastRefreshAttemptMs > 0 && nowMs - this.lastRefreshAttemptMs < this.minRefreshCooldownMs) {
+      return Object.hasOwn(this.cachedKeys, kid) ? this.cachedKeys[kid] : undefined;
+    }
     await this.refresh();
-    return this.cachedKeys[kid];
+    return Object.hasOwn(this.cachedKeys, kid) ? this.cachedKeys[kid] : undefined;
   }
 
   async refresh(): Promise<void> {
+    this.lastRefreshAttemptMs = this.now().getTime();
     const res = await this.fetchImpl(this.jwksUri, {
       headers: { Accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) return;
@@ -65,6 +90,7 @@ export class DynamicJwksResolver {
     const next: Record<string, string> = {};
     for (const jwk of body.keys ?? []) {
       if (typeof jwk.kid !== "string") continue;
+      if (jwk.use !== undefined && jwk.use !== "sig") continue;
       try {
         const keyObj = createPublicKey({ key: jwk as never, format: "jwk" });
         next[jwk.kid] = keyObj.export({ type: "spki", format: "pem" }).toString();
@@ -85,7 +111,7 @@ export async function verifyMcpAccessTokenAsync(
 ): Promise<
   { ok: true; principal: VerifiedMcpToken } | { ok: false; status: 401 | 403; error: string; description: string }
 > {
-  if (!jwksResolver || cfg.staticTokens?.[rawToken]) {
+  if (!jwksResolver || lookupStaticToken(cfg.staticTokens, rawToken)) {
     return verifyMcpAccessToken(rawToken, requiredScope, cfg);
   }
   const parts = rawToken.split(".");
@@ -143,8 +169,9 @@ export function verifyMcpAccessToken(
   const nowMs = (cfg.now ? cfg.now() : new Date()).getTime();
   let claims: VerifiedMcpToken;
 
-  if (cfg.staticTokens && cfg.staticTokens[rawToken]) {
-    claims = cfg.staticTokens[rawToken];
+  const staticMatch = lookupStaticToken(cfg.staticTokens, rawToken);
+  if (staticMatch) {
+    claims = staticMatch;
   } else {
     const parts = rawToken.split(".");
     if (parts.length !== 3) {
@@ -164,7 +191,10 @@ export function verifyMcpAccessToken(
         nbf?: number;
         iat?: number;
       };
-      const key = header.kid ? cfg.publicKeysByKid?.[header.kid] : undefined;
+      const key =
+        header.kid && cfg.publicKeysByKid && Object.hasOwn(cfg.publicKeysByKid, header.kid)
+          ? cfg.publicKeysByKid[header.kid]
+          : undefined;
       if (!key) {
         return { ok: false, status: 401, error: "invalid_token", description: "Unknown signing key id" };
       }

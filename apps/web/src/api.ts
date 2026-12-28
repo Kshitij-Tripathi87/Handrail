@@ -30,8 +30,59 @@ export interface SessionInfo {
   role: string;
   roles?: string[];
   mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
   auth_method?: "local_dev" | "oidc";
   subject: string;
+}
+
+export interface IdentitySessionInfo {
+  authenticated: boolean;
+  identity_id: string | null;
+  subject: string;
+  verified_email: string | null;
+  active_tenant_id: string | null;
+  mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
+  auth_method?: "local_dev" | "oidc";
+  organizations: IdentityOrganizationInfo[];
+}
+
+export interface EdgeCredentialInfo {
+  id: string;
+  edge_id: string;
+  edge_name: string;
+  key_id: string;
+  environment_id: string;
+  environment_name?: string;
+  shadow_only: boolean;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface DeadLetterTaskInfo {
+  id: string;
+  environment_id: string;
+  proposal_id: string;
+  task_type: string;
+  attempts: number;
+  dead_letter_reason?: string | null;
+  last_error_code?: string | null;
+  created_at: string;
+}
+
+export interface DelegationInfo {
+  id: string;
+  delegate_name: string;
+  key_id: string;
+  depth: number;
+  max_depth: number;
+  scopes: string[];
+  allowed_actions: string[];
+  max_calls: number;
+  used_calls: number;
+  expires_at: string;
+  revoked_at: string | null;
 }
 
 export interface IdentityOrganizationInfo {
@@ -86,6 +137,17 @@ export interface OrganizationInvitationInfo {
   created_at: string;
 }
 
+export interface NotificationDeliveryInfo {
+  id: string;
+  kind: string;
+  status: "queued" | "delivered" | "expired" | "failed";
+  key_id: string;
+  created_at: string;
+  expires_at: string;
+  delivered_at: string | null;
+  attempts: number;
+}
+
 export interface OrganizationUsageInfo {
   tenant_id: string;
   period_key: string;
@@ -98,6 +160,7 @@ export interface OrganizationUsageInfo {
 }
 
 export interface OrganizationSubscriptionInfo {
+  active_human_seats?: number | null;
   subscription: {
     id: string;
     plan_code: string;
@@ -118,6 +181,16 @@ export interface OrganizationSubscriptionInfo {
     target_writes_authorized: false;
   };
   g7_customer_writes_enabled: boolean;
+}
+
+export interface EdgeGatewayInfo {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  edge_name: string;
+  bundle_version: number;
+  last_heartbeat_at: string | null;
+  status: string;
 }
 
 export interface ProposalSummary {
@@ -145,6 +218,41 @@ export interface ProposalSummary {
   updated_at: string;
 }
 
+export interface ExecutionRecordInfo {
+  id: string;
+  lease_id: string;
+  epoch: number;
+  status: string;
+  receipt_id: string | null;
+  affected_row_count: number;
+  effect_digest: string | null;
+  error_code: string | null;
+  created_at: string;
+}
+
+export interface ExecutionAttemptInfo {
+  id: string;
+  edge_id: string;
+  lease_id: string;
+  lease_epoch: number;
+  status: string;
+  verification_status: string;
+  target_receipt_digest: string | null;
+  error_code: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface CompensationRecordInfo {
+  id: string;
+  status: string;
+  changed_columns: string[];
+  undo_digest: string | null;
+  blocked_reason: string | null;
+  actor_id: string;
+  created_at: string;
+}
+
 export interface ProposalDetailResponse {
   proposal: ProposalSummary;
   snapshot: {
@@ -160,13 +268,27 @@ export interface ProposalDetailResponse {
     id: string;
     decision: "approved" | "rejected";
     reviewer_id: string;
+    exact_preview_digest?: string;
+    policy_version?: number;
     reason: string;
     expires_at: string;
+    created_at?: string;
+  } | null;
+  executions?: ExecutionRecordInfo[];
+  attempts?: ExecutionAttemptInfo[];
+  compensations?: CompensationRecordInfo[];
+  environment?: {
+    id: string;
+    name: string;
+    write_enabled: boolean;
+    kill_switch_state: boolean;
   } | null;
 }
 
 export interface ProposalEventRow {
   id: string;
+  aggregate_id?: string;
+  prev_hash?: string | null;
   sequence: number;
   event_type: string;
   actor_id: string;
@@ -186,6 +308,7 @@ export interface EnvironmentInfo {
   active_policy_version: number | null;
   active_policy_digest: string | null;
   active_policy_rules: Record<string, unknown> | null;
+  edges?: EdgeGatewayInfo[];
   updated_at: string;
 }
 
@@ -194,9 +317,49 @@ export interface AgentInfo {
   client_id: string;
   key_id: string;
   environment_id: string;
+  environment_name?: string;
   scopes: string[];
   expires_at: string;
   revoked_at: string | null;
+}
+
+export interface PolicySimulationResult {
+  simulated: boolean;
+  environment: string;
+  environment_mode: "shadow_only" | "write_enabled";
+  effective_mode: "shadow" | "live";
+  decision: "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "NO_OP";
+  rule_id: string;
+  reason: string;
+  error_code?: string | null;
+  approver_role?: string | null;
+  approval_ttl_seconds?: number | null;
+  policy_version?: number | null;
+  policy_digest?: string | null;
+  redacted_diff: Array<{
+    before: Record<string, unknown>;
+    after: Record<string, unknown>;
+    redacted_columns: string[];
+  }>;
+}
+
+export interface DemoPersona {
+  label: string;
+  role: string;
+  tenant_id: string;
+  username: string;
+  password: string;
+  description: string;
+}
+
+export interface DemoStatusInfo {
+  enabled: boolean;
+  organization_name: string;
+  mfa_label?: string;
+  dataset_digest?: string;
+  baseline_digest?: string;
+  personas: DemoPersona[];
+  target_customers: Array<{ customer_id: string; support_tier: string; version: number }>;
 }
 
 async function fetchCsrfToken(): Promise<string> {
@@ -245,10 +408,11 @@ async function requestJson<T>(
 export const consoleApi = {
   health: () => requestJson<{ status: string; plane: string }>("GET", "/health"),
   authConfig: () => requestJson<AuthConfigInfo>("GET", "/auth/config"),
+  identity: () => requestJson<IdentitySessionInfo>("GET", "/auth/identity"),
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
   login: (tenantId: string, username: string, password: string) =>
     requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }),
-  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}),
+  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
   listProposals: (status?: ProposalState) =>
     requestJson<{ proposals: ProposalSummary[] }>(
       "GET",
@@ -288,12 +452,75 @@ export const consoleApi = {
       { resolution, attestation, ...(receiptId ? { receipt_id: receiptId } : {}) },
       true
     ),
-  listEnvironments: () => requestJson<{ environments: EnvironmentInfo[] }>("GET", "/v1/environments"),
+  listEnvironments: () =>
+    requestJson<{ environments: EnvironmentInfo[]; edges?: EdgeGatewayInfo[] }>("GET", "/v1/environments"),
+  createEnvironment: (name: string, writeEnabled = false) =>
+    requestJson<{ environment: EnvironmentInfo; initial_policy_version: number }>(
+      "POST",
+      "/v1/environments",
+      { name, write_enabled: writeEnabled },
+      true
+    ),
+  enrollEdge: (envId: string, edgeName: string, shadowOnly = true, ttlDays = 90) =>
+    requestJson<{
+      edge: EdgeCredentialInfo;
+      token: string;
+      enrollment_env: Record<string, string>;
+      notice: string;
+    }>(
+      "POST",
+      `/v1/environments/${encodeURIComponent(envId)}/edges/enroll`,
+      { edge_name: edgeName, shadow_only: shadowOnly, ttl_days: ttlDays },
+      true
+    ),
+  listEdges: () =>
+    requestJson<{ gateways: EdgeGatewayInfo[]; credentials: EdgeCredentialInfo[] }>("GET", "/v1/edges"),
+  revokeEdge: (credentialId: string, reason = "Revoked in Operator Console") =>
+    requestJson<{ revoked: boolean; edge_id: string }>(
+      "POST",
+      `/v1/edges/${encodeURIComponent(credentialId)}/revoke`,
+      { reason },
+      true
+    ),
+  listDeadLetterOutbox: () => requestJson<{ tasks: DeadLetterTaskInfo[] }>("GET", "/v1/outbox/dead-letter"),
+  replayDeadLetterOutbox: (outboxId: string, reason: string) =>
+    requestJson<{ replayed_task: { id: string } }>(
+      "POST",
+      `/v1/outbox/dead-letter/${encodeURIComponent(outboxId)}/replay`,
+      { reason },
+      true
+    ),
+  listDelegations: () => requestJson<{ delegations: DelegationInfo[] }>("GET", "/v1/agents/delegations"),
+  revokeDelegation: (delegationId: string) =>
+    requestJson<{ revoked_delegation_ids: string[] }>(
+      "POST",
+      `/v1/agents/delegations/${encodeURIComponent(delegationId)}/revoke`,
+      {},
+      true
+    ),
   publishPolicy: (envId: string, rules: Record<string, unknown>) =>
     requestJson<{ policy: { version: number; digest: string }; invalidated_proposal_ids: string[] }>(
       "POST",
       `/v1/policies/${encodeURIComponent(envId)}/publish`,
       rules,
+      true
+    ),
+  simulatePolicy: (
+    envId: string,
+    payload: {
+      action_name: string;
+      action_version?: number;
+      mode: "shadow" | "live";
+      row_count: number;
+      before_row: Record<string, unknown>;
+      proposed_updates: Record<string, unknown>;
+      draft_rules?: Record<string, unknown>;
+    }
+  ) =>
+    requestJson<PolicySimulationResult>(
+      "POST",
+      `/v1/policies/${encodeURIComponent(envId)}/simulate`,
+      payload,
       true
     ),
   setKillSwitch: (envId: string, active: boolean, reason: string) =>
@@ -304,6 +531,13 @@ export const consoleApi = {
       true
     ),
   listAgents: () => requestJson<{ agents: AgentInfo[] }>("GET", "/v1/agents"),
+  registerAgent: (clientId: string, environmentId: string, scopes: string[], ttlDays = 30) =>
+    requestJson<{ agent: AgentInfo; token: string; notice: string }>(
+      "POST",
+      "/v1/agents",
+      { client_id: clientId, environment_id: environmentId, scopes, ttl_days: ttlDays },
+      true
+    ),
   revokeAgent: (agentId: string) =>
     requestJson<{ revoked: boolean; agent_id: string }>("POST", `/v1/agents/${encodeURIComponent(agentId)}/revoke`, {}, true),
   registerWebhook: (url: string, secret: string) =>
@@ -312,10 +546,16 @@ export const consoleApi = {
     requestJson<string>("GET", `/v1/audit/exports?format=${format}`, undefined, false, true),
   listIdentityOrganizations: () =>
     requestJson<{
-      identity_id: string;
+      identity_id: string | null;
       active_tenant_id: string | null;
       organizations: IdentityOrganizationInfo[];
     }>("GET", "/v1/identity/organizations"),
+  provisionOrganization: (payload: { name: string; region?: string; retention_days?: number; idp_issuer?: string | null }) =>
+    requestJson<{
+      organization: OrganizationProfileInfo;
+      membership: IdentityOrganizationInfo;
+      default_environment: EnvironmentInfo;
+    }>("POST", "/v1/organizations", payload, true),
   switchActiveOrganization: (tenantId: string) =>
     requestJson<{ active_tenant_id: string; user_id: string; role: string; roles: string[] }>(
       "POST",
@@ -336,7 +576,12 @@ export const consoleApi = {
       true
     ),
   transitionOrganizationLifecycle: (orgId: string, nextStatus: string, reason: string) =>
-    requestJson<{ organization?: OrganizationProfileInfo; profile?: OrganizationProfileInfo }>(
+    requestJson<{
+      profile: OrganizationProfileInfo;
+      cancelledProposalIds: string[];
+      revokedAgentIds: string[];
+      revokedInvitationIds: string[];
+    }>(
       "POST",
       `/v1/organizations/${encodeURIComponent(orgId)}/lifecycle`,
       { next_status: nextStatus, reason },
@@ -367,7 +612,12 @@ export const consoleApi = {
       `/v1/organizations/${encodeURIComponent(orgId)}/invitations`
     ),
   createInvitation: (orgId: string, email: string, roles: string[], ttlHours = 72) =>
-    requestJson<{ invitation: OrganizationInvitationInfo; delivery_token: string; notice: string }>(
+    requestJson<{
+      invitation: OrganizationInvitationInfo;
+      delivery_token?: string;
+      delivery_queued?: boolean;
+      notice: string;
+    }>(
       "POST",
       `/v1/organizations/${encodeURIComponent(orgId)}/invitations`,
       { email, roles, ttl_hours: ttlHours },
@@ -387,8 +637,44 @@ export const consoleApi = {
       { token },
       true
     ),
+  listOrganizationAudit: (orgId: string, cursor?: number) =>
+    requestJson<{ events: ProposalEventRow[]; nextCursor: number | null }>(
+      "GET",
+      cursor !== undefined
+        ? `/v1/organizations/${encodeURIComponent(orgId)}/audit?cursor=${cursor}`
+        : `/v1/organizations/${encodeURIComponent(orgId)}/audit`
+    ),
+  listOrganizationNotifications: (orgId: string) =>
+    requestJson<{ notifications: NotificationDeliveryInfo[] }>(
+      "GET",
+      `/v1/organizations/${encodeURIComponent(orgId)}/notifications`
+    ),
   getOrganizationUsage: (orgId: string) =>
     requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),
   getOrganizationSubscription: (orgId: string) =>
     requestJson<OrganizationSubscriptionInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/subscription`),
+  getDemoStatus: async (): Promise<DemoStatusInfo | null> => {
+    try {
+      const res = await fetch("/demo/status", { credentials: "include" });
+      if (!res.ok) return null;
+      return (await res.json()) as DemoStatusInfo;
+    } catch {
+      return null;
+    }
+  },
+  triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply" | "stale_version" | "lost_ack", proposalId?: string) =>
+    requestJson<{ proposal_id: string; status: string; summary: string }>(
+      "POST",
+      "/demo/trigger-scenario",
+      { scenario, ...(proposalId ? { proposal_id: proposalId } : {}) },
+      false
+    ),
+  resetDemoTarget: () =>
+    requestJson<{
+      reset: boolean;
+      customer_count: number;
+      receipts_cleared: number;
+      dataset_digest: string;
+      target_customers: Array<{ customer_id: string; support_tier: string; version: number }>;
+    }>("POST", "/demo/reset-target", {}, false),
 };

@@ -691,7 +691,7 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
   });
 
   it("OpenAPI 3.1 contract aligns with all canonical error codes and core pilot endpoints", () => {
-    const raw = readFileSync(resolve(ROOT, "docs/openapi/control-plane.v1.yaml"), "utf8");
+    const raw = readFileSync(resolve(ROOT, "packages/contracts/openapi/control-plane.v1.yaml"), "utf8");
     const spec = parseYamlDocument(raw) as {
       openapi: string;
       paths: Record<string, unknown>;

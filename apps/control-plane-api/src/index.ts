@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { generateKeyPairSync } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { Client, Pool } from "pg";
+import {
+  EncryptedNotificationQueue,
+  HttpRelayNotificationProvider,
+  InMemoryNotificationProvider,
+  type NotificationProvider,
+} from "@handrail/notifications";
 import {
   assertProductionSecretsSafe,
   ControlPlaneService,
@@ -124,7 +131,7 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
     edgeToken && env.HANDRAIL_TENANT_ID && env.HANDRAIL_ENVIRONMENT_ID
       ? {
           [edgeToken]: {
-            edgeId: env.HANDRAIL_EDGE_ID ?? "edge-1",
+            edgeId: env.HANDRAIL_EDGE_ID ?? "00000000-0000-4000-8000-000000000003",
             tenantId: env.HANDRAIL_TENANT_ID,
             environmentId: env.HANDRAIL_ENVIRONMENT_ID,
           },
@@ -164,36 +171,50 @@ export async function startPostgresWakeupListener(
   let client: Client | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const scheduleReconnect = (failedClient: Client) => {
+    if (stopped || client !== failedClient) return;
+    client = null;
+    void failedClient.end().catch(() => undefined);
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, 1000);
+    reconnectTimer.unref?.();
+  };
+
   const connect = async () => {
     if (stopped) return;
     const c = new Client({ connectionString });
     client = c;
     c.on("notification", (msg) => {
       if (msg.channel === "handrail_outbox" && msg.payload) {
-        const [tenantId, envId] = msg.payload.split(":");
-        if (tenantId && envId) {
-          hub.notify(tenantId, envId);
+        try {
+          const parsed = JSON.parse(msg.payload) as { tenant_id?: string; environment_id?: string };
+          if (parsed.tenant_id && parsed.environment_id) {
+            hub.notify(parsed.tenant_id, parsed.environment_id);
+            return;
+          }
+        } catch {
+          // Fall back to legacy colon-delimited payload if emitted by an older trigger.
+          const [tenantId, envId] = msg.payload.split(":");
+          if (tenantId && envId) {
+            hub.notify(tenantId, envId);
+          }
         }
       }
     });
     c.on("error", () => {
-      if (!stopped) {
-        reconnectTimer = setTimeout(() => {
-          void connect();
-        }, 1000);
-        reconnectTimer.unref?.();
-      }
+      scheduleReconnect(c);
+    });
+    c.on("end", () => {
+      scheduleReconnect(c);
     });
     try {
       await c.connect();
       await c.query("LISTEN handrail_outbox");
     } catch {
-      if (!stopped) {
-        reconnectTimer = setTimeout(() => {
-          void connect();
-        }, 1000);
-        reconnectTimer.unref?.();
-      }
+      scheduleReconnect(c);
     }
   };
 
@@ -247,6 +268,33 @@ async function main() {
   });
   await service.ensureSigningKeyRegistered();
 
+  const notifKeyHex = resolveSecretValue(process.env, "HANDRAIL_NOTIFICATION_KEY_HEX");
+  const notifKey =
+    notifKeyHex && /^[0-9a-f]{64}$/i.test(notifKeyHex)
+      ? Buffer.from(notifKeyHex, "hex")
+      : cfg.isProd
+      ? createHash("sha256").update(cfg.cookieSecret, "utf8").digest()
+      : randomBytes(32);
+  const notificationQueue = new EncryptedNotificationQueue({
+    keyId: process.env.HANDRAIL_NOTIFICATION_KEY_ID ?? "notif-k1",
+    encryptionKey: notifKey,
+  });
+
+  const emailRelayUrl = resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_URL");
+  const notificationProvider: NotificationProvider = emailRelayUrl
+    ? new HttpRelayNotificationProvider({
+        endpointUrl: emailRelayUrl,
+        fromAddress: process.env.HANDRAIL_EMAIL_FROM ?? "no-reply@handrail.local",
+        apiKey: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_API_KEY"),
+        signingSecret: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_SIGNING_SECRET"),
+        allowHttpLoopback: !cfg.isProd,
+      })
+    : new InMemoryNotificationProvider();
+
+  const invitationAcceptBaseUrl =
+    process.env.HANDRAIL_PUBLIC_URL?.trim() ||
+    (cfg.oidc?.redirectUri ? new URL(cfg.oidc.redirectUri).origin : `http://127.0.0.1:${cfg.port}`);
+
   const app = await buildControlPlaneApp({
     store,
     service,
@@ -255,10 +303,18 @@ async function main() {
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
     wakeupHub,
+    notificationQueue,
+    invitationAcceptBaseUrl,
     logger: true,
   });
 
+  const notifDrainTimer = setInterval(() => {
+    void notificationQueue.drainOnce(notificationProvider).catch(() => undefined);
+  }, 2000);
+  notifDrainTimer.unref?.();
+
   const shutdown = async () => {
+    clearInterval(notifDrainTimer);
     await app.close();
     await listener?.close();
     if (pool) await pool.end();
@@ -270,7 +326,7 @@ async function main() {
   await app.listen({ port: cfg.port, host: "0.0.0.0" });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

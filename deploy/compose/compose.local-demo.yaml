@@ -17,6 +17,7 @@ services:
       - ../../db/migrations/004_production_identity_membership.sql:/docker-entrypoint-initdb.d/004_production_identity_membership.sql:ro
       - ../../db/migrations/005_organization_lifecycle_and_discovery.sql:/docker-entrypoint-initdb.d/005_organization_lifecycle_and_discovery.sql:ro
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
+      - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s
@@ -33,6 +34,7 @@ services:
       POSTGRES_DB: crm_target
     volumes:
       - ../../db/target/002_customers_pg.sql:/docker-entrypoint-initdb.d/002_customers_pg.sql:ro
+      - ../../db/target/004_synthetic_demo_seed_pg.sql:/docker-entrypoint-initdb.d/004_synthetic_demo_seed_pg.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_target -d crm_target"]
       interval: 5s

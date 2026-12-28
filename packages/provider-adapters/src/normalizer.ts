@@ -167,6 +167,19 @@ export function normalizeModelToolOutput(params: {
   }
 
   const record = obj as Record<string, unknown>;
+  if (
+    typeof record.environment === "string" &&
+    record.environment.trim().length > 0 &&
+    record.environment !== expectedEnvironment
+  ) {
+    return {
+      status: "REFUSED",
+      provider,
+      model,
+      code: "AUTHORITY_ESCALATION_BLOCKED",
+      reason: `Model output attempted to target environment '${record.environment}' instead of bound environment '${expectedEnvironment}'`,
+    };
+  }
   const parsed = HandrailActionIntentSchema.safeParse({
     ...record,
     environment: expectedEnvironment,

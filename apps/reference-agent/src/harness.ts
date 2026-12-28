@@ -288,12 +288,12 @@ export class DurableAgentHarness {
     return this.executeLoop(resumed);
   }
 
-  private checkLimits(cp: DurableRunCheckpoint): string | null {
+  private checkLimits(cp: DurableRunCheckpoint, startingNewStep: boolean): string | null {
     const elapsed = this.now().getTime() - cp.startedAtMs;
     if (elapsed > cp.limits.max_wall_clock_ms) {
       return `max_wall_clock_ms (${cp.limits.max_wall_clock_ms}) exceeded (${elapsed}ms)`;
     }
-    if (cp.usage.steps >= cp.limits.max_steps) {
+    if (startingNewStep && cp.usage.steps >= cp.limits.max_steps) {
       return `max_steps (${cp.limits.max_steps}) reached`;
     }
     if (cp.usage.input_tokens > cp.limits.max_input_tokens) {
@@ -322,7 +322,7 @@ export class DurableAgentHarness {
       }
       cp = latest;
 
-      const limitViolation = this.checkLimits(cp);
+      const limitViolation = this.checkLimits(cp, !cp.activeProposalId);
       if (limitViolation) {
         const isWallClock = limitViolation.startsWith("max_wall_clock_ms");
         const { stateDigest: _old, ...rest } = cp;

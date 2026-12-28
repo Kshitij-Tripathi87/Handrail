@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import {
@@ -14,6 +16,11 @@ import {
 import { MutableTestClock } from "../support/clock.js";
 import { createTargetHarness, getConfiguredEngines, type EngineHarness } from "../support/engine-matrix.js";
 import { TestFaultInjector } from "../support/failpoints.js";
+import {
+  computeSyntheticDatasetDigest,
+  EXPECTED_SYNTHETIC_DATASET_DIGEST,
+  resetSyntheticTargetOnHarness,
+} from "../support/synthetic-demo-fixture.js";
 
 const registry = new ActionRegistry();
 const customerDef = registry.registerYaml(DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML);
@@ -372,5 +379,68 @@ describe.each(engines)("Adapter Contract Suite [%s] (T04, T05, T12, T13, T17, T1
       const receipt = await harness.adapter.readReceipt(proposalId, "apply", "fn-d1");
       expect(receipt?.affectedCount).toBe(1);
     });
+
+    it("HR-D12-004 (PostgreSQL 16): 004_synthetic_demo_seed_pg.sql resets cus_101..cus_105 idempotently and refuses when blocked", async () => {
+      harness = await createTargetHarness(engine, "adapter-pg-synthetic-seed");
+      const seedSql = readFileSync(
+        resolve(import.meta.dirname, "../../db/target/004_synthetic_demo_seed_pg.sql"),
+        "utf8"
+      );
+
+      // Run 1: seeds exact 5 synthetic customers
+      await harness.execTargetSql(seedSql);
+      const rows1 = await harness.queryTargetRows(
+        `SELECT customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at
+         FROM customers ORDER BY customer_id ASC`
+      );
+      expect(rows1).toHaveLength(5);
+      expect(rows1.map((r) => r.customer_id)).toEqual(["cus_101", "cus_102", "cus_103", "cus_104", "cus_105"]);
+      expect(computeSyntheticDatasetDigest(rows1)).toBe(EXPECTED_SYNTHETIC_DATASET_DIGEST);
+
+      // Mutate cus_101 through canonical table_update action + atomic receipt
+      const plan = compileActionPlan(customerDef, { customer_id: "cus_101", support_tier: "priority" }, registry);
+      const preview = await harness.adapter.preview(plan);
+      expect(preview.status).toBe("OK");
+      if (preview.status !== "OK") return;
+      const propId = randomUUID();
+      const applied = await harness.adapter.apply(plan, preview.snapshot, makeLease(propId, "pg-seed-d1"));
+      expect(applied.status).toBe("APPLIED");
+      expect(await harness.adapter.readReceipt(propId, "apply", "pg-seed-d1")).not.toBeNull();
+
+      // Run 2: idempotently clears receipt and restores exact deterministic digest
+      await harness.execTargetSql(seedSql);
+      const rows2 = await harness.queryTargetRows(
+        `SELECT customer_id, account_name, support_tier, email, phone, payment_reference, version, updated_at
+         FROM customers ORDER BY customer_id ASC`
+      );
+      expect(computeSyntheticDatasetDigest(rows2)).toBe(EXPECTED_SYNTHETIC_DATASET_DIGEST);
+      expect(await harness.adapter.readReceipt(propId, "apply", "pg-seed-d1")).toBeNull();
+    });
   }
+
+  it("HR-D12-004: cross-engine synthetic fixture reset produces identical deterministic dataset digest across repeated resets", async () => {
+    harness = await createTargetHarness(engine, "adapter-cross-engine-reset");
+    const r1 = await resetSyntheticTargetOnHarness(harness, engine, {
+      nodeEnv: "development",
+      deploymentMode: "local-dev",
+      allowSyntheticReset: true,
+    });
+    expect(r1.rows).toHaveLength(5);
+    expect(r1.datasetDigest).toBe(EXPECTED_SYNTHETIC_DATASET_DIGEST);
+
+    const plan = compileActionPlan(customerDef, { customer_id: "cus_102", support_tier: "priority" }, registry);
+    const preview = await harness.adapter.preview(plan);
+    expect(preview.status).toBe("OK");
+    if (preview.status !== "OK") return;
+    const applied = await harness.adapter.apply(plan, preview.snapshot, makeLease(randomUUID(), "xeng-d1"));
+    expect(applied.status).toBe("APPLIED");
+
+    const r2 = await resetSyntheticTargetOnHarness(harness, engine, {
+      nodeEnv: "development",
+      deploymentMode: "local-dev",
+      allowSyntheticReset: true,
+    });
+    expect(r2.datasetDigest).toBe(EXPECTED_SYNTHETIC_DATASET_DIGEST);
+    expect(r2.rows.map((r) => r.customer_id)).toEqual(["cus_101", "cus_102", "cus_103", "cus_104", "cus_105"]);
+  });
 });

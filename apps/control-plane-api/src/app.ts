@@ -5,7 +5,10 @@ import csrf from "@fastify/csrf-protection";
 import helmet from "@fastify/helmet";
 import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import {
+  CanonicalErrorCode,
+  EdgeTaskType,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   ProposalState,
@@ -25,6 +28,7 @@ import {
 import {
   ControlPlaneService,
   hasAuthenticatedHumanRole,
+  timingSafeStringEqual,
   type AuthenticatedAgent,
   type AuthenticatedHuman,
   type ControlPlaneStore,
@@ -114,6 +118,7 @@ interface HumanSession {
   roles?: RbacRole[];
   mfaVerified?: boolean;
   mfaVerifiedViaIdp?: boolean;
+  syntheticDemoMfa?: boolean;
   mfaVerifiedAtMs?: number;
   authMethod?: "local_dev" | "oidc";
   subject?: string;
@@ -121,11 +126,64 @@ interface HumanSession {
   expiresAtMs?: number;
 }
 
+const EdgeWorkCompletionSchema = z
+  .object({
+    lease_id: z.string().min(1).max(128),
+    lease_token: z.string().min(1).max(256).optional(),
+    epoch: z.number().int().min(0),
+    proposal_id: z.string().min(1).max(128),
+    task_type: EdgeTaskType,
+    outcome: z.enum([
+      "PREVIEW_OK",
+      "PREVIEW_DENIED",
+      "APPLIED",
+      "STALE",
+      "UNDONE",
+      "UNDO_BLOCKED",
+      "RECONCILIATION_REQUIRED",
+      "FAILED",
+    ]),
+    row_count: z.number().int().min(0).optional(),
+    target_set_digest: z.string().max(128).optional(),
+    preview_digest: z.string().max(128).optional(),
+    policy_decision: z.enum(["ALLOW", "REQUIRE_APPROVAL", "DENY", "NO_OP"]).optional(),
+    redacted_diff: z
+      .array(
+        z.object({
+          before: z.record(z.unknown()),
+          after: z.record(z.unknown()),
+          redacted_columns: z.array(z.string()),
+        })
+      )
+      .optional(),
+    receipt: z
+      .object({
+        receiptId: z.string().min(1),
+        proposalId: z.string().min(1),
+        kind: z.enum(["apply", "undo"]),
+        requestDigest: z.string().min(1),
+        targetSetDigest: z.string().min(1),
+        affectedCount: z.number().int().min(0),
+        effectDigest: z.string().min(1),
+        leaseId: z.string().min(1),
+        epoch: z.number().int().min(0),
+        actionVersion: z.number().int().min(1),
+        policyVersion: z.number().int().min(1),
+        appliedValues: z.record(z.unknown()),
+        executedAt: z.string().min(1),
+      })
+      .strict()
+      .optional(),
+    error_code: CanonicalErrorCode.optional(),
+    message: z.string().max(2000).optional(),
+  })
+  .strict();
+
 declare module "fastify" {
   interface FastifyRequest {
     cpAgent?: AuthenticatedAgent;
     cpHuman?: AuthenticatedHuman;
-    cpEdge?: { edgeId: string; tenantId: string; environmentId: string };
+    cpEdge?: { edgeId: string; tenantId: string; environmentId: string; shadowOnly: boolean };
     cpSession: HumanSession;
     cpTrace: TraceContext;
     cpStartedAtMs: number;
@@ -137,7 +195,7 @@ export interface ControlPlaneAppOptions {
   service: ControlPlaneService;
   cookieSecret: string;
   csrfSecret: string;
-  edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string }>;
+  edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string; shadowOnly?: boolean }>;
   oidc?: OidcConfig;
   telemetry?: HandrailTelemetry;
   wakeupHub?: OutboxWakeupHub;
@@ -185,9 +243,24 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       },
     },
   });
+  const csrfUserInfo = (req: FastifyRequest): string =>
+    req.cpSession?.identityId ?? req.cpSession?.subject ?? req.cpSession?.userId ?? "anonymous";
+
   await app.register(cookie, { secret: opts.cookieSecret });
   await app.register(csrf, {
     sessionPlugin: "@fastify/cookie",
+    cookieOpts: {
+      path: "/",
+      httpOnly: true,
+      sameSite: "strict",
+      signed: true,
+      secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+    },
+    csrfOpts: {
+      hmacKey: opts.csrfSecret,
+      userInfo: true,
+    },
+    getUserInfo: csrfUserInfo,
     getToken: (req) =>
       (req.headers["x-csrf-token"] as string | undefined) ??
       ((req.body as Record<string, unknown> | undefined)?.["_csrf"] as string | undefined),
@@ -294,6 +367,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const maxMfaAgeMs = (opts.oidc.maxMfaAgeSeconds ?? 900) * 1000;
       const mfaVerifiedAtMs = sess.mfaVerifiedAtMs;
       const freshIdpMfa = Boolean(
+        !sess.syntheticDemoMfa &&
         sess.mfaVerifiedViaIdp &&
         Number.isSafeInteger(mfaVerifiedAtMs) &&
         (mfaVerifiedAtMs ?? Number.MAX_SAFE_INTEGER) <= nowMs + 60_000 &&
@@ -373,6 +447,40 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     if (sess.authMethod === "oidc") {
+      if (
+        opts.oidc?.allowOrganizationAdministration &&
+        typeof opts.store.findActiveFederatedIdentityId === "function" &&
+        typeof opts.store.getActiveFederatedIdentityMembership === "function"
+      ) {
+        const subject = sess.subject ?? sess.userId;
+        const identityId = await opts.store.findActiveFederatedIdentityId(opts.oidc.issuer, subject);
+        if (!identityId) {
+          throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
+        }
+        const membership = await opts.store.getActiveFederatedIdentityMembership(
+          sess.tenantId,
+          identityId,
+          new Date(nowMs).toISOString()
+        );
+        if (!membership || membership.user.id !== sess.userId) {
+          throw new HandrailError("UNAUTHENTICATED", "Tenant membership is inactive, revoked or changed");
+        }
+        if (membership.roles.length === 0) {
+          throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+        }
+        const roles = membership.roles;
+        const primaryRole = HUMAN_ROLE_PRIORITY.find((role) => roles.includes(role)) ?? "auditor";
+        const human: AuthenticatedHuman = {
+          id: membership.user.id,
+          tenantId: sess.tenantId,
+          role: primaryRole,
+          roles,
+          mfaVerified: Boolean(sess.mfaVerifiedViaIdp),
+        };
+        req.cpHuman = human;
+        return human;
+      }
+
       const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
       if (existingUser && existingUser.status !== "active") {
         throw new HandrailError("UNAUTHENTICATED", "Federated user account has been revoked");
@@ -392,11 +500,17 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!user || user.status !== "active") {
       throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
     }
+    let roles: RbacRole[] = [user.role as RbacRole];
+    if (opts.store.getMemberById) {
+      const m = await opts.store.getMemberById(sess.tenantId, user.id, new Date(nowMs).toISOString());
+      if (m && m.roles.length > 0) roles = m.roles;
+    }
+    const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => roles.includes(r)) ?? (user.role as RbacRole);
     const human: AuthenticatedHuman = {
       id: user.id,
       tenantId: user.tenant_id,
-      role: user.role as RbacRole,
-      roles: [user.role as RbacRole],
+      role: primaryRole,
+      roles,
       mfaVerified: user.mfa_verified,
     };
     req.cpHuman = human;
@@ -405,12 +519,13 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   /**
    * Resolves an authenticated federated identity session without requiring a selected tenant yet.
-   * Used exclusively by identity discovery, organization switching, and invitation acceptance.
+   * Used exclusively by identity discovery, organization switching, organization provisioning,
+   * and invitation acceptance.
    */
   async function requireFederatedIdentity(req: FastifyRequest): Promise<{
-    identityId: string;
+    identityId: string | null;
     subject: string;
-    issuer: string;
+    issuer: string | null;
     verifiedEmail: string | null;
     mfaVerifiedViaIdp: boolean;
     mfaVerifiedAtMs?: number;
@@ -429,25 +544,39 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (process.env.NODE_ENV === "production" && (sess.authMethod !== "oidc" || !opts.oidc)) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Production identity access requires federated OIDC authentication");
     }
-    const issuer = opts.oidc?.issuer ?? sess.issuer;
-    if (!issuer || !opts.store.findActiveFederatedIdentityId) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "Federated identity storage is not configured");
+    const issuer = opts.oidc?.issuer ?? sess.issuer ?? null;
+    if (issuer && opts.store.findActiveFederatedIdentityId) {
+      const identityId = await opts.store.findActiveFederatedIdentityId(issuer, sess.subject);
+      if (!identityId) {
+        throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or disabled");
+      }
+      const verifiedEmail = opts.store.getIdentityVerifiedEmail
+        ? await opts.store.getIdentityVerifiedEmail(identityId)
+        : (sess.verifiedEmail ?? null);
+      return {
+        identityId,
+        subject: sess.subject,
+        issuer,
+        verifiedEmail,
+        mfaVerifiedViaIdp: Boolean(sess.mfaVerifiedViaIdp),
+        mfaVerifiedAtMs: sess.mfaVerifiedAtMs,
+      };
     }
-    const identityId = await opts.store.findActiveFederatedIdentityId(issuer, sess.subject);
-    if (!identityId) {
-      throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or disabled");
+    if (process.env.NODE_ENV !== "production" && sess.authMethod === "local_dev" && sess.userId && sess.tenantId) {
+      const user = await opts.store.getUserById(sess.tenantId, sess.userId);
+      if (!user || user.status !== "active") {
+        throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
+      }
+      return {
+        identityId: sess.identityId ?? null,
+        subject: user.external_subject,
+        issuer: sess.issuer ?? null,
+        verifiedEmail: sess.verifiedEmail ?? null,
+        mfaVerifiedViaIdp: Boolean(user.mfa_verified),
+        mfaVerifiedAtMs: sess.issuedAtMs,
+      };
     }
-    const verifiedEmail = opts.store.getIdentityVerifiedEmail
-      ? await opts.store.getIdentityVerifiedEmail(identityId)
-      : (sess.verifiedEmail ?? null);
-    return {
-      identityId,
-      subject: sess.subject,
-      issuer,
-      verifiedEmail,
-      mfaVerifiedViaIdp: Boolean(sess.mfaVerifiedViaIdp),
-      mfaVerifiedAtMs: sess.mfaVerifiedAtMs,
-    };
+    throw new HandrailError("POLICY_UNAVAILABLE", "Federated identity storage is not configured");
   }
 
   async function requireCsrf(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -466,12 +595,79 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Missing edge Bearer token");
     }
     const token = header.slice(7);
-    const edge = opts.edgeTokensByToken?.[token];
-    if (!edge) {
+    const dbEdge = await opts.service.authenticateEdgeToken(token);
+    if (dbEdge) {
+      req.cpEdge = {
+        edgeId: dbEdge.edgeId,
+        tenantId: dbEdge.tenantId,
+        environmentId: dbEdge.environmentId,
+        shadowOnly: dbEdge.shadowOnly,
+      };
+      return req.cpEdge;
+    }
+    let matchedEdge: { edgeId: string; tenantId: string; environmentId: string; shadowOnly?: boolean } | null = null;
+    if (opts.edgeTokensByToken) {
+      for (const [configuredToken, info] of Object.entries(opts.edgeTokensByToken)) {
+        if (Object.hasOwn(opts.edgeTokensByToken, configuredToken) && timingSafeStringEqual(token, configuredToken)) {
+          matchedEdge = info;
+        }
+      }
+    }
+    if (!matchedEdge) {
       throw new HandrailError("UNAUTHENTICATED", "Invalid edge token");
     }
-    req.cpEdge = edge;
-    return edge;
+    req.cpEdge = {
+      edgeId: matchedEdge.edgeId,
+      tenantId: matchedEdge.tenantId,
+      environmentId: matchedEdge.environmentId,
+      shadowOnly: Boolean(matchedEdge.shadowOnly),
+    };
+    return req.cpEdge;
+  }
+
+  async function recordUsageEventSafe(params: {
+    tenantId: string;
+    idempotencyKey: string;
+    eventType: "proposal.submitted" | "approval.task_created" | "execution.verified";
+    eventTime: string;
+    source: string;
+    dimensions: Record<string, string | number | boolean>;
+  }): Promise<void> {
+    try {
+      usageLedger.record({
+        tenant_id: params.tenantId,
+        idempotency_key: params.idempotencyKey,
+        event_type: params.eventType,
+        kind: "usage",
+        quantity: 1,
+        unit: "count",
+        event_time: params.eventTime,
+        source: params.source,
+        dimensions: params.dimensions,
+        schema_version: 1,
+      });
+    } catch {
+      // Metering never disrupts core execution.
+    }
+    if (opts.store.recordDurableUsageEvent) {
+      try {
+        await opts.store.recordDurableUsageEvent({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          idempotency_key: params.idempotencyKey,
+          event_type: params.eventType,
+          kind: "usage",
+          quantity: 1,
+          unit: "count",
+          event_time: params.eventTime,
+          recorded_at: new Date(clockNow()).toISOString(),
+          source: params.source,
+          dimensions: params.dimensions,
+        });
+      } catch {
+        // Durable usage persistence must never disrupt core safety controls.
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -543,7 +739,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
     }
 
-    if (clockNow() >= tx.expiresAtMs || tx.state !== q.state) {
+    if (clockNow() >= tx.expiresAtMs || !timingSafeStringEqual(tx.state, q.state)) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
@@ -630,6 +826,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       roles: sessionTenantId ? sessionRoles : undefined,
       mfaVerified: principal.mfaVerifiedViaIdp,
       mfaVerifiedViaIdp: principal.mfaVerifiedViaIdp,
+      syntheticDemoMfa: principal.syntheticDemoMfa,
       mfaVerifiedAtMs: principal.mfaVerifiedAtMs,
       authMethod: "oidc",
       subject: principal.sub,
@@ -654,11 +851,30 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         role: sessionPayload.role ?? null,
         roles: sessionPayload.roles ?? [],
         mfa_verified: sessionPayload.mfaVerifiedViaIdp,
+        synthetic_demo_mfa: Boolean(sessionPayload.syntheticDemoMfa),
         auth_method: "oidc",
         subject: sessionPayload.subject,
       };
     }
     return reply.redirect("/");
+  });
+
+  app.get("/auth/identity", async (req) => {
+    const identity = await requireFederatedIdentity(req);
+    const organizations = identity.identityId
+      ? await opts.service.listIdentityOrganizations(identity.identityId)
+      : [];
+    return {
+      authenticated: true,
+      identity_id: identity.identityId,
+      subject: identity.subject,
+      verified_email: identity.verifiedEmail,
+      active_tenant_id: req.cpSession.tenantId ?? null,
+      mfa_verified: identity.mfaVerifiedViaIdp,
+      synthetic_demo_mfa: Boolean(req.cpSession.syntheticDemoMfa),
+      auth_method: req.cpSession.authMethod ?? "local_dev",
+      organizations,
+    };
   });
 
   app.get("/auth/me", async (req) => {
@@ -670,13 +886,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       role: human.role,
       roles: human.roles,
       mfa_verified: human.mfaVerified,
+      synthetic_demo_mfa: Boolean(req.cpSession.syntheticDemoMfa),
       auth_method: req.cpSession.authMethod ?? "local_dev",
       subject: req.cpSession.subject ?? human.id,
     };
   });
 
-  app.get("/auth/csrf", async (_req, reply) => {
-    const token = reply.generateCsrf();
+  app.get("/auth/csrf", async (req, reply) => {
+    const token = reply.generateCsrf({ userInfo: csrfUserInfo(req) });
     return { csrfToken: token };
   });
 
@@ -698,11 +915,29 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     const issuedAtMs = Date.now();
+    let linkedIdentityId: string | undefined;
+    let linkedIssuer: string | undefined;
+    let linkedVerifiedEmail: string | undefined;
+    if (opts.store.getMemberById) {
+      const member = await opts.store.getMemberById(user.tenant_id, user.id, new Date(issuedAtMs).toISOString());
+      if (member?.identity_id) {
+        linkedIdentityId = member.identity_id;
+        linkedIssuer = opts.oidc?.issuer ?? "https://demo-idp.handrail.local";
+        if (opts.store.getIdentityVerifiedEmail) {
+          linkedVerifiedEmail = (await opts.store.getIdentityVerifiedEmail(member.identity_id)) ?? undefined;
+        }
+      }
+    }
     const sessionPayload: HumanSession = {
       userId: user.id,
       tenantId: user.tenant_id,
+      identityId: linkedIdentityId,
+      issuer: linkedIssuer,
+      verifiedEmail: linkedVerifiedEmail,
       role: user.role as RbacRole,
       mfaVerified: user.mfa_verified,
+      mfaVerifiedViaIdp: user.mfa_verified,
+      mfaVerifiedAtMs: user.mfa_verified ? issuedAtMs : undefined,
       authMethod: "local_dev",
       subject: user.external_subject,
       issuedAtMs,
@@ -725,7 +960,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     };
   });
 
-  app.post("/auth/logout", async (_req, reply) => {
+  app.post("/auth/logout", { preHandler: app.csrfProtection }, async (_req, reply) => {
     reply.clearCookie("handrail_cp_session", { path: "/" });
     return { loggedOut: true };
   });
@@ -753,22 +988,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (!res.duplicate) {
       telemetry.inc("handrail_proposals_submitted_total");
       wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
-      try {
-        usageLedger.record({
-          tenant_id: res.proposal.tenant_id,
-          idempotency_key: `proposal:${res.proposal.id}`,
-          event_type: "proposal.submitted",
-          kind: "usage",
-          quantity: 1,
-          unit: "count",
-          event_time: res.proposal.created_at,
-          source: "control-plane-api",
-          dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
-          schema_version: 1,
-        });
-      } catch {
-        // Metering must never disrupt or weaken core safety execution paths.
-      }
+      await recordUsageEventSafe({
+        tenantId: res.proposal.tenant_id,
+        idempotencyKey: `proposal:${res.proposal.id}`,
+        eventType: "proposal.submitted",
+        eventTime: res.proposal.created_at,
+        source: "control-plane-api",
+        dimensions: { mode: res.proposal.mode, action_name: res.proposal.action_name },
+      });
     }
     return reply.code(res.duplicate ? 200 : 202).send({
       proposal_id: res.proposal.id,
@@ -781,31 +1008,40 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   app.get("/v1/change-proposals", async (req) => {
     const human = await requireHuman(req);
     const q = req.query as { status?: string };
-    const status = q.status ? ProposalState.parse(q.status) : undefined;
+    let status: ProposalState | undefined;
+    if (q.status) {
+      const parsedStatus = ProposalState.safeParse(q.status);
+      if (!parsedStatus.success) {
+        throw new HandrailError("INVALID_REQUEST", `Invalid proposal status filter '${q.status}'`);
+      }
+      status = parsedStatus.data;
+    }
     const proposals = await opts.service.listProposals(human.tenantId, status);
     return { proposals };
   });
 
   app.get("/v1/change-proposals/:id", async (req) => {
     const { id } = req.params as { id: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
-      tenantId = agent.tenantId;
-    } else {
-      const human = await requireHuman(req);
-      tenantId = human.tenantId;
+      return opts.service.getProposalDetails(agent.tenantId, id, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
     }
-    return opts.service.getProposalDetails(tenantId, id);
+    const human = await requireHuman(req);
+    return opts.service.getProposalDetails(human.tenantId, id);
   });
 
   app.get("/v1/change-proposals/:id/events", async (req) => {
     const { id } = req.params as { id: string };
     const q = req.query as { cursor?: string; limit?: string };
     let tenantId: string;
+    let agentScope: { agentId: string; environmentId: string } | undefined;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
       tenantId = agent.tenantId;
+      agentScope = { agentId: agent.id, environmentId: agent.environmentId };
     } else {
       const human = await requireHuman(req);
       tenantId = human.tenantId;
@@ -816,9 +1052,9 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       if ((cursor !== undefined && !Number.isFinite(cursor)) || (limit !== undefined && !Number.isFinite(limit))) {
         throw new HandrailError("INVALID_REQUEST", "cursor and limit must be integers");
       }
-      return opts.service.getProposalEventsPage(tenantId, id, cursor, limit);
+      return opts.service.getProposalEventsPage(tenantId, id, cursor, limit, agentScope);
     }
-    return opts.service.getProposalEvents(tenantId, id);
+    return opts.service.getProposalEvents(tenantId, id, agentScope);
   });
 
   app.post("/v1/change-proposals/:id/apply", async (req, reply) => {
@@ -833,7 +1069,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const { id } = req.params as { id: string };
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "propose");
-      return opts.service.cancelProposal({ tenantId: agent.tenantId, id: agent.id, role: "agent" }, id);
+      return opts.service.cancelProposal(
+        { tenantId: agent.tenantId, id: agent.id, role: "agent", environmentId: agent.environmentId },
+        id
+      );
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
@@ -851,6 +1090,14 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const { id } = req.params as { id: string };
       const res = await opts.service.approveProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_approved_total");
+      await recordUsageEventSafe({
+        tenantId: human.tenantId,
+        idempotencyKey: `approval:${res.artifact_id}`,
+        eventType: "approval.task_created",
+        eventTime: new Date(clockNow()).toISOString(),
+        source: "control-plane-api",
+        dimensions: { proposal_id: id },
+      });
       return res;
     }
   );
@@ -903,83 +1150,87 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   app.get("/v1/agent-runs", async (req) => {
     const q = req.query as { limit?: string };
     const limit = q.limit ? Math.min(200, Math.max(1, Number.parseInt(q.limit, 10) || 50)) : 50;
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
-      tenantId = agent.tenantId;
-    } else {
-      const human = await requireHuman(req);
-      tenantId = human.tenantId;
+      const runs = await opts.service.listAgentRuns(agent.tenantId, limit, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+      return { runs };
     }
-    const runs = await opts.service.listAgentRuns(tenantId, limit);
+    const human = await requireHuman(req);
+    const runs = await opts.service.listAgentRuns(human.tenantId, limit);
     return { runs };
   });
 
   app.get("/v1/agent-runs/:id", async (req) => {
     const { id } = req.params as { id: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
-      tenantId = agent.tenantId;
-    } else {
-      const human = await requireHuman(req);
-      tenantId = human.tenantId;
+      return opts.service.getAgentRunDetails(agent.tenantId, id, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
     }
-    return opts.service.getAgentRunDetails(tenantId, id);
+    const human = await requireHuman(req);
+    return opts.service.getAgentRunDetails(human.tenantId, id);
   });
 
   app.post("/v1/agent-runs/:id/pause", async (req, reply) => {
     const { id } = req.params as { id: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "propose");
-      tenantId = agent.tenantId;
-    } else {
-      await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-      }
-      tenantId = human.tenantId;
+      const run = await opts.service.pauseAgentRun(agent.tenantId, id, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+      return { run };
     }
-    const run = await opts.service.pauseAgentRun(tenantId, id);
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+    }
+    const run = await opts.service.pauseAgentRun(human.tenantId, id);
     return { run };
   });
 
   app.post("/v1/agent-runs/:id/resume", async (req, reply) => {
     const { id } = req.params as { id: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "propose");
-      tenantId = agent.tenantId;
-    } else {
-      await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-      }
-      tenantId = human.tenantId;
+      const run = await opts.service.resumeAgentRun(agent.tenantId, id, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+      return { run };
     }
-    const run = await opts.service.resumeAgentRun(tenantId, id);
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+    }
+    const run = await opts.service.resumeAgentRun(human.tenantId, id);
     return { run };
   });
 
   app.post("/v1/agent-runs/:id/cancel", async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { reason?: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "propose");
-      tenantId = agent.tenantId;
-    } else {
-      await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-        throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-      }
-      tenantId = human.tenantId;
+      const run = await opts.service.cancelAgentRun(agent.tenantId, id, body.reason, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+      return { run };
     }
-    const run = await opts.service.cancelAgentRun(tenantId, id, body.reason);
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
+      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
+    }
+    const run = await opts.service.cancelAgentRun(human.tenantId, id, body.reason);
     return { run };
   });
 
@@ -993,33 +1244,31 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   app.get("/v1/agents/delegations", async (req) => {
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "read");
-      tenantId = agent.tenantId;
-    } else {
-      const human = await requireHuman(req);
-      tenantId = human.tenantId;
+      const delegations = await opts.service.listDelegations(agent.tenantId, {
+        agentId: agent.id,
+        environmentId: agent.environmentId,
+      });
+      return { delegations };
     }
-    const delegations = await opts.service.listDelegations(tenantId);
+    const human = await requireHuman(req);
+    const delegations = await opts.service.listDelegations(human.tenantId);
     return { delegations };
   });
 
   app.post("/v1/agents/delegations/:id/revoke", async (req, reply) => {
     const { id } = req.params as { id: string };
-    let tenantId: string;
     if (req.headers.authorization?.startsWith("Bearer ")) {
       const agent = await requireAgent(req, "propose");
-      tenantId = agent.tenantId;
-    } else {
-      await requireCsrf(req, reply);
-      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-        throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
-      }
-      tenantId = human.tenantId;
+      return opts.service.revokeDelegation(agent.tenantId, id, agent);
     }
-    return opts.service.revokeDelegation(tenantId, id);
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
+    }
+    return opts.service.revokeDelegation(human.tenantId, id);
   });
 
   // ---------------------------------------------------------------------------
@@ -1057,6 +1306,16 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   );
 
   app.post(
+    "/v1/policies/:id/simulate",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req);
+      const { id } = req.params as { id: string };
+      return opts.service.simulatePolicy(human, id, req.body);
+    }
+  );
+
+  app.post(
     "/v1/environments/:id/kill-switch",
     { preHandler: app.csrfProtection },
     async (req) => {
@@ -1074,27 +1333,46 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.get("/v1/environments", async (req) => {
     const human = await requireHuman(req);
-    const envs = [];
-    for (const name of ["pilot-shadow", "staging", "production", "demo"]) {
-      const env = await opts.store.getEnvironmentByName(human.tenantId, name);
-      if (env) {
-        const policy = await opts.store.getActivePolicyVersion(human.tenantId, env.id);
-        envs.push({
-          id: env.id,
-          name: env.name,
-          mode: env.write_enabled ? "write_enabled" : "shadow_only",
-          write_enabled: env.write_enabled,
-          kill_switch_state: env.kill_switch_state,
-          kill_switch_reason: env.kill_switch_reason,
-          active_policy_version: policy?.version ?? null,
-          active_policy_digest: policy?.digest ?? null,
-          active_policy_rules: policy?.rules ?? null,
-          updated_at: env.updated_at,
-        });
-      }
-    }
-    return { environments: envs };
+    return opts.service.listEnvironmentsWithEdges(human.tenantId);
   });
+
+  app.post(
+    "/v1/environments",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const allowWriteEnabled =
+        process.env.NODE_ENV !== "production" || Boolean(opts.oidc?.allowProductionApprovals);
+      const res = await opts.service.createEnvironment(human, req.body, { allowWriteEnabled });
+      return reply.code(201).send(res);
+    }
+  );
+
+  app.post(
+    "/v1/environments/:id/edges/enroll",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      const res = await opts.service.enrollEdge(human, id, req.body);
+      return reply.code(201).send(res);
+    }
+  );
+
+  app.get("/v1/edges", async (req) => {
+    const human = await requireHuman(req);
+    return opts.service.listEdges(human);
+  });
+
+  app.post(
+    "/v1/edges/:id/revoke",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      const { id } = req.params as { id: string };
+      return opts.service.revokeEdge(human, id, req.body);
+    }
+  );
 
   app.post(
     "/v1/webhooks/subscriptions",
@@ -1133,6 +1411,12 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     };
   });
 
+  app.post("/v1/agents", { preHandler: app.csrfProtection }, async (req, reply) => {
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    const res = await opts.service.registerAgent(human, req.body);
+    return reply.code(201).send(res);
+  });
+
   app.post("/v1/agents/:id/revoke", { preHandler: app.csrfProtection }, async (req) => {
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
     const { id } = req.params as { id: string };
@@ -1140,18 +1424,77 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   });
 
   // ---------------------------------------------------------------------------
-  // Hosted Identity Discovery, Organization Lifecycle, Invitations & Member/Role Admin
+  // Hosted Identity Discovery, Organization Provisioning, Lifecycle, Invitations & Roles
   // (Master Implementation Plan §§4, 5, 6, 16)
   // ---------------------------------------------------------------------------
   app.get("/v1/identity/organizations", async (req) => {
     const identity = await requireFederatedIdentity(req);
-    const organizations = await opts.service.listIdentityOrganizations(identity.identityId);
+    const organizations = identity.identityId
+      ? await opts.service.listIdentityOrganizations(identity.identityId)
+      : [];
     return {
       identity_id: identity.identityId,
       active_tenant_id: req.cpSession.tenantId ?? null,
       organizations,
     };
   });
+
+  app.post(
+    "/v1/organizations",
+    { preHandler: app.csrfProtection },
+    async (req, reply) => {
+      const identity = await requireFederatedIdentity(req);
+      if (process.env.NODE_ENV === "production") {
+        const maxMfaAgeMs = (opts.oidc?.maxMfaAgeSeconds ?? 900) * 1000;
+        const nowMs = clockNow();
+        const freshMfa = Boolean(
+          !req.cpSession.syntheticDemoMfa &&
+          identity.mfaVerifiedViaIdp &&
+          Number.isSafeInteger(identity.mfaVerifiedAtMs) &&
+          (identity.mfaVerifiedAtMs ?? Number.MAX_SAFE_INTEGER) <= nowMs + 60_000 &&
+          nowMs - (identity.mfaVerifiedAtMs ?? 0) <= maxMfaAgeMs
+        );
+        if (!opts.oidc?.allowOrganizationAdministration || !freshMfa) {
+          throw new HandrailError(
+            "FORBIDDEN",
+            "Creating an organization requires enabled organization administration and fresh IdP MFA"
+          );
+        }
+      }
+      const created = await opts.service.provisionOrganization(
+        {
+          identityId: identity.identityId,
+          subject: identity.subject,
+          mfaVerified: identity.mfaVerifiedViaIdp,
+        },
+        req.body
+      );
+
+      const updatedSession: HumanSession = {
+        ...req.cpSession,
+        userId: created.membership.user_id,
+        tenantId: created.profile.tenant_id,
+        identityId: identity.identityId ?? req.cpSession.identityId,
+        issuer: identity.issuer ?? req.cpSession.issuer,
+        role: "org_owner",
+        roles: ["org_owner"],
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
+        path: "/",
+        httpOnly: true,
+        signed: true,
+        sameSite: "lax",
+        maxAge: 30 * 60,
+        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+      });
+
+      return reply.code(201).send({
+        organization: created.profile,
+        membership: created.membership,
+        default_environment: created.environment,
+      });
+    }
+  );
 
   app.post(
     "/v1/identity/active-organization",
@@ -1162,7 +1505,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       if (!parsed.success) {
         throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Valid tenant_id UUID is required");
       }
-      if (!opts.store.getActiveFederatedIdentityMembership) {
+      if (!identity.identityId || !opts.store.getActiveFederatedIdentityMembership) {
         throw new HandrailError("POLICY_UNAVAILABLE", "Membership storage is unavailable");
       }
       const nowMs = clockNow();
@@ -1182,7 +1525,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         userId: membership.user.id,
         tenantId: parsed.data.tenant_id,
         identityId: identity.identityId,
-        issuer: identity.issuer,
+        issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: membership.roles,
       };
@@ -1218,6 +1561,9 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const identity = await requireFederatedIdentity(req);
+      if (!identity.identityId) {
+        throw new HandrailError("FORBIDDEN", "An authenticated federated identity is required to accept invitations");
+      }
       const res = await opts.service.acceptInvitation(
         {
           identityId: identity.identityId,
@@ -1234,7 +1580,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         userId: res.membership.user_id,
         tenantId: res.membership.tenant_id,
         identityId: identity.identityId,
-        issuer: identity.issuer,
+        issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: res.membership.roles,
       };
@@ -1343,6 +1689,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
       const { id } = req.params as { id: string };
       const res = await opts.service.createInvitation(human, id, req.body);
+      let queued = false;
       if (opts.notificationQueue && opts.invitationAcceptBaseUrl) {
         const org = await opts.service.getOrganization(human, id);
         const msg = renderInvitationEmail(
@@ -1358,10 +1705,42 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
           { allowHttpLoopback: process.env.NODE_ENV !== "production" }
         );
         opts.notificationQueue.enqueueInvitation({ tenantId: human.tenantId, message: msg });
+        queued = true;
       }
-      return reply.code(201).send(res);
+      // Security hardening: in production with an encrypted notification queue configured,
+      // never echo the raw one-time invitation token in the HTTP response body.
+      if (process.env.NODE_ENV === "production" && queued) {
+        return reply.code(201).send({
+          invitation: res.invitation,
+          delivery_queued: true,
+          notice: "Invitation queued for encrypted delivery. Raw token is not returned in production API responses.",
+        });
+      }
+      return reply.code(201).send({ ...res, delivery_queued: queued });
     }
   );
+
+  app.get("/v1/organizations/:id/notifications", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    await opts.service.getOrganization(human, id);
+    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
+      throw new HandrailError("FORBIDDEN", "Insufficient role to view notification delivery records");
+    }
+    const envelopes = opts.notificationQueue ? opts.notificationQueue.listEnvelopes(human.tenantId) : [];
+    return {
+      notifications: envelopes.map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        status: e.status,
+        key_id: e.kid,
+        created_at: e.createdAt,
+        expires_at: e.expiresAt,
+        delivered_at: e.deliveredAt,
+        attempts: e.attempts,
+      })),
+    };
+  });
 
   app.get("/v1/organizations/:id/invitations", async (req) => {
     const human = await requireHuman(req);
@@ -1404,14 +1783,26 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const sub = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
     const plan = subscriptionManager.getPlan(sub.plan_code);
     const periodKey = new Date(clockNow()).toISOString().slice(0, 7);
+    const periodStartIso = `${periodKey}-01T00:00:00.000Z`;
+    const durableTotals: Record<string, number> = opts.store.summarizeDurableUsage
+      ? await opts.store.summarizeDurableUsage(human.tenantId, periodStartIso).catch(() => ({}) as Record<string, number>)
+      : {};
+    const memTotals = usageLedger.summarizeByTenant(human.tenantId);
+    const mergedTotals: Record<string, number> = { ...memTotals };
+    for (const [metric, total] of Object.entries(durableTotals)) {
+      mergedTotals[metric] = Math.max(mergedTotals[metric] ?? 0, total);
+    }
     return {
       tenant_id: human.tenantId,
       period_key: periodKey,
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
       monthly_proposal_quota: plan.monthly_proposal_quota,
-      committed_proposals: quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
-      totals_by_metric: usageLedger.summarizeByTenant(human.tenantId),
+      committed_proposals: Math.max(
+        quotaManager.getCommitted(human.tenantId, "proposal.submitted", periodKey),
+        mergedTotals["proposal.submitted"] ?? 0
+      ),
+      totals_by_metric: mergedTotals,
       recent_events: usageLedger.listByTenant(human.tenantId).slice(-50),
       target_writes_authorized: false,
     };
@@ -1423,9 +1814,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     await opts.service.getOrganization(human, id);
     const subscription = subscriptionManager.sweepExpiredGracePeriods(human.tenantId);
     const plan = subscriptionManager.getPlan(subscription.plan_code);
+    const activeHumanSeats = await opts.store.countActiveHumanSeats?.(human.tenantId) ?? null;
     return {
       subscription,
       plan,
+      active_human_seats: activeHumanSeats,
       billing_audit: subscriptionManager.listAudit(human.tenantId),
       g7_customer_writes_enabled: Boolean(opts.oidc?.allowProductionApprovals),
     };
@@ -1492,12 +1885,18 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
 
   app.post("/edge/v1/heartbeat", async (req) => {
     const edge = await requireEdge(req);
-    const body = (req.body ?? {}) as { bundle_version?: number };
+    const body = (req.body ?? {}) as { bundle_version?: unknown };
+    const bundleVersion =
+      typeof body.bundle_version === "number" &&
+      Number.isInteger(body.bundle_version) &&
+      body.bundle_version >= 1
+        ? body.bundle_version
+        : 1;
     return opts.service.edgeHeartbeat({
       edge_id: edge.edgeId,
       tenant_id: edge.tenantId,
       environment_id: edge.environmentId,
-      bundle_version: body.bundle_version ?? 1,
+      bundle_version: bundleVersion,
     });
   });
 
@@ -1505,6 +1904,10 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const edge = await requireEdge(req);
     const body = (req.body ?? {}) as { lease_ttl_ms?: number; wait_ms?: number };
     const waitMs = Math.min(25_000, Math.max(0, Number(body.wait_ms ?? 0) || 0));
+    const leaseTtlMs =
+      body.lease_ttl_ms !== undefined
+        ? Math.min(300_000, Math.max(5_000, Number(body.lease_ttl_ms) || 30_000))
+        : 30_000;
     const deadline = performance.now() + waitMs;
 
     const ac = new AbortController();
@@ -1516,7 +1919,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
           edge.tenantId,
           edge.environmentId,
           edge.edgeId,
-          body.lease_ttl_ms
+          leaseTtlMs,
+          edge.shadowOnly
         );
         if (assignment) return assignment;
         const remaining = deadline - performance.now();
@@ -1539,39 +1943,70 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
     });
-    reply.raw.write(`: connected edge=${edge.edgeId}\n\n`);
+
+    let closed = false;
+    const safeWrite = (chunk: string) => {
+      if (closed || reply.raw.writableEnded || reply.raw.destroyed) return;
+      try {
+        reply.raw.write(chunk);
+      } catch {
+        cleanup();
+      }
+    };
 
     const unsubscribe = wakeupHub.subscribe(edge.tenantId, edge.environmentId, (payload) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(`event: work_available\ndata: ${JSON.stringify(payload)}\n\n`);
-      }
+      safeWrite(`event: work_available\ndata: ${JSON.stringify(payload)}\n\n`);
     });
     const keepalive = setInterval(() => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(": ping\n\n");
-      }
+      safeWrite(": ping\n\n");
     }, 15_000);
     keepalive.unref?.();
 
     const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(keepalive);
       unsubscribe();
     };
+    safeWrite(`: connected edge=${edge.edgeId}\n\n`);
     req.raw.once("close", cleanup);
     req.raw.once("error", cleanup);
+    reply.raw.once("close", cleanup);
+    reply.raw.once("error", cleanup);
   });
 
   app.post("/edge/v1/tasks/:id/ack", async (req) => {
     const edge = await requireEdge(req);
     const { id } = req.params as { id: string };
-    return opts.service.edgeAckTask(edge.tenantId, id, req.body);
+    return opts.service.edgeAckTask(edge.tenantId, id, req.body, {
+      edgeId: edge.edgeId,
+      environmentId: edge.environmentId,
+    });
   });
 
   app.post("/edge/v1/work/complete", async (req) => {
     const edge = await requireEdge(req);
-    const payload = req.body as EdgeWorkCompletionPayload;
-    if (payload.outcome === "APPLIED") telemetry.inc("handrail_executions_applied_total");
-    else if (payload.outcome === "STALE") telemetry.inc("handrail_executions_stale_total");
+    const parsed = EdgeWorkCompletionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid Edge completion payload", parsed.error.issues);
+    }
+    const payload = parsed.data as EdgeWorkCompletionPayload;
+    const result = await opts.service.edgeCompleteWork(edge.tenantId, payload, {
+      edgeId: edge.edgeId,
+      environmentId: edge.environmentId,
+      shadowOnly: edge.shadowOnly,
+    });
+    if (payload.outcome === "APPLIED") {
+      telemetry.inc("handrail_executions_applied_total");
+      await recordUsageEventSafe({
+        tenantId: edge.tenantId,
+        idempotencyKey: `execution:${payload.proposal_id}:${payload.lease_id}`,
+        eventType: "execution.verified",
+        eventTime: new Date(clockNow()).toISOString(),
+        source: "edge-gateway",
+        dimensions: { edge_id: edge.edgeId, task_type: payload.task_type },
+      });
+    } else if (payload.outcome === "STALE") telemetry.inc("handrail_executions_stale_total");
     else if (payload.outcome === "FAILED") telemetry.inc("handrail_executions_failed_total");
     else if (payload.outcome === "UNDONE") telemetry.inc("handrail_undo_completed_total");
     else if (payload.outcome === "UNDO_BLOCKED") telemetry.inc("handrail_undo_blocked_total");
@@ -1579,7 +2014,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       telemetry.inc("handrail_reconciliation_required_total");
       wakeupHub.notify(edge.tenantId, edge.environmentId);
     }
-    return opts.service.edgeCompleteWork(edge.tenantId, payload);
+    return result;
   });
 
   return app;

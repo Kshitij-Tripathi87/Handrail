@@ -5,15 +5,34 @@ image:
   tag: "1.0.0"
   pullPolicy: IfNotPresent
 
+secretName: handrail-edge-secrets
+
 controlPlane:
   url: "https://control.handrail.example.com"
-  environmentName: "production"
-  pollIntervalMs: 1000
+  environmentName: "pilot-shadow"
+  shadowOnly: true
+  pollIntervalMs: 2000
   policyBundleMaxAgeSeconds: 300
 
 targetDatabase:
   engine: "postgres"
   connectionName: "crm_primary"
+  caConfigMapName: "handrail-target-db-ca"
+  caKey: "ca.pem"
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  size: "1Gi"
+  storageClassName: ""
+
+networkPolicy:
+  controlPlaneCidrs:
+    - "10.0.0.0/8"
+  targetDatabaseCidrs:
+    - "10.0.0.0/8"
+  dnsNamespaceSelector:
+    kubernetes.io/metadata.name: kube-system
 
 resources:
   requests:

@@ -51,13 +51,34 @@ describe("@handrail/policy v2", () => {
     // Non-prod allow succeeds
     expect(evaluateProposalPolicy(base).decision).toBe("ALLOW");
 
-    // Production forces human approval even if rule says allow (ADR-006)
-    expect(evaluateProposalPolicy({ ...base, environment: "production" }).decision).toBe("REQUIRE_APPROVAL");
+    // Staging policy cannot be reused against production (environment binding enforced)
+    expect(evaluateProposalPolicy({ ...base, environment: "production" })).toMatchObject({
+      decision: "DENY",
+      ruleId: "policy_environment_mismatch",
+    });
+
+    // Production forces human approval even if production policy rule says allow (ADR-006)
+    expect(
+      evaluateProposalPolicy({
+        ...base,
+        environment: "production",
+        policy: { ...makeRuleSet("allow"), environment: "production" },
+      }).decision
+    ).toBe("REQUIRE_APPROVAL");
 
     // Unchanged value classifies as NO_OP
     expect(
       evaluateProposalPolicy({ ...base, proposedUpdates: { support_tier: "standard" } }).decision
     ).toBe("NO_OP");
+
+    // Non-zero rowCount without before-state fails closed instead of misclassifying as NO_OP
+    expect(
+      evaluateProposalPolicy({ ...base, rowCount: 1, beforeRows: [] })
+    ).toMatchObject({
+      decision: "DENY",
+      ruleId: "missing_before_state",
+      errorCode: "POLICY_DENY",
+    });
   });
 
   it("redacts sensitive columns while preserving display_columns (T22)", () => {

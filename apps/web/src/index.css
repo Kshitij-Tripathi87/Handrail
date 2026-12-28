@@ -3,37 +3,45 @@
 @tailwind utilities;
 
 :root {
-  font-family: system-ui, -apple-system, sans-serif;
+  --surface-canvas: #f5f7fa;
+  --surface-panel: #ffffff;
+  --border-hairline: #dce3ec;
+  --ink-primary: #0f1c2e;
+  --ink-muted: #516278;
+  --accent-control: #0b5cad;
+  font-family: "IBM Plex Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 14px;
   line-height: 1.5;
-  color: #111827;
-  background-color: #f8f9fa;
+  color: var(--ink-primary);
+  background-color: var(--surface-canvas);
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
   min-height: 100vh;
+  background-color: var(--surface-canvas);
+  color: var(--ink-primary);
+  overflow-x: hidden;
 }
 
-/* Status colors must always be paired with textual labels */
-.status-verified { color: #16a34a; }
-.status-failed { color: #dc2626; }
-.status-shadow { color: #7c3aed; }
-.status-pending { color: #d97706; }
-.status-unknown { color: #6b7280; }
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
 
-/* Focus rings for keyboard navigation */
+/* Visible keyboard focus rings */
 :focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--accent-control);
   outline-offset: 2px;
 }
 
-/* Monospace for IDs, versions, code */
-.mono {
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 0.875em;
+/* Monospace strictly for IDs, digests, schemas, and code */
+.mono,
+code,
+pre {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }

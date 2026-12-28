@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 import httpx
 
 from .errors import HandrailApiError
@@ -120,7 +121,8 @@ class HandrailClient:
         return ProposeChangeResponse.model_validate(data)
 
     def get_change_status(self, proposal_id: str) -> ChangeStatusResponse:
-        data = self._request("GET", f"/v1/change-proposals/{proposal_id}")
+        pid = quote(proposal_id, safe="")
+        data = self._request("GET", f"/v1/change-proposals/{pid}")
         return ChangeStatusResponse.model_validate(data)
 
     def get_proposal_events(
@@ -130,39 +132,46 @@ class HandrailClient:
         cursor: int | None = None,
         limit: int | None = None,
     ) -> ProposalEventsResponse:
+        pid = quote(proposal_id, safe="")
         params: dict[str, Any] = {}
         if cursor is not None:
             params["cursor"] = cursor
         if limit is not None:
             params["limit"] = limit
-        data = self._request("GET", f"/v1/change-proposals/{proposal_id}/events", params=params or None)
+        data = self._request("GET", f"/v1/change-proposals/{pid}/events", params=params or None)
         return ProposalEventsResponse.model_validate(data)
 
     def apply_change(self, proposal_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/v1/change-proposals/{proposal_id}/apply", json={})
+        pid = quote(proposal_id, safe="")
+        return self._request("POST", f"/v1/change-proposals/{pid}/apply", json={})
 
     def cancel_change(self, proposal_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/v1/change-proposals/{proposal_id}/cancel", json={})
+        pid = quote(proposal_id, safe="")
+        return self._request("POST", f"/v1/change-proposals/{pid}/cancel", json={})
 
     def create_agent_run(self, request: CreateAgentRunRequest) -> AgentRunRecord:
         data = self._request("POST", "/v1/agent-runs", json=request.model_dump(exclude_none=True))
         return AgentRunRecord.model_validate(data["run"])
 
     def get_agent_run(self, run_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/v1/agent-runs/{run_id}")
+        rid = quote(run_id, safe="")
+        return self._request("GET", f"/v1/agent-runs/{rid}")
 
     def pause_agent_run(self, run_id: str) -> AgentRunRecord:
-        data = self._request("POST", f"/v1/agent-runs/{run_id}/pause", json={})
+        rid = quote(run_id, safe="")
+        data = self._request("POST", f"/v1/agent-runs/{rid}/pause", json={})
         return AgentRunRecord.model_validate(data["run"])
 
     def resume_agent_run(self, run_id: str) -> AgentRunRecord:
-        data = self._request("POST", f"/v1/agent-runs/{run_id}/resume", json={})
+        rid = quote(run_id, safe="")
+        data = self._request("POST", f"/v1/agent-runs/{rid}/resume", json={})
         return AgentRunRecord.model_validate(data["run"])
 
     def cancel_agent_run(self, run_id: str, reason: str | None = None) -> AgentRunRecord:
+        rid = quote(run_id, safe="")
         data = self._request(
             "POST",
-            f"/v1/agent-runs/{run_id}/cancel",
+            f"/v1/agent-runs/{rid}/cancel",
             json={"reason": reason} if reason else {},
         )
         return AgentRunRecord.model_validate(data["run"])
@@ -176,4 +185,5 @@ class HandrailClient:
         return [DelegationRecord.model_validate(item) for item in data.get("delegations", [])]
 
     def revoke_delegation(self, delegation_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/v1/agents/delegations/{delegation_id}/revoke", json={})
+        did = quote(delegation_id, safe="")
+        return self._request("POST", f"/v1/agents/delegations/{did}/revoke", json={})

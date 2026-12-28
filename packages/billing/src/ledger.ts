@@ -16,8 +16,15 @@ import { canonicalizeJson, HandrailError } from "@handrail/contracts";
 export class UsageLedger {
   private readonly events: UsageLedgerEvent[] = [];
   private readonly byKey = new Map<string, { fingerprint: string; event: UsageLedgerEvent }>();
+  private readonly totalsByTenant = new Map<string, Record<string, number>>();
+  private readonly maxRetainedEvents: number;
 
-  constructor(private readonly now: () => Date = () => new Date()) {}
+  constructor(
+    private readonly now: () => Date = () => new Date(),
+    maxRetainedEvents = 10_000
+  ) {
+    this.maxRetainedEvents = Math.max(100, maxRetainedEvents);
+  }
 
   record(raw: UsageEventInput): { event: UsageLedgerEvent; duplicate: boolean } {
     const parsed = UsageEventInputSchema.safeParse(raw);
@@ -52,6 +59,15 @@ export class UsageLedger {
     };
     this.events.push(event);
     this.byKey.set(compositeKey, { fingerprint, event });
+    const tenantTotals = this.totalsByTenant.get(event.tenant_id) ?? {};
+    tenantTotals[event.event_type] = (tenantTotals[event.event_type] ?? 0) + event.quantity;
+    this.totalsByTenant.set(event.tenant_id, tenantTotals);
+    if (this.events.length > this.maxRetainedEvents) {
+      const evicted = this.events.shift();
+      if (evicted) {
+        this.byKey.delete(`${evicted.tenant_id}:${evicted.idempotency_key}`);
+      }
+    }
     return { event, duplicate: false };
   }
 
@@ -62,11 +78,6 @@ export class UsageLedger {
   }
 
   summarizeByTenant(tenantId: string): Record<string, number> {
-    const totals: Record<string, number> = {};
-    for (const ev of this.events) {
-      if (ev.tenant_id !== tenantId) continue;
-      totals[ev.event_type] = (totals[ev.event_type] ?? 0) + ev.quantity;
-    }
-    return totals;
+    return { ...(this.totalsByTenant.get(tenantId) ?? {}) };
   }
 }

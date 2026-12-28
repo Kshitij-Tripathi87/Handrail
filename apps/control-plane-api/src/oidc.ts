@@ -14,13 +14,17 @@ import {
   createHash,
   createPublicKey,
   randomBytes,
+  timingSafeEqual,
   verify as cryptoVerify,
   type JsonWebKey as NodeJsonWebKey,
   type KeyObject,
 } from "node:crypto";
 import { HandrailError, type RbacRole } from "@handrail/contracts";
+import { isBlockedSsrfHost } from "@handrail/proposal-domain";
 
 const ALLOWED_ALGS = new Set(["RS256", "ES256", "EdDSA"]);
+export const SYNTHETIC_DEMO_MFA_ACR = "urn:handrail:synthetic-demo-mfa";
+export const SYNTHETIC_DEMO_MFA_CLAIM = "handrail_demo_synthetic_mfa";
 export interface OidcConfig {
   issuer: string;
   clientId: string;
@@ -73,6 +77,7 @@ export interface VerifiedOidcPrincipal {
   tenantId: string;
   role: RbacRole;
   mfaVerifiedViaIdp: boolean;
+  syntheticDemoMfa: boolean;
   groups: string[];
   email?: string;
   emailVerified: boolean;
@@ -94,15 +99,29 @@ export function createPkceTransaction(nowMs = Date.now(), ttlMs = 10 * 60 * 1000
 
 export class OidcClient {
   private discoveryCache: OidcDiscoveryDoc | null = null;
+  private discoveryFetchedAtMs = 0;
   private jwksCache = new Map<string, KeyObject>();
   private jwksFetchedAtMs = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly nowMs: () => number;
 
+  private assertSafeEndpointUrl(rawUrl: string, label: string): void {
+    const parsed = new URL(rawUrl);
+    if ((parsed.protocol !== "https:" && !this.config.allowHttpIssuer) || parsed.username || parsed.password || parsed.hash) {
+      throw new HandrailError("POLICY_UNAVAILABLE", `OIDC ${label} URL is unsafe`);
+    }
+    if (!this.config.allowHttpIssuer && isBlockedSsrfHost(parsed.hostname)) {
+      throw new HandrailError("POLICY_UNAVAILABLE", `OIDC ${label} host is blocked by SSRF policy`);
+    }
+  }
+
   constructor(readonly config: OidcConfig) {
     const issuerUrl = new URL(config.issuer);
     if ((issuerUrl.protocol !== "https:" && !config.allowHttpIssuer) || issuerUrl.username || issuerUrl.password || issuerUrl.hash || issuerUrl.search) {
       throw new Error("HANDRAIL_OIDC_ISSUER must be a clean HTTPS issuer URL");
+    }
+    if (!config.allowHttpIssuer && isBlockedSsrfHost(issuerUrl.hostname)) {
+      throw new Error("HANDRAIL_OIDC_ISSUER host is blocked by SSRF policy");
     }
     const redirectUrl = new URL(config.redirectUri);
     if ((redirectUrl.protocol !== "https:" && !config.allowHttpIssuer) || redirectUrl.username || redirectUrl.password || redirectUrl.hash) {
@@ -124,19 +143,19 @@ export class OidcClient {
         token_endpoint: this.config.tokenEndpoint,
         jwks_uri: this.config.jwksUri,
       };
-      for (const endpoint of [explicit.authorization_endpoint, explicit.token_endpoint, explicit.jwks_uri]) {
-        const endpointUrl = new URL(endpoint);
-        if ((endpointUrl.protocol !== "https:" && !this.config.allowHttpIssuer) || endpointUrl.username || endpointUrl.password || endpointUrl.hash) {
-          throw new HandrailError("POLICY_UNAVAILABLE", "OIDC configuration contains an unsafe endpoint URL");
-        }
-      }
+      this.assertSafeEndpointUrl(explicit.authorization_endpoint, "authorization_endpoint");
+      this.assertSafeEndpointUrl(explicit.token_endpoint, "token_endpoint");
+      this.assertSafeEndpointUrl(explicit.jwks_uri, "jwks_uri");
       return explicit;
     }
-    if (this.discoveryCache) return this.discoveryCache;
+    if (this.discoveryCache && this.nowMs() - this.discoveryFetchedAtMs < 15 * 60 * 1000) {
+      return this.discoveryCache;
+    }
 
     const wellKnownUrl = `${this.config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`;
     const res = await this.fetchImpl(wellKnownUrl, {
       headers: { Accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -149,18 +168,16 @@ export class OidcClient {
     if (doc.issuer !== this.config.issuer) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC discovery issuer does not match configured issuer");
     }
-    for (const endpoint of [doc.authorization_endpoint, doc.token_endpoint, doc.jwks_uri]) {
-      const endpointUrl = new URL(endpoint);
-      if ((endpointUrl.protocol !== "https:" && !this.config.allowHttpIssuer) || endpointUrl.username || endpointUrl.password || endpointUrl.hash) {
-        throw new HandrailError("POLICY_UNAVAILABLE", "OIDC discovery contains an unsafe endpoint URL");
-      }
-    }
+    this.assertSafeEndpointUrl(doc.authorization_endpoint, "authorization_endpoint");
+    this.assertSafeEndpointUrl(doc.token_endpoint, "token_endpoint");
+    this.assertSafeEndpointUrl(doc.jwks_uri, "jwks_uri");
     this.discoveryCache = {
       issuer: doc.issuer,
       authorization_endpoint: doc.authorization_endpoint,
       token_endpoint: doc.token_endpoint,
       jwks_uri: doc.jwks_uri,
     };
+    this.discoveryFetchedAtMs = this.nowMs();
     return this.discoveryCache;
   }
 
@@ -195,6 +212,7 @@ export class OidcClient {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: form.toString(),
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -208,13 +226,15 @@ export class OidcClient {
   }
 
   private async fetchJwksKey(kid: string, algorithm: string, forceRefresh = false): Promise<KeyObject | null> {
+    const cacheKey = `${kid}:${algorithm}`;
     const cacheFresh = this.nowMs() - this.jwksFetchedAtMs < 5 * 60 * 1000;
-    if (!forceRefresh && cacheFresh && this.jwksCache.has(kid)) {
-      return this.jwksCache.get(kid) ?? null;
+    if (!forceRefresh && cacheFresh && this.jwksCache.has(cacheKey)) {
+      return this.jwksCache.get(cacheKey) ?? null;
     }
     const endpoints = await this.resolveEndpoints();
     const res = await this.fetchImpl(endpoints.jwks_uri, {
       headers: { Accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -226,22 +246,23 @@ export class OidcClient {
     for (const jwk of entries) {
       if (!jwk.kid || (jwk.use && jwk.use !== "sig")) continue;
       if (Array.isArray(jwk.key_ops) && !jwk.key_ops.includes("verify")) continue;
-      if (jwk.alg && jwk.alg !== algorithm) continue;
-      const compatible =
-        (algorithm === "RS256" && jwk.kty === "RSA") ||
-        (algorithm === "ES256" && jwk.kty === "EC" && jwk.crv === "P-256") ||
-        (algorithm === "EdDSA" && jwk.kty === "OKP" && jwk.crv === "Ed25519");
-      if (!compatible) continue;
-      try {
-        const keyObj = createPublicKey({ key: jwk, format: "jwk" });
-        nextCache.set(jwk.kid, keyObj);
-      } catch {
-        // Ignore malformed/unsupported JWK entries.
+      const algs: string[] = [];
+      if (jwk.kty === "RSA") algs.push("RS256");
+      else if (jwk.kty === "EC" && jwk.crv === "P-256") algs.push("ES256");
+      else if (jwk.kty === "OKP" && jwk.crv === "Ed25519") algs.push("EdDSA");
+      for (const alg of algs) {
+        if (jwk.alg && jwk.alg !== alg) continue;
+        try {
+          const keyObj = createPublicKey({ key: jwk, format: "jwk" });
+          nextCache.set(`${jwk.kid}:${alg}`, keyObj);
+        } catch {
+          // Ignore malformed/unsupported JWK entries.
+        }
       }
     }
     this.jwksCache = nextCache;
     this.jwksFetchedAtMs = this.nowMs();
-    return this.jwksCache.get(kid) ?? null;
+    return this.jwksCache.get(cacheKey) ?? null;
   }
 
   async verifyIdToken(idToken: string, expectedNonce: string): Promise<VerifiedOidcPrincipal> {
@@ -322,7 +343,13 @@ export class OidcClient {
     if (!payload.sub || typeof payload.sub !== "string") {
       throw new HandrailError("UNAUTHENTICATED", "OIDC token missing sub claim");
     }
-    if (!payload.nonce || payload.nonce !== expectedNonce) {
+    const nonceOk =
+      typeof payload.nonce === "string" &&
+      timingSafeEqual(
+        createHash("sha256").update(payload.nonce, "utf8").digest(),
+        createHash("sha256").update(expectedNonce, "utf8").digest()
+      );
+    if (!nonceOk) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC nonce mismatch");
     }
     if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || nowMs >= payload.exp * 1000) {
@@ -363,9 +390,14 @@ export class OidcClient {
     const amrList = Array.isArray(payload.amr)
       ? payload.amr.filter((v): v is string => typeof v === "string").map((v) => v.toLowerCase())
       : [];
+    const isSyntheticDemoMfa =
+      payload[SYNTHETIC_DEMO_MFA_CLAIM] === true ||
+      payload.acr === SYNTHETIC_DEMO_MFA_ACR ||
+      amrList.includes("synthetic_demo_mfa");
     const hasMfaAmr = amrList.includes("mfa");
     const hasMfaAcr =
       typeof payload.acr === "string" &&
+      payload.acr !== SYNTHETIC_DEMO_MFA_ACR &&
       Boolean(this.config.allowedMfaAcrValues?.includes(payload.acr));
     const maxMfaAgeMs = (this.config.maxMfaAgeSeconds ?? 900) * 1000;
     const authTimeValid =
@@ -373,7 +405,9 @@ export class OidcClient {
       Number.isFinite(payload.auth_time) &&
       nowMs - payload.auth_time * 1000 <= maxMfaAgeMs &&
       payload.auth_time * 1000 <= nowMs + 60_000;
-    const mfaVerifiedViaIdp = (hasMfaAmr || hasMfaAcr) && authTimeValid;
+    // Synthetic demo MFA NEVER satisfies production IdP MFA verification (HR-D12-006).
+    const productionMode = process.env.NODE_ENV === "production";
+    const mfaVerifiedViaIdp = !(productionMode && isSyntheticDemoMfa) && (hasMfaAmr || hasMfaAcr) && authTimeValid;
 
     return {
       sub: payload.sub,
@@ -381,6 +415,7 @@ export class OidcClient {
       // Shadow pilot strictly grants read-only auditor role from OIDC federation.
       role: "auditor",
       mfaVerifiedViaIdp,
+      syntheticDemoMfa: isSyntheticDemoMfa,
       groups,
       email: typeof payload.email === "string" ? payload.email : undefined,
       emailVerified: payload.email_verified === true,

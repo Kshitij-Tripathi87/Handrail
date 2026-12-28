@@ -4,6 +4,7 @@ import { HandrailError } from "@handrail/contracts";
 
 const TOKEN_PREFIX = "hr_ag_";
 const DELEGATION_PREFIX = "hr_del_";
+const EDGE_PREFIX = "hr_edg_";
 
 export function hashToken(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
@@ -39,6 +40,31 @@ export function generateDelegationToken(keyId?: string): {
   };
 }
 
+export function generateEdgeToken(keyId?: string): {
+  token: string;
+  keyId: string;
+  tokenHash: string;
+} {
+  const kid = keyId ?? randomBytes(6).toString("hex");
+  const secret = randomBytes(32).toString("base64url");
+  const token = `${EDGE_PREFIX}${kid}_${secret}`;
+  return {
+    token,
+    keyId: kid,
+    tokenHash: hashToken(token),
+  };
+}
+
+export function parseEdgeToken(raw: string): { keyId: string; token: string } | null {
+  if (!raw.startsWith(EDGE_PREFIX)) return null;
+  const rest = raw.slice(EDGE_PREFIX.length);
+  const sep = rest.indexOf("_");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  const keyId = rest.slice(0, sep);
+  if (!/^[a-zA-Z0-9-]+$/.test(keyId)) return null;
+  return { keyId, token: raw };
+}
+
 export function parseAgentToken(raw: string): { keyId: string; token: string } | null {
   if (!raw.startsWith(TOKEN_PREFIX)) return null;
   const rest = raw.slice(TOKEN_PREFIX.length);
@@ -64,6 +90,12 @@ export function verifyTokenHash(raw: string, expectedHashHex: string): boolean {
   const expected = Buffer.from(expectedHashHex, "hex");
   if (actual.length === 0 || actual.length !== expected.length) return false;
   return timingSafeEqual(actual, expected);
+}
+
+export function timingSafeStringEqual(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
 }
 
 const INSECURE_DEFAULTS = new Set([
@@ -112,27 +144,50 @@ export function assertProductionSecretsSafe(env: NodeJS.ProcessEnv): void {
   }
 }
 
-export class SlidingWindowRateLimiter {
-  private readonly buckets = new Map<string, number[]>();
-
-  constructor(
-    private readonly maxRequests: number,
-    private readonly windowMs: number
-  ) {}
-
-  consume(key: string, nowMs: number): void {
-    const cutoff = nowMs - this.windowMs;
-    const prev = (this.buckets.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (prev.length >= this.maxRequests) {
-      throw new HandrailError("RATE_LIMITED", "Rate limit exceeded; retry with backoff using the same Idempotency-Key");
-    }
-    prev.push(nowMs);
-    this.buckets.set(key, prev);
-  }
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+    (a === 169 && b === 254) || // Link-local / cloud metadata
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) || // Benchmarking
+    a >= 224 // Multicast / reserved
+  );
 }
 
-const PRIVATE_IP_RE =
-  /^(127\.|10\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|localhost$|::1$|fe80:|fc|fd)/i;
+export function isBlockedSsrfHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal") || host.endsWith(".local")) {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    return isPrivateIpv4(host);
+  }
+  // IPv6 loopback, unspecified, unique-local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), NAT64 (64:ff9b::/96)
+  if (host === "::" || host === "::1" || host === "0:0:0:0:0:0:0:0" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (/^(fc|fd|fe[89ab]|ff)/i.test(host) || host.startsWith("64:ff9b:")) {
+    return true;
+  }
+  // IPv4-mapped IPv6 (both dotted ::ffff:127.0.0.1 and WHATWG hex ::ffff:7f00:1 / ::ffff:a9fe:a9fe)
+  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
+  if (mappedDotted) return isPrivateIpv4(mappedDotted[1]);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = Number.parseInt(mappedHex[1], 16);
+    const lo = Number.parseInt(mappedHex[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+  return false;
+}
 
 export function validateWebhookUrl(rawUrl: string, allowLoopback = false): URL {
   let parsed: URL;
@@ -142,12 +197,16 @@ export function validateWebhookUrl(rawUrl: string, allowLoopback = false): URL {
     throw new HandrailError("INVALID_REQUEST", "Invalid webhook URL");
   }
 
+  if (parsed.username || parsed.password) {
+    throw new HandrailError("INVALID_REQUEST", "Webhook URL must not embed credentials");
+  }
+
   if (parsed.protocol !== "https:" && !(allowLoopback && parsed.protocol === "http:")) {
     throw new HandrailError("INVALID_REQUEST", "Webhook destination must use HTTPS");
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (!allowLoopback && PRIVATE_IP_RE.test(host)) {
+  if (!allowLoopback && isBlockedSsrfHost(host)) {
     throw new HandrailError("FORBIDDEN", `Webhook destination host '${host}' is blocked by SSRF policy`);
   }
   return parsed;

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { HandrailTelemetry } from "@handrail/observability";
 import {
@@ -37,6 +38,29 @@ async function main() {
     store,
     telemetry,
     sweepIntervalMs: Number(process.env.HANDRAIL_WORKER_SWEEP_INTERVAL_MS ?? 5_000),
+    evidenceVerifyIntervalMs: Number(process.env.HANDRAIL_WORKER_EVIDENCE_INTERVAL_MS ?? 60_000),
+    keepProcessAlive: true,
+    onError: (err) => {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          service: "handrail-workers",
+          event: "worker_tick_error",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    },
+    onEvidenceTamper: (brokenAggregates) => {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          service: "handrail-workers",
+          event: "evidence_chain_tamper_detected",
+          severity: "CRITICAL",
+          broken_aggregates: brokenAggregates,
+        })
+      );
+    },
   });
 
   const shutdown = async () => {
@@ -50,7 +74,7 @@ async function main() {
   runtime.start();
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

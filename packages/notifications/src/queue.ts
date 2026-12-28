@@ -43,7 +43,9 @@ export class EncryptedNotificationQueue {
   private readonly maxAttempts: number;
   private readonly now: () => Date;
 
-  constructor(options: NotificationQueueOptions) {
+  private readonly maxEnvelopes: number;
+
+  constructor(options: NotificationQueueOptions & { maxEnvelopes?: number }) {
     if (options.encryptionKey.length !== 32) {
       throw new Error("Notification encryptionKey must be 32 bytes (AES-256-GCM)");
     }
@@ -51,7 +53,18 @@ export class EncryptedNotificationQueue {
     this.encryptionKey = Buffer.from(options.encryptionKey);
     this.defaultTtlMs = options.defaultTtlMs ?? 15 * 60 * 1000;
     this.maxAttempts = options.maxAttempts ?? 3;
+    this.maxEnvelopes = Math.max(10, options.maxEnvelopes ?? 10_000);
     this.now = options.now ?? (() => new Date());
+  }
+
+  private pruneCompletedIfNeeded(): void {
+    if (this.envelopes.size <= this.maxEnvelopes) return;
+    for (const [id, env] of this.envelopes.entries()) {
+      if (this.envelopes.size <= this.maxEnvelopes) break;
+      if (env.status !== "pending") {
+        this.envelopes.delete(id);
+      }
+    }
   }
 
   private aad(id: string, tenantId: string, idempotencyKey: string): Buffer {
@@ -92,6 +105,7 @@ export class EncryptedNotificationQueue {
       lastError: null,
     };
     this.envelopes.set(id, envelope);
+    this.pruneCompletedIfNeeded();
     return { ...envelope };
   }
 
@@ -151,6 +165,7 @@ export class EncryptedNotificationQueue {
       }
     }
 
+    this.pruneCompletedIfNeeded();
     return { delivered, expiredCount, failedCount };
   }
 }

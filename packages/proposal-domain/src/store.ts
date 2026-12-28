@@ -30,6 +30,46 @@ export interface EnvironmentRow {
   updated_at: string;
 }
 
+export interface EdgeGatewayRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  edge_name: string;
+  bundle_version: number;
+  last_heartbeat_at: string | null;
+  status: string;
+}
+
+export interface EdgeCredentialRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  edge_id: string;
+  edge_name: string;
+  key_id: string;
+  token_hash: string;
+  shadow_only: boolean;
+  expires_at: string;
+  revoked_at: string | null;
+  created_by_user_id: string | null;
+  created_at: string;
+}
+
+export interface DurableUsageEventInput {
+  id: string;
+  tenant_id: string;
+  idempotency_key: string;
+  event_type: string;
+  kind?: "usage" | "adjustment";
+  quantity: number;
+  unit: string;
+  event_time: string;
+  recorded_at: string;
+  source: string;
+  dimensions: Record<string, string | number | boolean>;
+  adjustment_reason?: string | null;
+}
+
 export interface UserRow {
   id: string;
   tenant_id: string;
@@ -479,6 +519,34 @@ export interface ControlPlaneStore {
 
   getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null>;
   getEnvironmentById(tenantId: string, environmentId: string): Promise<EnvironmentRow | null>;
+  listEnvironments?(tenantId: string): Promise<EnvironmentRow[]>;
+  createEnvironmentAtomic?(params: {
+    environment: EnvironmentRow;
+    initialPolicy?: PolicyVersionRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EnvironmentRow>;
+  listEdgeGateways?(tenantId: string): Promise<EdgeGatewayRow[]>;
+  enrollEdgeCredentialAtomic?(params: {
+    credential: EdgeCredentialRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow>;
+  findEdgeCredentialByKeyId?(keyId: string): Promise<EdgeCredentialRow | null>;
+  listEdgeCredentials?(tenantId: string): Promise<EdgeCredentialRow[]>;
+  revokeEdgeCredentialAtomic?(params: {
+    tenantId: string;
+    credentialId: string;
+    actorId: string;
+    actorRole: string;
+    reason: string;
+    nowIso: string;
+  }): Promise<EdgeCredentialRow | null>;
+  recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
+  summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
+  countActiveHumanSeats?(tenantId: string): Promise<number | null>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;
@@ -505,6 +573,26 @@ export interface ControlPlaneStore {
   listIdentityOrganizations?(identityId: string, nowIso?: string): Promise<IdentityOrganizationSummary[]>;
 
   // Organization lifecycle, invitations, members & role administration (Master Plan §§4-6)
+  provisionOrganizationAtomic?(params: {
+    organizationId: string;
+    tenantId: string;
+    name: string;
+    region: string;
+    retentionDays: number;
+    idpIssuer: string | null;
+    creatorIdentityId?: string | null;
+    creatorSubject: string;
+    creatorUserId: string;
+    creatorMfaVerified: boolean;
+    defaultEnv: EnvironmentRow;
+    defaultAction: ActionDefinitionRow;
+    defaultPolicy: PolicyVersionRow;
+    nowIso: string;
+  }): Promise<{
+    profile: OrganizationProfileRow;
+    membership: IdentityOrganizationSummary;
+    environment: EnvironmentRow;
+  }>;
   getOrganizationProfile?(tenantId: string): Promise<OrganizationProfileRow | null>;
   updateOrganizationProfile?(params: {
     tenantId: string;
@@ -614,6 +702,12 @@ export interface ControlPlaneStore {
   findAgentByKeyId(keyId: string): Promise<AgentClientRow | null>;
   getAgentById(tenantId: string, agentId: string): Promise<AgentClientRow | null>;
   listAgents(tenantId: string): Promise<AgentClientRow[]>;
+  registerAgentClientAtomic?(params: {
+    agent: AgentClientRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AgentClientRow>;
   revokeAgent(tenantId: string, agentId: string, revokedAtIso: string): Promise<boolean>;
 
   listActionDefinitions(tenantId: string): Promise<ActionDefinitionRow[]>;
@@ -641,6 +735,9 @@ export interface ControlPlaneStore {
   listProposals(tenantId: string, statusFilter?: ProposalState): Promise<ChangeProposalRow[]>;
   getSnapshot(tenantId: string, proposalId: string): Promise<ProposalSnapshotRow | null>;
   getLatestApproval(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow | null>;
+  listExecutionRecords?(tenantId: string, proposalId: string): Promise<ExecutionRecordRow[]>;
+  listExecutionAttempts?(tenantId: string, proposalId: string): Promise<ExecutionAttemptRow[]>;
+  listCompensationRecords?(tenantId: string, proposalId: string): Promise<CompensationRecordRow[]>;
 
   transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean>;
 
@@ -674,6 +771,7 @@ export interface ControlPlaneStore {
     tenantId: string;
     environmentId: string;
     edgeId?: string;
+    shadowOnly?: boolean;
     leaseId: string;
     leaseToken?: string;
     leaseExpiresAtIso: string;

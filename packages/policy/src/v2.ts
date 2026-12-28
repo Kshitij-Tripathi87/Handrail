@@ -103,6 +103,18 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
     };
   }
 
+  if (input.policy.environment !== input.environment) {
+    return {
+      decision: "DENY",
+      reason: `Policy environment '${input.policy.environment}' does not match target environment '${input.environment}'`,
+      ruleId: "policy_environment_mismatch",
+      terminalReason: "policy_denied",
+      errorCode: "POLICY_DENY",
+      policyVersion: input.policy.version,
+      policyDigest: input.policyDigest,
+    };
+  }
+
   if (!input.actionDef.enabled || !input.actionDef.limits.allowed_environments.includes(input.environment)) {
     return {
       decision: "DENY",
@@ -140,6 +152,18 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
     };
   }
 
+  if (rule.allowed_environments && !rule.allowed_environments.includes(input.environment)) {
+    return {
+      decision: "DENY",
+      reason: `Policy rule for '${input.actionDef.action}' does not permit environment '${input.environment}'`,
+      ruleId: "rule_environment_not_allowed",
+      terminalReason: "policy_denied",
+      errorCode: "POLICY_DENY",
+      policyVersion: input.policy.version,
+      policyDigest: input.policyDigest,
+    };
+  }
+
   const effectiveMaxRows = Math.min(
     input.actionDef.limits.max_rows,
     rule.max_rows_override ?? input.actionDef.limits.max_rows
@@ -161,6 +185,18 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
       decision: "DENY",
       reason: `Policy explicitly denies '${input.actionDef.action}'`,
       ruleId: `deny.${input.actionDef.action}`,
+      terminalReason: "policy_denied",
+      errorCode: "POLICY_DENY",
+      policyVersion: input.policy.version,
+      policyDigest: input.policyDigest,
+    };
+  }
+
+  if (input.beforeRows.length === 0) {
+    return {
+      decision: "DENY",
+      reason: "Preview matched rows but supplied no before-state snapshot",
+      ruleId: "missing_before_state",
       terminalReason: "policy_denied",
       errorCode: "POLICY_DENY",
       policyVersion: input.policy.version,

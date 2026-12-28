@@ -274,7 +274,7 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 SECURITY DEFINER
-SET search_path = public, pg_catalog
+SET search_path = pg_catalog, public
 AS $$
   SELECT a.id, a.tenant_id, a.environment_id, a.client_id, a.key_id, a.token_hash,
          a.audience, a.scopes_json, a.expires_at, a.revoked_at, a.created_at
@@ -305,7 +305,7 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 SECURITY DEFINER
-SET search_path = public, pg_catalog
+SET search_path = pg_catalog, public
 AS $$
   SELECT d.id, d.tenant_id, d.environment_id, d.root_agent_id, d.parent_delegation_id,
          d.delegate_name, d.key_id, d.token_hash, d.depth, d.max_depth,
@@ -320,7 +320,7 @@ CREATE OR REPLACE FUNCTION handrail_list_active_tenant_ids()
 RETURNS TABLE (id uuid)
 LANGUAGE sql
 SECURITY DEFINER
-SET search_path = public, pg_catalog
+SET search_path = pg_catalog, public
 AS $$
   SELECT t.id FROM public.tenants t WHERE t.status = 'active';
 $$;
