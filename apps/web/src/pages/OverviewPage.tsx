@@ -33,7 +33,10 @@ export function OverviewPage({
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
   const [health, setHealth] = useState<string>("checking");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [hasEdgeInventory, setHasEdgeInventory] = useState(false);
+  const [edgeInventoryError, setEdgeInventoryError] = useState(false);
   const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
@@ -45,18 +48,34 @@ export function OverviewPage({
       .then((h) => setHealth(h.status))
       .catch(() => setHealth("unreachable"));
 
-    if (!session) return;
+    if (!session) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setErr(null);
     try {
+      const edgeRequest = consoleApi.listEdges().then(
+        (value) => ({ ok: true as const, value }),
+        () => ({ ok: false as const })
+      );
       const [pRes, eRes, edgeRes] = await Promise.all([
         consoleApi.listProposals(),
         consoleApi.listEnvironments(),
-        consoleApi.listEdges().catch(() => ({ gateways: [], credentials: [] as EdgeCredentialInfo[] })),
+        edgeRequest,
       ]);
       setProposals(Array.isArray(pRes?.proposals) ? pRes.proposals : []);
       setEnvs(Array.isArray(eRes?.environments) ? eRes.environments : []);
-      setEdgeCreds(Array.isArray(edgeRes?.credentials) ? edgeRes.credentials : []);
+      if (edgeRes.ok) {
+        setEdgeCreds(Array.isArray(edgeRes.value?.credentials) ? edgeRes.value.credentials : []);
+        setHasEdgeInventory(true);
+        setEdgeInventoryError(false);
+      } else {
+        // Keep the last known Edge inventory, but never present it as freshly checked.
+        setEdgeInventoryError(true);
+      }
       setLastRefreshed(new Date().toISOString());
+      setHasLoaded(true);
       setErr(null);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "Failed to load Control Plane data");
@@ -106,6 +125,8 @@ export function OverviewPage({
   const count = (st: ProposalState) => proposals.filter((p) => p.status === st).length;
   const shadowCount = proposals.filter((p) => p.mode === "shadow").length;
   const reconCount = proposals.filter((p) => p.reconciliation_required).length;
+  const metricValue = (value: number) =>
+    !session ? "--" : hasLoaded ? value : loading ? "…" : "—";
 
   return (
     <div className="space-y-5">
@@ -141,9 +162,17 @@ export function OverviewPage({
 
       {session && <ActivationChecklist session={session} />}
 
+      {session && !hasLoaded && loading && (
+        <div role="status" className="rounded border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
+          Loading overview data…
+        </div>
+      )}
+
       {err && (
         <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+          <strong>{hasLoaded ? "Refresh failed. Showing the last successfully loaded snapshot." : "Overview data is unavailable."}</strong>{" "}
           {err}
+          {hasLoaded ? " Refresh the page to retry." : " Refresh to retry."}
         </div>
       )}
       {demoNotice && (
@@ -243,35 +272,47 @@ export function OverviewPage({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <Link to="/actions" className="rounded-lg border border-[#dce3ec] bg-white p-4 hover:border-sky-300 transition-colors">
           <div className="text-xs font-medium text-slate-500">Shadow Evaluated (No Write)</div>
-          <div className="mt-1 text-2xl font-semibold text-sky-800 tabular-nums">{session ? shadowCount : "--"}</div>
+          <div className="mt-1 text-2xl font-semibold text-sky-800 tabular-nums">{metricValue(shadowCount)}</div>
         </Link>
         <Link to="/approvals" className="rounded-lg border border-[#dce3ec] bg-white p-4 hover:border-amber-300 transition-colors">
           <div className="text-xs font-medium text-slate-500">Pending Review</div>
           <div className="mt-1 text-2xl font-semibold text-amber-700 tabular-nums">
-            {session ? count("PENDING_REVIEW") : "--"}
+            {metricValue(count("PENDING_REVIEW"))}
           </div>
         </Link>
         <Link to="/actions" className="rounded-lg border border-[#dce3ec] bg-white p-4 hover:border-emerald-300 transition-colors">
           <div className="text-xs font-medium text-slate-500">Applied Changes</div>
           <div className="mt-1 text-2xl font-semibold text-emerald-700 tabular-nums">
-            {session ? count("APPLIED") : "--"}
+            {metricValue(count("APPLIED"))}
           </div>
         </Link>
         <Link to="/actions" className="rounded-lg border border-[#dce3ec] bg-white p-4 hover:border-indigo-300 transition-colors">
           <div className="text-xs font-medium text-slate-500">Needs Reconciliation</div>
           <div className="mt-1 text-2xl font-semibold text-indigo-700 tabular-nums">
-            {session ? reconCount : "--"}
+            {metricValue(reconCount)}
           </div>
         </Link>
         <Link to="/actions" className="rounded-lg border border-[#dce3ec] bg-white p-4 hover:border-rose-300 transition-colors">
           <div className="text-xs font-medium text-slate-500">Stale / Undo Blocked</div>
           <div className="mt-1 text-2xl font-semibold text-rose-700 tabular-nums">
-            {session ? count("STALE") + count("UNDO_BLOCKED") : "--"}
+            {metricValue(count("STALE") + count("UNDO_BLOCKED"))}
           </div>
         </Link>
       </div>
 
-      {session && envs.length > 0 && (
+      {session && hasLoaded && envs.length === 0 && (
+        <section className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-2">
+          <h2 className="text-sm font-semibold text-slate-900">Protected Environments &amp; Edge Posture</h2>
+          <p className="text-xs text-slate-600">
+            No protected environments are configured for this organization yet. Create a shadow-only environment in Systems to begin safely.
+          </p>
+          <Link to="/systems" className="text-xs font-medium text-[#0b5cad] hover:underline">
+            Open Systems
+          </Link>
+        </section>
+      )}
+
+      {session && hasLoaded && envs.length > 0 && (
         <section className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">Protected Environments &amp; Edge Posture</h2>
@@ -279,6 +320,13 @@ export function OverviewPage({
               Manage systems
             </Link>
           </div>
+          {edgeInventoryError && (
+            <div role="status" className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+              {hasEdgeInventory
+                ? "Edge inventory refresh failed. Showing the last successfully loaded Edge snapshot."
+                : "Edge inventory is unavailable. Edge health is unknown until it can be loaded."} Refresh to retry.
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {envs.map((env) => {
               const envEdges = env.edges ?? [];
@@ -318,8 +366,10 @@ export function OverviewPage({
                     </div>
                   </div>
                   <div className="text-xs text-slate-600 tabular-nums">
-                    Policy v{env.active_policy_version ?? "--"} · Recent-heartbeat Edges: {healthyCount} /{" "}
-                    {envEdges.length} registered
+                    Policy v{env.active_policy_version ?? "--"} ·{" "}
+                    {hasEdgeInventory
+                      ? <>Recent-heartbeat Edges: {healthyCount} / {envEdges.length} registered</>
+                      : "Edge inventory unavailable"}
                   </div>
                   <div className="text-[11px] text-slate-500">
                     {env.write_enabled
@@ -341,7 +391,11 @@ export function OverviewPage({
               Open full ledger
             </Link>
           </div>
-          {proposals.length === 0 ? (
+          {!hasLoaded ? (
+            <div role={loading ? "status" : "alert"} className="rounded border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+              {loading ? "Loading recent agent proposals…" : "Proposal activity could not be loaded. Refresh to retry."}
+            </div>
+          ) : proposals.length === 0 ? (
             <div className="rounded border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
               No proposals received yet. Follow the setup checklist above to enroll your Edge, register an agent, and
               submit your first shadow proposal.
