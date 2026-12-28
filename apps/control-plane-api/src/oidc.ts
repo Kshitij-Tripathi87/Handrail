@@ -84,7 +84,58 @@ export interface VerifiedOidcPrincipal {
   mfaVerifiedAtMs?: number;
 }
 
-export function createPkceTransaction(nowMs = Date.now(), ttlMs = 10 * 60 * 1000): OidcPkceTransaction {
+const MAX_PKCE_TRANSACTION_TTL_MS = 10 * 60 * 1000;
+const PKCE_NONCE_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+const PKCE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
+const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Validate the shape and cryptographic relationship of the signed browser transaction.
+ * A valid cookie signature alone is not enough: stale deployments, old cookie formats,
+ * and malformed-but-signed payloads must fail closed before token exchange.
+ */
+export function isValidOidcPkceTransaction(
+  value: unknown,
+  nowMs = Date.now()
+): value is OidcPkceTransaction {
+  if (!value || typeof value !== "object" || !Number.isSafeInteger(nowMs)) return false;
+  const tx = value as Partial<OidcPkceTransaction>;
+  if (
+    typeof tx.state !== "string" ||
+    !PKCE_NONCE_PATTERN.test(tx.state) ||
+    typeof tx.nonce !== "string" ||
+    !PKCE_NONCE_PATTERN.test(tx.nonce) ||
+    typeof tx.codeVerifier !== "string" ||
+    !PKCE_VERIFIER_PATTERN.test(tx.codeVerifier) ||
+    typeof tx.codeChallenge !== "string" ||
+    !PKCE_CHALLENGE_PATTERN.test(tx.codeChallenge) ||
+    !Number.isSafeInteger(tx.issuedAtMs) ||
+    !Number.isSafeInteger(tx.expiresAtMs)
+  ) {
+    return false;
+  }
+
+  const issuedAtMs = tx.issuedAtMs as number;
+  const expiresAtMs = tx.expiresAtMs as number;
+  if (
+    issuedAtMs > nowMs + 60_000 ||
+    expiresAtMs <= nowMs ||
+    expiresAtMs <= issuedAtMs ||
+    expiresAtMs - issuedAtMs > MAX_PKCE_TRANSACTION_TTL_MS
+  ) {
+    return false;
+  }
+
+  const expectedChallenge = createHash("sha256")
+    .update(tx.codeVerifier, "ascii")
+    .digest("base64url");
+  return expectedChallenge === tx.codeChallenge;
+}
+
+export function createPkceTransaction(nowMs = Date.now(), ttlMs = MAX_PKCE_TRANSACTION_TTL_MS): OidcPkceTransaction {
+  if (!Number.isSafeInteger(nowMs) || !Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > MAX_PKCE_TRANSACTION_TTL_MS) {
+    throw new Error("OIDC PKCE transaction clock and TTL must be safe integers within the 10-minute limit");
+  }
   const codeVerifier = randomBytes(32).toString("base64url");
   const codeChallenge = createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
   return {
