@@ -9,11 +9,20 @@ describe("@handrail/web Review Console", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders the top bar, all 10 production customer routes, hides demo-only Evaluations, and shows mobile nav toggle", async () => {
+  it("shows a dedicated signed-out entry point and hides protected console navigation", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url === "/health") {
-        return new Response(JSON.stringify({ status: "ok", plane: "control-plane" }), { status: 200 });
+      if (url === "/auth/config") {
+        return new Response(
+          JSON.stringify({
+            oidc_enabled: true,
+            local_login_enabled: false,
+            production_mode: true,
+            production_approvals_enabled: false,
+            organization_membership_roles_enabled: false,
+          }),
+          { status: 200 }
+        );
       }
       return new Response(JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "No session" } }), {
         status: 401,
@@ -21,34 +30,104 @@ describe("@handrail/web Review Console", () => {
     });
 
     render(<App initialEntries={["/"]} />);
-    expect(screen.getByText("Handrail")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
-    for (const nav of [
-      "Overview",
-      "Approvals",
-      "Actions",
-      "Policies",
-      "Evidence",
-      "Systems",
-      "Agents",
-      "Organization",
-      "Usage & Billing",
-      "Settings",
-    ]) {
-      expect(screen.getByRole("link", { name: nav })).toBeTruthy();
-    }
-    expect(screen.queryByRole("link", { name: "Evaluations" })).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Sign in to Handrail" })).toBeTruthy();
+    });
+    await waitFor(() => expect(screen.getByRole("link", { name: /Continue with Single Sign-On/i })).toBeTruthy());
+    expect(screen.queryByRole("link", { name: "Overview" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
+    expect(screen.queryByLabelText("Organisation / tenant ID")).toBeNull();
+    expect(screen.getByText(/Gate G7 is disabled/i)).toBeTruthy();
+  });
 
-    const menuToggle = screen.getByRole("button", { name: "Toggle navigation menu" });
-    expect(menuToggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(menuToggle);
-    expect(menuToggle.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(menuToggle.getAttribute("aria-expanded")).toBe("false");
+  it("logs in a synthetic demo persona with CSRF and opens the authenticated operator console", async () => {
+    let loggedIn = false;
+    let loginCsrfHeader: string | null = null;
+    const demoPersona = {
+      label: "Maya Lin",
+      role: "org_owner, reviewer",
+      tenant_id: "t1",
+      username: "maya.lin@northstar.demo",
+      password: "demo-password",
+      description: "Synthetic owner persona.",
+    };
+    const session = {
+      authenticated: true,
+      id: "u1",
+      tenant_id: "t1",
+      role: "org_owner",
+      roles: ["org_owner", "reviewer"],
+      mfa_verified: true,
+      synthetic_demo_mfa: false,
+      auth_method: "local_dev",
+      subject: demoPersona.username,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/auth/me") {
+        return loggedIn
+          ? new Response(JSON.stringify(session), { status: 200 })
+          : new Response(JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "No session" } }), { status: 401 });
+      }
+      if (url === "/auth/identity") {
+        return new Response(JSON.stringify({ error: { code: "UNAUTHENTICATED", message: "No identity" } }), { status: 401 });
+      }
+      if (url === "/auth/config") {
+        return new Response(JSON.stringify({
+          oidc_enabled: false,
+          local_login_enabled: true,
+          production_mode: false,
+          production_approvals_enabled: false,
+          organization_membership_roles_enabled: false,
+        }), { status: 200 });
+      }
+      if (url === "/demo/status") {
+        return new Response(JSON.stringify({
+          enabled: true,
+          organization_name: "Northstar FinOps",
+          personas: [demoPersona],
+          target_customers: [],
+        }), { status: 200 });
+      }
+      if (url === "/auth/csrf") {
+        return new Response(JSON.stringify({ csrfToken: "anonymous-csrf-token" }), { status: 200 });
+      }
+      if (url === "/auth/login" && method === "POST") {
+        loginCsrfHeader = new Headers(init?.headers).get("x-csrf-token");
+        loggedIn = true;
+        return new Response(JSON.stringify(session), { status: 200 });
+      }
+      if (url === "/v1/identity/organizations") {
+        return new Response(JSON.stringify({ identity_id: null, active_tenant_id: "t1", organizations: [] }), { status: 200 });
+      }
+      if (url === "/health") {
+        return new Response(JSON.stringify({ status: "ok", plane: "control-plane" }), { status: 200 });
+      }
+      if (url === "/v1/change-proposals") {
+        return new Response(JSON.stringify({ proposals: [] }), { status: 200 });
+      }
+      if (url === "/v1/environments") {
+        return new Response(JSON.stringify({ environments: [] }), { status: 200 });
+      }
+      if (url === "/v1/edges") {
+        return new Response(JSON.stringify({ gateways: [], credentials: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(<App initialEntries={["/"]} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Maya Lin/i })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Maya Lin/i }));
 
     await waitFor(() => {
-      expect(screen.getByText(/Sign in required:/i)).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
     });
+    expect(loginCsrfHeader).toBe("anonymous-csrf-token");
+    expect(screen.getByText(/maya\.lin@northstar\.demo \(org_owner\)/)).toBeTruthy();
   });
 
   it("loads live PENDING_REVIEW proposal diff and completes CSRF-protected human approval modal", async () => {

@@ -1,9 +1,16 @@
 import type { FastifyInstance } from "fastify";
 import bcrypt from "bcryptjs";
+import { z } from "zod";
 import { HandrailError, HUMAN_ROLE_PRIORITY, type RbacRole } from "@handrail/contracts";
 import { timingSafeStringEqual } from "@handrail/proposal-domain";
-import { createPkceTransaction, type OidcPkceTransaction } from "../oidc.js";
-import type { ControlPlaneRouteContext, HumanSession } from "./context.js";
+import { createPkceTransaction, isValidOidcPkceTransaction } from "../oidc.js";
+import { humanSessionCookieOptions, type ControlPlaneRouteContext, type HumanSession } from "./context.js";
+
+const LocalLoginRequestSchema = z.object({
+  tenant_id: z.string().uuid(),
+  username: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(1024),
+}).strict();
 
 export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
   const { opts, telemetry, oidcClient, clockNow, requireFederatedIdentity, requireHuman, csrfUserInfo } = ctx;
@@ -51,17 +58,22 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
-    const q = req.query as { code?: string; state?: string; error?: string; error_description?: string };
+    const q = req.query as { code?: unknown; state?: unknown; error?: unknown };
+    const rawTx = req.cookies?.["handrail_oidc_tx"];
     reply.clearCookie("handrail_oidc_tx", { path: "/auth/oidc" });
 
     if (q.error) {
-      throw new HandrailError("UNAUTHENTICATED", `OIDC provider error: ${q.error}`);
+      // Do not reflect provider-controlled error strings into the console response.
+      throw new HandrailError("UNAUTHENTICATED", "Sign-in was cancelled or rejected by the identity provider");
     }
-    if (!q.code || !q.state) {
-      throw new HandrailError("INVALID_REQUEST", "OIDC callback requires code and state parameters");
+    if (
+      typeof q.code !== "string" ||
+      q.code.length < 1 ||
+      q.code.length > 4096 ||
+      typeof q.state !== "string"
+    ) {
+      throw new HandrailError("INVALID_REQUEST", "OIDC callback requires a valid authorization code and state");
     }
-
-    const rawTx = req.cookies?.["handrail_oidc_tx"];
     if (!rawTx) {
       throw new HandrailError("UNAUTHENTICATED", "Missing OIDC PKCE transaction cookie");
     }
@@ -70,14 +82,17 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       throw new HandrailError("UNAUTHENTICATED", "Invalid OIDC PKCE transaction signature");
     }
 
-    let tx: OidcPkceTransaction;
+    let parsedTx: unknown;
     try {
-      tx = JSON.parse(unsignedTx.value) as OidcPkceTransaction;
+      parsedTx = JSON.parse(unsignedTx.value) as unknown;
     } catch {
       throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
     }
-
-    if (clockNow() >= tx.expiresAtMs || !timingSafeStringEqual(tx.state, q.state)) {
+    if (!isValidOidcPkceTransaction(parsedTx, clockNow())) {
+      throw new HandrailError("UNAUTHENTICATED", "OIDC PKCE transaction is malformed or expired");
+    }
+    const tx = parsedTx;
+    if (!timingSafeStringEqual(tx.state, q.state)) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
@@ -171,14 +186,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       issuedAtMs,
       expiresAtMs: issuedAtMs + 30 * 60 * 1000,
     };
-    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), {
-      path: "/",
-      httpOnly: true,
-      signed: true,
-      sameSite: "lax",
-      maxAge: 30 * 60,
-      secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-    });
+    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("lax"));
 
     if (req.headers.accept?.includes("application/json")) {
       return {
@@ -235,14 +243,15 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     return { csrfToken: token };
   });
 
-  app.post("/auth/login", async (req, reply) => {
+  app.post("/auth/login", { preHandler: app.csrfProtection }, async (req, reply) => {
     if (process.env.NODE_ENV === "production") {
       throw new HandrailError("POLICY_UNAVAILABLE", "Local password login is disabled in production; configure a verified identity provider");
     }
-    const body = req.body as { tenant_id?: string; username?: string; password?: string };
-    if (!body?.tenant_id || !body?.username || !body?.password) {
-      throw new HandrailError("INVALID_REQUEST", "tenant_id, username, and password are required");
+    const parsed = LocalLoginRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid local login request");
     }
+    const body = parsed.data;
     const user = await opts.store.getUserBySubject(body.tenant_id, body.username);
     if (!user || user.status !== "active" || !user.password_hash) {
       throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
@@ -252,12 +261,16 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
     }
 
-    const issuedAtMs = Date.now();
+    const issuedAtMs = clockNow();
     let linkedIdentityId: string | undefined;
     let linkedIssuer: string | undefined;
     let linkedVerifiedEmail: string | undefined;
+    let resolvedRoles: RbacRole[] = [user.role as RbacRole];
     if (opts.store.getMemberById) {
       const member = await opts.store.getMemberById(user.tenant_id, user.id, new Date(issuedAtMs).toISOString());
+      if (member?.roles.length) {
+        resolvedRoles = member.roles as RbacRole[];
+      }
       if (member?.identity_id) {
         linkedIdentityId = member.identity_id;
         linkedIssuer = opts.oidc?.issuer ?? "https://demo-idp.handrail.local";
@@ -266,34 +279,36 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         }
       }
     }
+    const primaryRole = HUMAN_ROLE_PRIORITY.find((role) => resolvedRoles.includes(role)) ?? (user.role as RbacRole);
     const sessionPayload: HumanSession = {
       userId: user.id,
       tenantId: user.tenant_id,
       identityId: linkedIdentityId,
       issuer: linkedIssuer,
       verifiedEmail: linkedVerifiedEmail,
-      role: user.role as RbacRole,
+      role: primaryRole,
+      roles: resolvedRoles,
       mfaVerified: user.mfa_verified,
-      mfaVerifiedViaIdp: user.mfa_verified,
-      mfaVerifiedAtMs: user.mfa_verified ? issuedAtMs : undefined,
+      // A local development password record is not proof of an IdP MFA ceremony.
+      // Keep that assurance channel explicitly false; production write/admin checks
+      // accept only a fresh, cryptographically verified OIDC MFA claim.
+      mfaVerifiedViaIdp: false,
+      mfaVerifiedAtMs: undefined,
       authMethod: "local_dev",
       subject: user.external_subject,
       issuedAtMs,
       expiresAtMs: issuedAtMs + 30 * 60 * 1000,
     };
-    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), {
-      path: "/",
-      httpOnly: true,
-      signed: true,
-      sameSite: "strict",
-      maxAge: 30 * 60,
-      secure: process.env.HANDRAIL_COOKIE_SECURE === "true",
-    });
+    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("strict"));
     return {
+      authenticated: true,
       id: user.id,
       tenant_id: user.tenant_id,
-      role: user.role,
+      role: primaryRole,
+      roles: resolvedRoles,
       mfa_verified: user.mfa_verified,
+      synthetic_demo_mfa: false,
+      auth_method: "local_dev",
       subject: user.external_subject,
     };
   });

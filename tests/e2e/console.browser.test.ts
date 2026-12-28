@@ -251,8 +251,8 @@ describe("real Chromium shadow observer console", () => {
       const authConfig = await authConfigResponse;
       expect(authConfig.status()).toBe(200);
       expect((await authConfig.json()).oidc_enabled).toBe(true);
-      await page.getByRole("heading", { name: "Operator Settings" }).waitFor({ state: "visible" });
-      const oidcLink = page.getByRole("link", { name: /Sign In with OIDC/i });
+      await page.getByRole("heading", { name: "Sign in to Handrail" }).waitFor({ state: "visible" });
+      const oidcLink = page.getByRole("link", { name: /Continue with Single Sign-On/i });
       await oidcLink.waitFor({ state: "visible" });
       await oidcLink.focus();
       await page.keyboard.press("Enter");
@@ -465,7 +465,8 @@ describe("real Chromium shadow observer console", () => {
       // 1. OIDC PKCE first login with 0 existing orgs -> lands directly on OnboardingGate
       await page.clock.setFixedTime(harness.clock.nowDate());
       await page.goto(`${baseUrl}/settings`);
-      await page.getByRole("link", { name: /Sign In with OIDC/i }).click();
+      await page.getByRole("heading", { name: "Sign in to Handrail" }).waitFor({ state: "visible" });
+      await page.getByRole("link", { name: /Continue with Single Sign-On/i }).click();
       await page.getByRole("link", { name: "Continue as founder" }).click();
 
       await page.getByText(/Welcome to Handrail/i).waitFor({ state: "visible", timeout: 15_000 });

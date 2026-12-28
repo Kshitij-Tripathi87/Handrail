@@ -380,10 +380,16 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
         organization_membership_roles_enabled: false,
       });
 
-      // Local password login remains blocked in production
+      // Local password login remains blocked in production. The request includes
+      // a valid browser CSRF token so the assertion exercises the production auth policy.
+      const anonymousCsrf = await prodApp.inject({ method: "GET", url: "/auth/csrf" });
       const localLogin = await prodApp.inject({
         method: "POST",
         url: "/auth/login",
+        headers: {
+          cookie: extractCookieHeader(anonymousCsrf.headers["set-cookie"]),
+          "x-csrf-token": (anonymousCsrf.json() as { csrfToken: string }).csrfToken,
+        },
         payload: { tenant_id: h.tenantAId, username: "reviewer", password: "correct-horse-battery" },
       });
       expect(localLogin.statusCode).toBe(503);

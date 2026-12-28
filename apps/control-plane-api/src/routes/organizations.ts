@@ -6,7 +6,7 @@ import {
 } from "@handrail/contracts";
 import { renderInvitationEmail } from "@handrail/notifications";
 import { hasAuthenticatedHumanRole, type AuthenticatedHuman } from "@handrail/proposal-domain";
-import type { ControlPlaneRouteContext, HumanSession } from "./context.js";
+import { humanSessionCookieOptions, type ControlPlaneRouteContext, type HumanSession } from "./context.js";
 
 export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
   const { opts, clockNow, requireHuman, requireFederatedIdentity } = ctx;
@@ -67,14 +67,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         role: "org_owner",
         roles: ["org_owner"],
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), humanSessionCookieOptions("lax"));
 
       return reply.code(201).send({
         organization: created.profile,
@@ -117,14 +110,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         role: primaryRole,
         roles: membership.roles,
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), humanSessionCookieOptions("lax"));
 
       const switchedHuman: AuthenticatedHuman = {
         id: membership.user.id,
@@ -172,14 +158,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         role: primaryRole,
         roles: res.membership.roles,
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), humanSessionCookieOptions("lax"));
       return res;
     }
   );

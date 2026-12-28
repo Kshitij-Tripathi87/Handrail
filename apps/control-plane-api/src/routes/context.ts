@@ -7,6 +7,22 @@ import type { AuthenticatedAgent, AuthenticatedHuman } from "@handrail/proposal-
 import type { OidcClient } from "../oidc.js";
 import type { ControlPlaneAppOptions, OutboxWakeupHub } from "../app.js";
 
+/**
+ * One canonical cookie policy for the signed Control Plane session.
+ * OIDC uses SameSite=Lax so the identity-provider top-level redirect can return;
+ * the local-only password flow may use Strict.
+ */
+export function humanSessionCookieOptions(sameSite: "lax" | "strict" = "lax") {
+  return {
+    path: "/",
+    httpOnly: true,
+    signed: true,
+    sameSite,
+    maxAge: 30 * 60,
+    secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+  } as const;
+}
+
 export interface HumanSession {
   userId?: string;
   tenantId?: string;
