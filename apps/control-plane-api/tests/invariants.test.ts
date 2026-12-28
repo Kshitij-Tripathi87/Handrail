@@ -141,7 +141,7 @@ describe("@handrail/control-plane-api architectural invariants (INV-3 & INV-5)",
     expect(() =>
       validateControlPlaneStartupConfig({
         ...validProdEnv,
-        HANDRAIL_NOTIFICATION_KEY_HEX: "0123456789abcdef".repeat(4),
+        HANDRAIL_NOTIFICATION_KEY_HEX: "0123456789abcdef".repeat(4), // gitleaks:allow
       })
     ).toThrow(/repeated or placeholder/);
 
