@@ -1,5 +1,7 @@
 # Handrail Traceability Matrix (`T01–T22`, `PILOT-SHADOW-001–009`, `HR-01–HR-42`, `ADR-001–ADR-008`)
 
+> Current requirement evidence: [093372c matrix](releases/093372c/requirements.md). The product contract now lives at [packages/contracts/openapi/control-plane.v1.yaml](https://github.com/Kshitij-Tripathi87/Handrail/blob/093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8/packages/contracts/openapi/control-plane.v1.yaml). The mapping below is historical.
+
 **Baseline:** `origin/main` `d253c14` (PR #7 & PR #8 merged, CI run `51814667031` 8/8 green) + `feat/pilot-shadow-v1`  
 **Canonical Operation:** `customer.set_support_tier@1` | **Lifecycle:** `/v1/change-proposals` (`PROPOSED..UNDO_BLOCKED`)
 

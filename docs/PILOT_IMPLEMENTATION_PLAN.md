@@ -1,5 +1,7 @@
 # Handrail — 7-Day Pilot Implementation Blueprint & Operating Specification
 
+> This plan preserves the earlier pilot implementation baseline. See the [093372c release record](releases/093372c/release.md) and [current G6 intake](releases/093372c/g6-intake.md) for qualification status.
+
 **Version:** 1.0 (Working Engineering Specification)  
 **Baseline Commit:** `d253c149cecd8c1592e14eff25e265653abf783d867466d635b502db37b4b124` (`main`, post-merge CI run `51814667031` 8/8 green)  
 **Sprint Window:** 26 December 2026 – 1 January 2027  

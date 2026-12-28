@@ -1,0 +1,84 @@
+{
+  "sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+  "paced": true,
+  "passed": true,
+  "stages": [
+    {
+      "stage": "Founder creates a shadow organization",
+      "verified_at_seconds": 0.57,
+      "elapsed_seconds": 45.01,
+      "organization_id": "4c58a9e5-875e-40e7-80c5-c94a8bf67bea"
+    },
+    {
+      "stage": "Owner switches organizations and submits an observed proposal",
+      "verified_at_seconds": 45.56,
+      "elapsed_seconds": 100.01,
+      "proposal_id": "235a73ca-0893-4f28-9b2b-02d347d4bbd9"
+    },
+    {
+      "stage": "Reviewer observes normal apply",
+      "verified_at_seconds": 101.08,
+      "elapsed_seconds": 155.01,
+      "proposal_id": "f082f998-e2e9-437a-8beb-cbcffa3169e0",
+      "status": "APPLIED",
+      "target_receipts": 1,
+      "target_before": {
+        "customer_id": "cus_102",
+        "support_tier": "standard",
+        "version": 1
+      },
+      "target_after": {
+        "customer_id": "cus_102",
+        "support_tier": "priority",
+        "version": 2
+      }
+    },
+    {
+      "stage": "Reviewer observes Prepare stale version",
+      "verified_at_seconds": 155.76,
+      "elapsed_seconds": 210,
+      "proposal_id": "82154b4e-7519-4628-9c54-7199417d13ca",
+      "status": "STALE",
+      "target_receipts": 0,
+      "target_before": {
+        "customer_id": "cus_104",
+        "support_tier": "standard",
+        "version": 2
+      },
+      "target_after": {
+        "customer_id": "cus_104",
+        "support_tier": "standard",
+        "version": 3
+      }
+    },
+    {
+      "stage": "Reviewer observes Prepare lost acknowledgement",
+      "verified_at_seconds": 210.83,
+      "elapsed_seconds": 265.01,
+      "proposal_id": "7b6905df-e161-4463-8f1d-dcb796df769c",
+      "status": "APPLIED",
+      "target_receipts": 1,
+      "target_before": {
+        "customer_id": "cus_105",
+        "support_tier": "standard",
+        "version": 4
+      },
+      "target_after": {
+        "customer_id": "cus_105",
+        "support_tier": "priority",
+        "version": 5
+      }
+    },
+    {
+      "stage": "Auditor downloads the reconciled proposal evidence",
+      "verified_at_seconds": 266.04,
+      "elapsed_seconds": 320,
+      "proposal_id": "7b6905df-e161-4463-8f1d-dcb796df769c"
+    },
+    {
+      "stage": "Standalone offline CLI accepts original and rejects corruption",
+      "verified_at_seconds": 320.15,
+      "elapsed_seconds": 390.02
+    }
+  ]
+}

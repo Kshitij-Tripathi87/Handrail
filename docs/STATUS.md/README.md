@@ -1,5 +1,7 @@
 # Handrail — Verified Implementation & Release Readiness
 
+> Current candidate status and exact-SHA evidence: [093372c release record](../releases/093372c/release.md). This page records the earlier pilot branch qualification.
+
 **Main baseline:** `d253c149cecd8c1592e14eff25e265653abf783d867466d635b502db37b4b124` (PR #7/#8 merged; post-merge CI run `51814667031`, 8/8).  
 **Pilot feature branch:** `feat/pilot-shadow-v1`, PR [#9](https://github.com/Kshitij-Tripathi87/Handrail/pull/9), head `ded1c5bed020dfa94bedb394ec04384fedfd0380f4d434e26733e2aec6c6a6bb`.  
 **Security branch:** `feat/security-boundary-corrections`, PR [#10](https://github.com/Kshitij-Tripathi87/Handrail/pull/10), currently requires synchronization with the latest PR #9 base.  

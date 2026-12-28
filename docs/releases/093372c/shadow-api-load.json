@@ -1,0 +1,24 @@
+{
+  "planned_requests": 1500,
+  "accepted": 1500,
+  "failures": 0,
+  "actual_duration_ms": 300000.760685,
+  "achieved_requests_per_second": 5,
+  "latency_ms": {
+    "p50": 5.45,
+    "p95": 18.17,
+    "p99": 72.28,
+    "max": 696.52
+  },
+  "benchmark": {
+    "target_rps": 5,
+    "target_duration_ms": 300000,
+    "target_p95_ms": 500,
+    "runtime": "v24.24.0",
+    "platform": "linux",
+    "arch": "x64",
+    "cpu_count": 4,
+    "memory_bytes": 16759398400
+  },
+  "sample_failures": []
+}

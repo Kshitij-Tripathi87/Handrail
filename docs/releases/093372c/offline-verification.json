@@ -1,0 +1,60 @@
+{
+  "valid": {
+    "exit_code": 0,
+    "report": {
+      "ok": true,
+      "manifest_status": "valid",
+      "aggregates": [
+        {
+          "aggregate_id": "7b6905df-e161-4463-8f1d-dcb796df769c",
+          "event_count": 6,
+          "sequence_contiguous": true,
+          "chain_valid": true,
+          "broken_at_sequence": null,
+          "last_sequence": 6,
+          "last_digest": "0aa90b77d6b7d2357ac0294e84a3ca69de7f5ff7dec7980f8721abb3ab7d4547",
+          "checkpoint_status": "not_provided",
+          "anchored_events": 0,
+          "unanchored_tail_events": 6
+        }
+      ],
+      "envelopes_checked": 0,
+      "envelopes_failed": [],
+      "linkage_checked": 0,
+      "linkage_failed": [],
+      "limitations": [
+        "Offline verification proves internal cryptographic consistency and signed envelope authenticity within supplied keys and checkpoints.",
+        "6 event(s) are outside an external HMAC checkpoint anchor (unanchored tail); independent checkpoint storage is required to detect privileged history rewrites."
+      ]
+    }
+  },
+  "invalid": {
+    "exit_code": 1,
+    "report": {
+      "ok": false,
+      "manifest_status": "invalid",
+      "aggregates": [
+        {
+          "aggregate_id": "7b6905df-e161-4463-8f1d-dcb796df769c",
+          "event_count": 6,
+          "sequence_contiguous": true,
+          "chain_valid": false,
+          "broken_at_sequence": 1,
+          "last_sequence": 6,
+          "last_digest": "0aa90b77d6b7d2357ac0294e84a3ca69de7f5ff7dec7980f8721abb3ab7d4547",
+          "checkpoint_status": "not_provided",
+          "anchored_events": 0,
+          "unanchored_tail_events": 6
+        }
+      ],
+      "envelopes_checked": 0,
+      "envelopes_failed": [],
+      "linkage_checked": 0,
+      "linkage_failed": [],
+      "limitations": [
+        "Offline verification proves internal cryptographic consistency and signed envelope authenticity within supplied keys and checkpoints.",
+        "6 event(s) are outside an external HMAC checkpoint anchor (unanchored tail); independent checkpoint storage is required to detect privileged history rewrites."
+      ]
+    }
+  }
+}

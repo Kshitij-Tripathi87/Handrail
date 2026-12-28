@@ -1,5 +1,7 @@
 # Handrail Application and Experience Design
 
+> This is the original UX specification. The [093372c release record](releases/093372c/release.md) records which operator screens and journeys were exercised in the current console.
+
 **Design specification | 21 December 2026 | Proposed design; no screens implemented**
 
 ## 1. Product surfaces

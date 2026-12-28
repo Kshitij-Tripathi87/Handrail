@@ -1,0 +1,129 @@
+{
+  "run_id": 52227985464,
+  "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+  "event": "workflow_dispatch",
+  "status": "completed",
+  "conclusion": "success",
+  "jobs": [
+    {
+      "name": "Build, Typecheck & Lint",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161508986635",
+      "started_at": "2026-12-28T04:58:30Z",
+      "completed_at": "2026-12-28T04:59:40Z"
+    },
+    {
+      "name": "Offline Multi-Family Agent Evaluation Harness (22 Fixtures)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448671",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:21Z"
+    },
+    {
+      "name": "Security Boundaries (T07-T09, T22, CSRF, MFA, SSRF)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448710",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:23Z"
+    },
+    {
+      "name": "End-to-End Integration (T01-T06, T10-T21)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448714",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:28Z"
+    },
+    {
+      "name": "Schema Parity & Adapter Contract (PostgreSQL 16)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448727",
+      "started_at": "2026-12-28T04:59:47Z",
+      "completed_at": "2026-12-28T05:00:49Z"
+    },
+    {
+      "name": "Schema Parity & Adapter Contract (MySQL 8.4)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448732",
+      "started_at": "2026-12-28T04:59:54Z",
+      "completed_at": "2026-12-28T05:00:53Z"
+    },
+    {
+      "name": "Package Unit Tests",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448734",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:35Z"
+    },
+    {
+      "name": "Split Compose, Node 24 Containers & PG Backup/Restore Rehearsal",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448762",
+      "started_at": "2026-12-28T04:59:45Z",
+      "completed_at": "2026-12-28T05:01:56Z"
+    },
+    {
+      "name": "Schema Parity & Adapter Contract (SQLite)",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448763",
+      "started_at": "2026-12-28T04:59:45Z",
+      "completed_at": "2026-12-28T05:00:15Z"
+    },
+    {
+      "name": "PostgreSQL 16 FORCE RLS & Concurrency Race Qualification",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448767",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:48Z"
+    },
+    {
+      "name": "Chaos Faults, 108-Case Red-Team, 5k Fuzz & Multi-Replica Smoke",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448768",
+      "started_at": "2026-12-28T04:59:47Z",
+      "completed_at": "2026-12-28T05:00:41Z"
+    },
+    {
+      "name": "Chromium OIDC Observer Console E2E",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448786",
+      "started_at": "2026-12-28T04:59:47Z",
+      "completed_at": "2026-12-28T05:00:50Z"
+    },
+    {
+      "name": "Pilot Shadow Safety, OIDC PKCE & OpenAPI Contract",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448826",
+      "started_at": "2026-12-28T04:59:58Z",
+      "completed_at": "2026-12-28T05:00:34Z"
+    },
+    {
+      "name": "Shadow API 5 RPS x 5 Minute Benchmark",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448828",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:05:21Z"
+    },
+    {
+      "name": "Python SDK (handrail-py) Live Fastify Control Plane E2E",
+      "conclusion": "success",
+      "head_sha": "093372c574a4ce5412f45ab4838f61290c68ed9af46695b21b60e908171b83a8",
+      "html_url": "https://github.com/Kshitij-Tripathi87/Handrail/actions/runs/52227985464/job/161509448833",
+      "started_at": "2026-12-28T04:59:46Z",
+      "completed_at": "2026-12-28T05:00:23Z"
+    }
+  ]
+}

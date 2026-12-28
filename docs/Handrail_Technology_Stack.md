@@ -1,5 +1,7 @@
 # Handrail Technology Stack and Delivery Architecture
 
+> This document preserves the original stack proposal. See [accepted architecture decisions](adr/) for the later Control Plane and Edge design and the [093372c release record](releases/093372c/release.md) for runtime evidence.
+
 **Decision document | 21 December 2026 | Proposed choices, not installed or validated**
 
 ## 1. Architectural decision

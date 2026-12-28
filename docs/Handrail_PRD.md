@@ -1,5 +1,7 @@
 # Handrail Product Requirements Document
 
+> Requirements and scope are preserved below. See the [093372c requirement evidence matrix](releases/093372c/requirements.md) for implementation and qualification by requirement.
+
 **Working draft 1.1 | 21 December 2026 | Product and technical proposal; no implementation or customer validation is implied.**
 
 **How to read:** The original master plan below sets the baseline. The detailed requirements catalogue follows it. Where the baseline describes a 10-minute demo or shadow plus live in a single pilot, the updated decisions in this PRD take precedence: a seven-minute demo and a 30-day shadow-only pilot, with live execution in a separate, explicitly authorized extension. Pricing is a test hypothesis. The 21-day target covers a synthetic live-write demonstration, not production launch.
