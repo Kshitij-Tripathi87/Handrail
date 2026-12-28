@@ -30,6 +30,7 @@ import { AgentsPage } from "./pages/AgentsPage";
 import { EvidencePage } from "./pages/EvidencePage";
 import { BillingPage } from "./pages/BillingPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SignInPage } from "./pages/SignInPage";
 import {
   consoleApi,
   ConsoleApiError,
@@ -135,6 +136,19 @@ function ConsoleShell({
 
   const activeOrg = session ? identityOrgs.find((o) => o.tenant_id === session.tenant_id) : undefined;
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.demoOnly || demoStatus?.enabled);
+
+  // The console is an authenticated workspace, not a public landing page.
+  // Keep the signed-out experience focused and avoid exposing empty operator routes.
+  if (!authChecked && !session && !unboundIdentity) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#071321] px-6 text-sm text-slate-300">
+        Checking your secure Handrail session…
+      </div>
+    );
+  }
+  if (!session && !unboundIdentity) {
+    return <SignInPage demoStatus={demoStatus} onSessionChange={onSessionChange} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-[#0f1c2e] flex flex-col overflow-x-hidden">
@@ -269,7 +283,7 @@ function ConsoleShell({
               {switchError}
             </div>
           )}
-          {!session && unboundIdentity?.authenticated && location.pathname !== "/settings" ? (
+          {!session && unboundIdentity?.authenticated ? (
             <OnboardingGate
               identity={unboundIdentity}
               onBound={(bound) => {
