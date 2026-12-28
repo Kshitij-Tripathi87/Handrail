@@ -2,10 +2,10 @@ name: Handrail CI
 
 on:
   pull_request:
-    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification, feat/auth-console-experience]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification, feat/pr-b-durable-billing-and-seats]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification, feat/auth-console-experience]
+    branches: [main, feat/pilot-shadow-v1, feat/security-boundary-corrections, feat/release-qualification, feat/pr-b-durable-billing-and-seats]
   workflow_dispatch:
 
 permissions:
