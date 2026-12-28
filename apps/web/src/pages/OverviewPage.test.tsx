@@ -3,7 +3,7 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import type { EnvironmentInfo, ProposalSummary, SessionInfo } from "../api";
+import type { EdgeCredentialInfo, EdgeGatewayInfo, EnvironmentInfo, ProposalSummary, SessionInfo } from "../api";
 import { OverviewPage } from "./OverviewPage";
 
 vi.mock("../components/ActivationChecklist", () => ({
@@ -149,6 +149,45 @@ describe("OverviewPage data truthfulness", () => {
     });
     expect(screen.queryByText(/Recent-heartbeat Edges: 0 \/ 0 registered/)).toBeNull();
     expect(screen.getByText(/No proposals received yet/)).toBeTruthy();
+  });
+
+  it("uses the dedicated Edge inventory gateway list for environment counts", async () => {
+    const gateway: EdgeGatewayInfo = {
+      id: "edge-1",
+      tenant_id: "tenant-1",
+      environment_id: "env-1",
+      edge_name: "partner-edge",
+      bundle_version: 1,
+      last_heartbeat_at: new Date().toISOString(),
+      status: "connected",
+    };
+    const credential: EdgeCredentialInfo = {
+      id: "credential-1",
+      edge_id: "edge-1",
+      edge_name: "partner-edge",
+      key_id: "edge-key-1",
+      environment_id: "env-1",
+      shadow_only: true,
+      expires_at: "2099-01-01T00:00:00.000Z",
+      revoked_at: null,
+      created_at: "2026-12-28T12:00:00.000Z",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse({ status: "ok", plane: "control-plane" });
+      if (url === "/v1/change-proposals") return jsonResponse({ proposals: [] });
+      // Deliberately omit edges from the environment projection: /v1/edges is authoritative.
+      if (url === "/v1/environments") return jsonResponse({ environments: [environment] });
+      if (url === "/v1/edges") return jsonResponse({ gateways: [gateway], credentials: [credential] });
+      return jsonResponse({});
+    });
+
+    renderOverview();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Recent-heartbeat Edges: 1 \/ 1 registered/)).toBeTruthy();
+    });
   });
 
   it("preserves the last successful proposal snapshot when a later refresh fails", async () => {
