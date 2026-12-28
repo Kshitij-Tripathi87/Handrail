@@ -95,7 +95,7 @@ export function SignInPage({
     }
   };
 
-  const canUseLocalLogin = authConfig?.local_login_enabled !== false && !authConfig?.production_mode;
+  const canUseLocalLogin = authConfig?.local_login_enabled === true && authConfig.production_mode === false;
   const personas = demoStatus?.enabled && canUseLocalLogin ? demoStatus.personas : [];
 
   return (
