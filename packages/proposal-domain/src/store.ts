@@ -55,6 +55,300 @@ export interface EdgeCredentialRow {
   created_at: string;
 }
 
+export interface BillingPlanRow {
+  plan_code: string;
+  plan_version: number;
+  display_name: string;
+  billing_interval: "month" | "year";
+  currency: "INR" | "USD";
+  base_amount_minor: number;
+  per_seat_amount_minor: number;
+  monthly_proposal_quota: number;
+  max_active_edges: number;
+  max_active_seats: number;
+  evidence_retention_days: number;
+  provider_plan_id: string | null;
+  active: boolean;
+  target_writes_authorized: false;
+}
+
+export interface DurableTenantSubscriptionRow {
+  id: string;
+  tenant_id: string;
+  plan_code: string;
+  plan_version: number;
+  billing_interval: "month" | "year";
+  currency: "INR" | "USD";
+  base_amount_minor: number;
+  per_seat_amount_minor: number;
+  max_active_seats: number;
+  monthly_proposal_quota: number;
+  state: "trialing" | "active" | "past_due" | "grace_period" | "suspended" | "cancelled";
+  provider: string;
+  provider_subscription_id: string | null;
+  grace_until: string | null;
+  current_period_start: string;
+  current_period_end: string;
+  disputed: boolean;
+  cancel_at_period_end: boolean;
+  cancelled_at: string | null;
+  last_provider_event_at: string | null;
+  last_reconciled_at: string | null;
+  reconciliation_status: "ok" | "drift_detected" | "provider_error";
+  read_only_enforced: boolean;
+  target_writes_authorized: false;
+  updated_at: string;
+}
+
+export interface BillingInvoiceRow {
+  id: string;
+  tenant_id: string;
+  provider: string;
+  provider_invoice_id: string;
+  amount_minor: number;
+  currency: string;
+  status: "draft" | "open" | "paid" | "void" | "refunded" | "disputed";
+  period_start: string;
+  period_end: string;
+  created_at: string;
+}
+
+export interface BillingAuditEventRow {
+  id: string;
+  tenant_id: string;
+  event_type: string;
+  provider: string;
+  provider_event_id: string | null;
+  from_state: string | null;
+  to_state: string | null;
+  plan_code: string;
+  plan_version: number;
+  details: Record<string, unknown>;
+  occurred_at: string;
+  recorded_at: string;
+}
+
+export interface BillingWebhookApplyInput {
+  provider: string;
+  provider_event_id: string;
+  event_type:
+    | "subscription.activated"
+    | "payment.succeeded"
+    | "payment.failed"
+    | "subscription.grace_started"
+    | "subscription.suspended"
+    | "subscription.cancelled"
+    | "charge.refunded"
+    | "charge.disputed";
+  tenant_id: string;
+  provider_subscription_id?: string;
+  plan_code?: string;
+  grace_until?: string;
+  current_period_start?: string;
+  current_period_end?: string;
+  cancel_at_period_end?: boolean;
+  invoice?: {
+    provider_invoice_id: string;
+    amount_minor: number;
+    currency: string;
+    status: "draft" | "open" | "paid" | "void" | "refunded" | "disputed";
+    period_start: string;
+    period_end: string;
+  };
+  occurred_at: string;
+  payload_json?: Record<string, unknown>;
+  nowIso: string;
+}
+
+export interface DurableQuotaReservationRow {
+  id: string;
+  tenant_id: string;
+  metric: string;
+  period_key: string;
+  reserved_quantity: number;
+  settled_quantity: number;
+  status: "reserved" | "settled" | "released" | "expired";
+  created_at: string;
+  settled_at: string | null;
+}
+
+export interface DurableUsageEventRow {
+  id: string;
+  tenant_id: string;
+  idempotency_key: string;
+  event_type: string;
+  kind: "usage" | "adjustment";
+  quantity: number;
+  unit: string;
+  event_time: string;
+  recorded_at: string;
+  source: string;
+  dimensions: Record<string, string | number | boolean>;
+  schema_version: number;
+  adjustment_reason: string | null;
+}
+
+export const FALLBACK_BILLING_PLANS: Record<string, BillingPlanRow> = {
+  shadow_pilot_v1: {
+    plan_code: "shadow_pilot_v1",
+    plan_version: 1,
+    display_name: "Shadow Pilot (30-Day Controlled)",
+    billing_interval: "month",
+    currency: "INR",
+    base_amount_minor: 0,
+    per_seat_amount_minor: 0,
+    monthly_proposal_quota: 10_000,
+    max_active_edges: 1,
+    max_active_seats: 10,
+    evidence_retention_days: 14,
+    provider_plan_id: null,
+    active: true,
+    target_writes_authorized: false,
+  },
+  hosted_team_v1: {
+    plan_code: "hosted_team_v1",
+    plan_version: 1,
+    display_name: "Hosted Control Plane — Team (Monthly)",
+    billing_interval: "month",
+    currency: "INR",
+    base_amount_minor: 499_900,
+    per_seat_amount_minor: 99_900,
+    monthly_proposal_quota: 100_000,
+    max_active_edges: 5,
+    max_active_seats: 50,
+    evidence_retention_days: 90,
+    provider_plan_id: null,
+    active: true,
+    target_writes_authorized: false,
+  },
+  hosted_team_annual_v1: {
+    plan_code: "hosted_team_annual_v1",
+    plan_version: 1,
+    display_name: "Hosted Control Plane — Team (Annual)",
+    billing_interval: "year",
+    currency: "INR",
+    base_amount_minor: 4_999_000,
+    per_seat_amount_minor: 999_000,
+    monthly_proposal_quota: 100_000,
+    max_active_edges: 5,
+    max_active_seats: 50,
+    evidence_retention_days: 90,
+    provider_plan_id: null,
+    active: true,
+    target_writes_authorized: false,
+  },
+  hosted_enterprise_v1: {
+    plan_code: "hosted_enterprise_v1",
+    plan_version: 1,
+    display_name: "Hosted Control Plane — Enterprise",
+    billing_interval: "month",
+    currency: "INR",
+    base_amount_minor: 2_499_900,
+    per_seat_amount_minor: 199_900,
+    monthly_proposal_quota: 1_000_000,
+    max_active_edges: 25,
+    max_active_seats: 500,
+    evidence_retention_days: 365,
+    provider_plan_id: null,
+    active: true,
+    target_writes_authorized: false,
+  },
+};
+
+export function computeNextSubscriptionFromWebhook(params: {
+  current: DurableTenantSubscriptionRow;
+  input: BillingWebhookApplyInput;
+  targetPlan: BillingPlanRow;
+}):
+  | { ignoredOutOfOrder: true; next: DurableTenantSubscriptionRow }
+  | { ignoredOutOfOrder: false; conflictError?: string; next: DurableTenantSubscriptionRow } {
+  const { current, input, targetPlan } = params;
+  const incomingMs = Date.parse(input.occurred_at);
+  const lastMs = current.last_provider_event_at ? Date.parse(current.last_provider_event_at) : Number.NaN;
+  if (Number.isFinite(incomingMs) && Number.isFinite(lastMs) && incomingMs < lastMs) {
+    return { ignoredOutOfOrder: true, next: current };
+  }
+
+  let nextState = current.state;
+  let graceUntil = current.grace_until;
+  let readOnly = current.read_only_enforced;
+  let disputed = current.disputed;
+  let cancelAtPeriodEnd = current.cancel_at_period_end;
+  let cancelledAt = current.cancelled_at;
+
+  switch (input.event_type) {
+    case "subscription.activated":
+    case "payment.succeeded":
+      if (current.state === "cancelled" || current.disputed) {
+        return {
+          ignoredOutOfOrder: false,
+          conflictError: `Subscription in '${current.state}' state (or under active dispute) cannot be reactivated via webhook`,
+          next: current,
+        };
+      }
+      nextState = "active";
+      graceUntil = null;
+      readOnly = false;
+      cancelAtPeriodEnd = false;
+      break;
+    case "payment.failed":
+      nextState = "past_due";
+      readOnly = false;
+      break;
+    case "subscription.grace_started":
+      nextState = "grace_period";
+      graceUntil =
+        input.grace_until ??
+        new Date(Date.parse(input.nowIso) + 7 * 24 * 3600 * 1000).toISOString();
+      readOnly = false;
+      break;
+    case "charge.disputed":
+      disputed = true;
+      nextState = "suspended";
+      readOnly = true;
+      break;
+    case "subscription.suspended":
+    case "charge.refunded":
+      nextState = "suspended";
+      readOnly = true;
+      break;
+    case "subscription.cancelled":
+      nextState = "cancelled";
+      readOnly = true;
+      cancelledAt = input.occurred_at;
+      cancelAtPeriodEnd = Boolean(input.cancel_at_period_end);
+      break;
+  }
+
+  return {
+    ignoredOutOfOrder: false,
+    next: {
+      ...current,
+      plan_code: targetPlan.plan_code,
+      plan_version: targetPlan.plan_version,
+      billing_interval: targetPlan.billing_interval,
+      currency: targetPlan.currency,
+      base_amount_minor: targetPlan.base_amount_minor,
+      per_seat_amount_minor: targetPlan.per_seat_amount_minor,
+      max_active_seats: targetPlan.max_active_seats,
+      monthly_proposal_quota: targetPlan.monthly_proposal_quota,
+      state: nextState,
+      provider: input.provider,
+      provider_subscription_id: input.provider_subscription_id ?? current.provider_subscription_id,
+      grace_until: graceUntil,
+      current_period_start: input.current_period_start ?? current.current_period_start,
+      current_period_end: input.current_period_end ?? current.current_period_end,
+      disputed,
+      cancel_at_period_end: cancelAtPeriodEnd,
+      cancelled_at: cancelledAt,
+      last_provider_event_at: input.occurred_at,
+      read_only_enforced: readOnly,
+      target_writes_authorized: false,
+      updated_at: input.nowIso,
+    },
+  };
+}
+
 export interface DurableUsageEventInput {
   id: string;
   tenant_id: string;
@@ -568,7 +862,80 @@ export interface ControlPlaneStore {
   }): Promise<EdgeCredentialRow | null>;
   recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
+  listRecentDurableUsageEvents?(tenantId: string, limit?: number): Promise<DurableUsageEventRow[]>;
   countActiveHumanSeats?(tenantId: string): Promise<number | null>;
+  listBillingPlans?(): Promise<BillingPlanRow[]>;
+  getOrCreateTenantSubscription?(tenantId: string, defaultPlanCode?: string, nowIso?: string): Promise<DurableTenantSubscriptionRow>;
+  lookupTenantByProviderSubscription?(provider: string, providerSubscriptionId: string): Promise<string | null>;
+  applyBillingWebhookAtomic?(input: BillingWebhookApplyInput): Promise<{
+    duplicate: boolean;
+    ignoredOutOfOrder: boolean;
+    subscription: DurableTenantSubscriptionRow;
+    invoice: BillingInvoiceRow | null;
+  }>;
+  sweepExpiredSubscriptionGrace?(tenantId: string, nowIso: string): Promise<DurableTenantSubscriptionRow>;
+  reserveDurableQuota?(params: {
+    tenantId: string;
+    metric: string;
+    periodKey: string;
+    quantity: number;
+    limit: number;
+    nowIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reservation?: DurableQuotaReservationRow;
+    committed: number;
+    readOnlyFallback: boolean;
+  }>;
+  settleDurableQuota?(params: {
+    tenantId: string;
+    reservationId: string;
+    actualQuantity: number;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow>;
+  releaseDurableQuota?(params: {
+    tenantId: string;
+    reservationId: string;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow>;
+  getCommittedDurableQuota?(tenantId: string, metric: string, periodKey: string): Promise<number>;
+  listBillingInvoices?(tenantId: string, limit?: number): Promise<BillingInvoiceRow[]>;
+  listBillingAuditEvents?(tenantId: string, limit?: number): Promise<BillingAuditEventRow[]>;
+  recordSubscriptionCheckoutPending?(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    planCode: string;
+    planVersion: number;
+    currency: "INR" | "USD";
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow>;
+  recordSubscriptionReconciliation?(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    providerState: DurableTenantSubscriptionRow["state"];
+    planCode?: string;
+    currentPeriodStart?: string;
+    currentPeriodEnd?: string;
+    cancelAtPeriodEnd?: boolean;
+    drifted: boolean;
+    status: "ok" | "drift_detected" | "provider_error";
+    details: Record<string, unknown>;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow>;
+  requestSubscriptionCancellation?(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    cancelAtPeriodEnd: boolean;
+    reason: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow>;
   appendAuditEvent?(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void>;
   enqueueNotificationEnvelope(
     envelope: NotificationEnvelopeRow

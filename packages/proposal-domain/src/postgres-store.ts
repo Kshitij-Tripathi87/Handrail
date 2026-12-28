@@ -20,6 +20,8 @@ import {
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
+  computeNextSubscriptionFromWebhook,
+  FALLBACK_BILLING_PLANS,
   hashAuditEvent,
   type ActionDefinitionRow,
   type AgentCheckpointRow,
@@ -28,13 +30,20 @@ import {
   type AgentStepRow,
   type ApprovalDecisionRow,
   type AuditEventRow,
+  type BillingAuditEventRow,
+  type BillingInvoiceRow,
+  type BillingPlanRow,
+  type BillingWebhookApplyInput,
   type ChangeProposalRow,
   type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type DurableQuotaReservationRow,
+  type DurableTenantSubscriptionRow,
   type DurableUsageEventInput,
+  type DurableUsageEventRow,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -2666,6 +2675,42 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         throw new HandrailError("STATE_CONFLICT", "Organization is not accepting new memberships");
       }
 
+      // Serialize concurrent membership accepts per tenant and enforce durable active seat cap atomically.
+      // Pending invitations and suspended/revoked memberships NEVER consume billable seats.
+      await client.query(`SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, [tenantId]);
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      await this.ensureTenantSubscriptionTx(client, tenantId, defaultPlan, params.nowIso);
+      const subLock = await client.query<{ max_active_seats: number }>(
+        `SELECT max_active_seats FROM tenant_subscriptions WHERE tenant_id = $1 FOR UPDATE`,
+        [tenantId]
+      );
+      const maxActiveSeats = Number(subLock.rows[0]?.max_active_seats ?? defaultPlan.max_active_seats);
+
+      const alreadyActiveSeat = await client.query(
+        `SELECT 1
+         FROM identity_memberships m
+         JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+         WHERE m.tenant_id = $1 AND m.identity_id = $2 AND m.status = 'active' AND u.status = 'active'
+         LIMIT 1`,
+        [tenantId, params.identityId]
+      );
+      if (!alreadyActiveSeat.rows[0]) {
+        const seatCountRes = await client.query<{ total: string }>(
+          `SELECT COUNT(DISTINCT m.user_id) AS total
+           FROM identity_memberships m
+           JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+           WHERE m.tenant_id = $1 AND m.status = 'active' AND u.status = 'active'`,
+          [tenantId]
+        );
+        const currentSeats = Number(seatCountRes.rows[0]?.total ?? 0);
+        if (currentSeats >= maxActiveSeats) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Active human seat limit (${maxActiveSeats}) reached for this organization`
+          );
+        }
+      }
+
       const invitedRoles = parseJsonField<HumanRbacRole[]>(inv.role_keys_json);
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
 
@@ -3965,6 +4010,772 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         [tenantId, limit]
       );
       return res.rows.map((r) => this.mapNotificationEnvelopeRow(r));
+    });
+  }
+
+  private mapBillingPlan(r: Record<string, unknown>): BillingPlanRow {
+    return {
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      display_name: String(r.display_name),
+      billing_interval: (r.billing_interval === "year" ? "year" : "month"),
+      currency: (String(r.currency).trim().toUpperCase() === "USD" ? "USD" : "INR"),
+      base_amount_minor: Number(r.base_amount_minor),
+      per_seat_amount_minor: Number(r.per_seat_amount_minor),
+      monthly_proposal_quota: Number(r.monthly_proposal_quota),
+      max_active_edges: Number(r.max_active_edges),
+      max_active_seats: Number(r.max_active_seats),
+      evidence_retention_days: Number(r.evidence_retention_days),
+      provider_plan_id: r.provider_plan_id ? String(r.provider_plan_id) : null,
+      active: Boolean(r.active),
+      target_writes_authorized: false,
+    };
+  }
+
+  private mapSubscriptionRow(r: Record<string, unknown>): DurableTenantSubscriptionRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      billing_interval: (r.billing_interval === "year" ? "year" : "month"),
+      currency: (String(r.currency ?? "INR").trim().toUpperCase() === "USD" ? "USD" : "INR"),
+      base_amount_minor: Number(r.base_amount_minor ?? 0),
+      per_seat_amount_minor: Number(r.per_seat_amount_minor ?? 0),
+      max_active_seats: Number(r.max_active_seats ?? 10),
+      monthly_proposal_quota: Number(r.monthly_proposal_quota ?? 10_000),
+      state: r.state as DurableTenantSubscriptionRow["state"],
+      provider: String(r.provider),
+      provider_subscription_id: r.provider_subscription_id ? String(r.provider_subscription_id) : null,
+      grace_until: r.grace_until ? new Date(String(r.grace_until)).toISOString() : null,
+      current_period_start: new Date(String(r.current_period_start)).toISOString(),
+      current_period_end: new Date(String(r.current_period_end)).toISOString(),
+      disputed: Boolean(r.disputed),
+      cancel_at_period_end: Boolean(r.cancel_at_period_end),
+      cancelled_at: r.cancelled_at ? new Date(String(r.cancelled_at)).toISOString() : null,
+      last_provider_event_at: r.last_provider_event_at ? new Date(String(r.last_provider_event_at)).toISOString() : null,
+      last_reconciled_at: r.last_reconciled_at ? new Date(String(r.last_reconciled_at)).toISOString() : null,
+      reconciliation_status: (String(r.reconciliation_status ?? "ok") as DurableTenantSubscriptionRow["reconciliation_status"]),
+      read_only_enforced: Boolean(r.read_only_enforced),
+      target_writes_authorized: false,
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  private mapBillingInvoiceRow(r: Record<string, unknown>): BillingInvoiceRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      provider: String(r.provider),
+      provider_invoice_id: String(r.provider_invoice_id),
+      amount_minor: Number(r.amount_minor),
+      currency: String(r.currency).trim().toUpperCase(),
+      status: r.status as BillingInvoiceRow["status"],
+      period_start: new Date(String(r.period_start)).toISOString(),
+      period_end: new Date(String(r.period_end)).toISOString(),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    };
+  }
+
+  private mapBillingAuditRow(r: Record<string, unknown>): BillingAuditEventRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      event_type: String(r.event_type),
+      provider: String(r.provider),
+      provider_event_id: r.provider_event_id ? String(r.provider_event_id) : null,
+      from_state: r.from_state ? String(r.from_state) : null,
+      to_state: r.to_state ? String(r.to_state) : null,
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      details: parseJsonField<Record<string, unknown>>(r.details_json ?? {}),
+      occurred_at: new Date(String(r.occurred_at)).toISOString(),
+      recorded_at: new Date(String(r.recorded_at)).toISOString(),
+    };
+  }
+
+  private async getBillingPlanTx(client: PoolClient, planCode: string): Promise<BillingPlanRow> {
+    const res = await client.query(
+      `SELECT * FROM billing_plans WHERE plan_code = $1 ORDER BY plan_version DESC LIMIT 1`,
+      [planCode]
+    );
+    if (res.rows[0]) return this.mapBillingPlan(res.rows[0]);
+    return FALLBACK_BILLING_PLANS[planCode] ?? FALLBACK_BILLING_PLANS.shadow_pilot_v1;
+  }
+
+  private async ensureTenantSubscriptionTx(
+    client: PoolClient,
+    tenantId: string,
+    plan: BillingPlanRow,
+    nowIso: string
+  ): Promise<DurableTenantSubscriptionRow> {
+    const periodEnd = new Date(Date.parse(nowIso) + 30 * 24 * 3600 * 1000).toISOString();
+    await client.query(
+      `INSERT INTO tenant_subscriptions (
+         id, tenant_id, plan_code, plan_version, billing_interval, currency,
+         base_amount_minor, per_seat_amount_minor, max_active_seats, monthly_proposal_quota,
+         state, provider, provider_subscription_id, grace_until,
+         current_period_start, current_period_end, disputed, cancel_at_period_end,
+         read_only_enforced, reconciliation_status, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'trialing','none',NULL,NULL,$11,$12,false,false,false,'ok',$11)
+       ON CONFLICT (tenant_id) DO NOTHING`,
+      [
+        randomUUID(),
+        tenantId,
+        plan.plan_code,
+        plan.plan_version,
+        plan.billing_interval,
+        plan.currency,
+        plan.base_amount_minor,
+        plan.per_seat_amount_minor,
+        plan.max_active_seats,
+        plan.monthly_proposal_quota,
+        nowIso,
+        periodEnd,
+      ]
+    );
+    const res = await client.query(`SELECT * FROM tenant_subscriptions WHERE tenant_id = $1 FOR UPDATE`, [tenantId]);
+    return this.mapSubscriptionRow(res.rows[0]);
+  }
+
+  async listBillingPlans(): Promise<BillingPlanRow[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM billing_plans WHERE active = true ORDER BY base_amount_minor ASC, plan_code ASC`
+    );
+    return res.rows.length > 0 ? res.rows.map((r) => this.mapBillingPlan(r)) : Object.values(FALLBACK_BILLING_PLANS);
+  }
+
+  async getOrCreateTenantSubscription(
+    tenantId: string,
+    defaultPlanCode = "shadow_pilot_v1",
+    nowIso = new Date().toISOString()
+  ): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const plan = await this.getBillingPlanTx(client, defaultPlanCode);
+      return this.ensureTenantSubscriptionTx(client, tenantId, plan, nowIso);
+    });
+  }
+
+  async lookupTenantByProviderSubscription(
+    provider: string,
+    providerSubscriptionId: string
+  ): Promise<string | null> {
+    const res = await this.pool.query<{ tenant_id: string }>(
+      `SELECT tenant_id FROM public.handrail_lookup_tenant_by_provider_subscription($1, $2)`,
+      [provider, providerSubscriptionId]
+    );
+    return res.rows[0]?.tenant_id ? String(res.rows[0].tenant_id) : null;
+  }
+
+  async listRecentDurableUsageEvents(tenantId: string, limit = 50): Promise<DurableUsageEventRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM usage_ledger_events WHERE tenant_id = $1 ORDER BY event_time DESC, recorded_at DESC LIMIT $2`,
+        [tenantId, limit]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        idempotency_key: String(r.idempotency_key),
+        event_type: String(r.event_type),
+        kind: (r.kind === "adjustment" ? "adjustment" : "usage"),
+        quantity: Number(r.quantity),
+        unit: String(r.unit),
+        event_time: new Date(String(r.event_time)).toISOString(),
+        recorded_at: new Date(String(r.recorded_at)).toISOString(),
+        source: String(r.source),
+        dimensions: parseJsonField<Record<string, string | number | boolean>>(r.dimensions_json ?? {}),
+        schema_version: Number(r.schema_version ?? 1),
+        adjustment_reason: r.adjustment_reason ? String(r.adjustment_reason) : null,
+      }));
+    });
+  }
+
+  async applyBillingWebhookAtomic(input: BillingWebhookApplyInput): Promise<{
+    duplicate: boolean;
+    ignoredOutOfOrder: boolean;
+    subscription: DurableTenantSubscriptionRow;
+    invoice: BillingInvoiceRow | null;
+  }> {
+    return this.runInTenantTx(input.tenant_id, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, input.tenant_id, defaultPlan, input.nowIso);
+
+      const dedupeRes = await client.query(
+        `INSERT INTO billing_webhook_dedupe (provider, provider_event_id, tenant_id, event_type, processed_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+        [input.provider, input.provider_event_id, input.tenant_id, input.event_type, input.nowIso]
+      );
+      if ((dedupeRes.rowCount ?? 0) === 0) {
+        return { duplicate: true, ignoredOutOfOrder: false, subscription: current, invoice: null };
+      }
+
+      const targetPlan = input.plan_code
+        ? await this.getBillingPlanTx(client, input.plan_code)
+        : await this.getBillingPlanTx(client, current.plan_code);
+
+      const computed = computeNextSubscriptionFromWebhook({ current, input, targetPlan });
+      if (computed.ignoredOutOfOrder) {
+        await client.query(
+          `INSERT INTO billing_webhook_inbox (
+             provider, provider_event_id, tenant_id, event_type, occurred_at, status, payload_json, error_message, received_at, processed_at
+           ) VALUES ($1,$2,$3,$4,$5,'ignored_out_of_order',$6::jsonb,'Event predates last_provider_event_at',$7,$7)
+           ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+          [
+            input.provider,
+            input.provider_event_id,
+            input.tenant_id,
+            input.event_type,
+            input.occurred_at,
+            canonicalizeJson(input.payload_json ?? {}),
+            input.nowIso,
+          ]
+        );
+        return { duplicate: false, ignoredOutOfOrder: true, subscription: current, invoice: null };
+      }
+      if (computed.conflictError) {
+        throw new HandrailError("STATE_CONFLICT", computed.conflictError);
+      }
+
+      const next = computed.next;
+      await client.query(
+        `UPDATE tenant_subscriptions
+         SET plan_code = $1, plan_version = $2, billing_interval = $3, currency = $4,
+             base_amount_minor = $5, per_seat_amount_minor = $6, max_active_seats = $7,
+             monthly_proposal_quota = $8, state = $9, provider = $10,
+             provider_subscription_id = $11, grace_until = $12,
+             current_period_start = $13, current_period_end = $14,
+             disputed = $15, cancel_at_period_end = $16, cancelled_at = $17,
+             last_provider_event_at = $18, read_only_enforced = $19, updated_at = $20
+         WHERE tenant_id = $21`,
+        [
+          next.plan_code,
+          next.plan_version,
+          next.billing_interval,
+          next.currency,
+          next.base_amount_minor,
+          next.per_seat_amount_minor,
+          next.max_active_seats,
+          next.monthly_proposal_quota,
+          next.state,
+          next.provider,
+          next.provider_subscription_id,
+          next.grace_until,
+          next.current_period_start,
+          next.current_period_end,
+          next.disputed,
+          next.cancel_at_period_end,
+          next.cancelled_at,
+          next.last_provider_event_at,
+          next.read_only_enforced,
+          next.updated_at,
+          input.tenant_id,
+        ]
+      );
+
+      let invoice: BillingInvoiceRow | null = null;
+      if (input.invoice) {
+        const inv = input.invoice;
+        const invRes = await client.query(
+          `INSERT INTO billing_invoices (
+             id, tenant_id, provider, provider_invoice_id, amount_minor, currency, status, period_start, period_end, created_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           ON CONFLICT (provider, provider_invoice_id) DO UPDATE SET status = EXCLUDED.status
+           RETURNING *`,
+          [
+            randomUUID(),
+            input.tenant_id,
+            input.provider,
+            inv.provider_invoice_id,
+            inv.amount_minor,
+            inv.currency.toUpperCase(),
+            inv.status,
+            inv.period_start,
+            inv.period_end,
+            input.nowIso,
+          ]
+        );
+        if (invRes.rows[0]) invoice = this.mapBillingInvoiceRow(invRes.rows[0]);
+      }
+
+      await client.query(
+        `INSERT INTO billing_webhook_inbox (
+           provider, provider_event_id, tenant_id, event_type, occurred_at, status, payload_json, received_at, processed_at
+         ) VALUES ($1,$2,$3,$4,$5,'processed',$6::jsonb,$7,$7)
+         ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+        [
+          input.provider,
+          input.provider_event_id,
+          input.tenant_id,
+          input.event_type,
+          input.occurred_at,
+          canonicalizeJson(input.payload_json ?? {}),
+          input.nowIso,
+        ]
+      );
+
+      await client.query(
+        `INSERT INTO billing_audit_events (
+           id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+           plan_code, plan_version, details_json, occurred_at, recorded_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12)`,
+        [
+          randomUUID(),
+          input.tenant_id,
+          input.event_type,
+          input.provider,
+          input.provider_event_id,
+          current.state,
+          next.state,
+          next.plan_code,
+          next.plan_version,
+          canonicalizeJson({
+            invoice_id: invoice?.provider_invoice_id ?? null,
+            read_only_enforced: next.read_only_enforced,
+            target_writes_authorized: false,
+          }),
+          input.occurred_at,
+          input.nowIso,
+        ]
+      );
+
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: input.tenant_id,
+        aggregate_id: input.tenant_id,
+        event_type: `billing.${input.event_type}`,
+        actor_id: `billing:${input.provider}`,
+        actor_role: "system",
+        payload: {
+          provider: input.provider,
+          provider_event_id: input.provider_event_id,
+          from_state: current.state,
+          to_state: next.state,
+          plan_code: next.plan_code,
+          target_writes_authorized: false,
+        },
+        occurred_at: input.nowIso,
+      });
+
+      return { duplicate: false, ignoredOutOfOrder: false, subscription: next, invoice };
+    });
+  }
+
+  async sweepExpiredSubscriptionGrace(
+    tenantId: string,
+    nowIso: string
+  ): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, tenantId, defaultPlan, nowIso);
+      if (current.state === "grace_period" && current.grace_until && current.grace_until <= nowIso) {
+        const updatedRes = await client.query(
+          `UPDATE tenant_subscriptions
+           SET state = 'suspended', read_only_enforced = true, updated_at = $1
+           WHERE tenant_id = $2
+           RETURNING *`,
+          [nowIso, tenantId]
+        );
+        await client.query(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES ($1,$2,'subscription.grace_expired',$3,NULL,'grace_period','suspended',$4,$5,$6::jsonb,$7,$7)`,
+          [
+            randomUUID(),
+            tenantId,
+            current.provider,
+            current.plan_code,
+            current.plan_version,
+            canonicalizeJson({ reason: "Grace period expired", target_writes_authorized: false }),
+            nowIso,
+          ]
+        );
+        return this.mapSubscriptionRow(updatedRes.rows[0]);
+      }
+      return current;
+    });
+  }
+
+  async reserveDurableQuota(params: {
+    tenantId: string;
+    metric: string;
+    periodKey: string;
+    quantity: number;
+    limit: number;
+    nowIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reservation?: DurableQuotaReservationRow;
+    committed: number;
+    readOnlyFallback: boolean;
+  }> {
+    if (!Number.isFinite(params.quantity) || params.quantity <= 0) {
+      throw new HandrailError("INVALID_REQUEST", "Quota reservation quantity must be positive");
+    }
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      await this.ensureTenantSubscriptionTx(client, params.tenantId, defaultPlan, params.nowIso);
+
+      const sumRes = await client.query<{ committed: string }>(
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN status = 'reserved' THEN reserved_quantity
+             WHEN status = 'settled' THEN settled_quantity
+             ELSE 0
+           END
+         ), 0) AS committed
+         FROM quota_reservations
+         WHERE tenant_id = $1 AND metric = $2 AND period_key = $3`,
+        [params.tenantId, params.metric, params.periodKey]
+      );
+      const committed = Number(sumRes.rows[0]?.committed ?? 0);
+      if (committed + params.quantity > params.limit) {
+        return { allowed: false, committed, readOnlyFallback: true };
+      }
+      const id = randomUUID();
+      const ins = await client.query(
+        `INSERT INTO quota_reservations (
+           id, tenant_id, metric, period_key, reserved_quantity, settled_quantity, status, created_at, settled_at
+         ) VALUES ($1,$2,$3,$4,$5,0,'reserved',$6,NULL)
+         RETURNING *`,
+        [id, params.tenantId, params.metric, params.periodKey, params.quantity, params.nowIso]
+      );
+      const r = ins.rows[0];
+      return {
+        allowed: true,
+        committed: committed + params.quantity,
+        readOnlyFallback: false,
+        reservation: {
+          id: String(r.id),
+          tenant_id: String(r.tenant_id),
+          metric: String(r.metric),
+          period_key: String(r.period_key),
+          reserved_quantity: Number(r.reserved_quantity),
+          settled_quantity: Number(r.settled_quantity),
+          status: r.status as DurableQuotaReservationRow["status"],
+          created_at: new Date(String(r.created_at)).toISOString(),
+          settled_at: r.settled_at ? new Date(String(r.settled_at)).toISOString() : null,
+        },
+      };
+    });
+  }
+
+  async settleDurableQuota(params: {
+    tenantId: string;
+    reservationId: string;
+    actualQuantity: number;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow> {
+    if (!Number.isFinite(params.actualQuantity) || params.actualQuantity < 0) {
+      throw new HandrailError("INVALID_REQUEST", "Settled quantity must be non-negative");
+    }
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM quota_reservations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [params.tenantId, params.reservationId]
+      );
+      const r = existing.rows[0];
+      if (!r) throw new HandrailError("NOT_FOUND", "Quota reservation not found");
+      if (String(r.status) !== "reserved") {
+        throw new HandrailError("STATE_CONFLICT", `Reservation is already '${String(r.status)}'`);
+      }
+      if (params.actualQuantity > Number(r.reserved_quantity)) {
+        throw new HandrailError("INVALID_REQUEST", "Settled quantity cannot exceed reserved quantity");
+      }
+      const updated = await client.query(
+        `UPDATE quota_reservations
+         SET status = 'settled', settled_quantity = $1, settled_at = $2
+         WHERE tenant_id = $3 AND id = $4
+         RETURNING *`,
+        [params.actualQuantity, params.nowIso, params.tenantId, params.reservationId]
+      );
+      const u = updated.rows[0];
+      return {
+        id: String(u.id),
+        tenant_id: String(u.tenant_id),
+        metric: String(u.metric),
+        period_key: String(u.period_key),
+        reserved_quantity: Number(u.reserved_quantity),
+        settled_quantity: Number(u.settled_quantity),
+        status: u.status as DurableQuotaReservationRow["status"],
+        created_at: new Date(String(u.created_at)).toISOString(),
+        settled_at: u.settled_at ? new Date(String(u.settled_at)).toISOString() : null,
+      };
+    });
+  }
+
+  async releaseDurableQuota(params: {
+    tenantId: string;
+    reservationId: string;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const updated = await client.query(
+        `UPDATE quota_reservations
+         SET status = 'released', settled_quantity = 0, settled_at = $1
+         WHERE tenant_id = $2 AND id = $3 AND status = 'reserved'
+         RETURNING *`,
+        [params.nowIso, params.tenantId, params.reservationId]
+      );
+      if (!updated.rows[0]) {
+        throw new HandrailError("STATE_CONFLICT", "Reservation not found or already finalized");
+      }
+      const u = updated.rows[0];
+      return {
+        id: String(u.id),
+        tenant_id: String(u.tenant_id),
+        metric: String(u.metric),
+        period_key: String(u.period_key),
+        reserved_quantity: Number(u.reserved_quantity),
+        settled_quantity: Number(u.settled_quantity),
+        status: u.status as DurableQuotaReservationRow["status"],
+        created_at: new Date(String(u.created_at)).toISOString(),
+        settled_at: u.settled_at ? new Date(String(u.settled_at)).toISOString() : null,
+      };
+    });
+  }
+
+  async getCommittedDurableQuota(tenantId: string, metric: string, periodKey: string): Promise<number> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const sumRes = await client.query<{ committed: string }>(
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN status = 'reserved' THEN reserved_quantity
+             WHEN status = 'settled' THEN settled_quantity
+             ELSE 0
+           END
+         ), 0) AS committed
+         FROM quota_reservations
+         WHERE tenant_id = $1 AND metric = $2 AND period_key = $3`,
+        [tenantId, metric, periodKey]
+      );
+      return Number(sumRes.rows[0]?.committed ?? 0);
+    });
+  }
+
+  async listBillingInvoices(tenantId: string, limit = 50): Promise<BillingInvoiceRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM billing_invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        [tenantId, limit]
+      );
+      return res.rows.map((r) => this.mapBillingInvoiceRow(r));
+    });
+  }
+
+  async listBillingAuditEvents(tenantId: string, limit = 100): Promise<BillingAuditEventRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM billing_audit_events WHERE tenant_id = $1 ORDER BY recorded_at DESC LIMIT $2`,
+        [tenantId, limit]
+      );
+      return res.rows.map((r) => this.mapBillingAuditRow(r));
+    });
+  }
+
+  async recordSubscriptionCheckoutPending(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    planCode: string;
+    planVersion: number;
+    currency: "INR" | "USD";
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, params.tenantId, defaultPlan, params.nowIso);
+      // Do NOT activate entitlements or upgrade quotas on checkout creation; wait for verified webhook or reconciliation.
+      const res = await client.query(
+        `UPDATE tenant_subscriptions
+         SET provider = $1, provider_subscription_id = $2, updated_at = $3
+         WHERE tenant_id = $4
+         RETURNING *`,
+        [params.provider, params.providerSubscriptionId, params.nowIso, params.tenantId]
+      );
+      await client.query(
+        `INSERT INTO billing_audit_events (
+           id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+           plan_code, plan_version, details_json, occurred_at, recorded_at
+         ) VALUES ($1,$2,'checkout.initiated',$3,$4,$5,$5,$6,$7,$8::jsonb,$9,$9)`,
+        [
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          params.planCode,
+          params.planVersion,
+          canonicalizeJson({
+            currency: params.currency,
+            actor_id: params.actorId,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "billing.checkout_initiated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          provider: params.provider,
+          provider_subscription_id: params.providerSubscriptionId,
+          requested_plan: params.planCode,
+          target_writes_authorized: false,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.mapSubscriptionRow(res.rows[0]);
+    });
+  }
+
+  async recordSubscriptionReconciliation(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    providerState: DurableTenantSubscriptionRow["state"];
+    planCode?: string;
+    currentPeriodStart?: string;
+    currentPeriodEnd?: string;
+    cancelAtPeriodEnd?: boolean;
+    drifted: boolean;
+    status: "ok" | "drift_detected" | "provider_error";
+    details: Record<string, unknown>;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, params.tenantId, defaultPlan, params.nowIso);
+      const targetPlan = params.planCode
+        ? await this.getBillingPlanTx(client, params.planCode)
+        : await this.getBillingPlanTx(client, current.plan_code);
+      const effectiveState = current.disputed || current.state === "cancelled" ? current.state : params.providerState;
+      const readOnly = effectiveState === "suspended" || effectiveState === "cancelled";
+
+      const res = await client.query(
+        `UPDATE tenant_subscriptions
+         SET state = $1, plan_code = $2, plan_version = $3, max_active_seats = $4,
+             monthly_proposal_quota = $5, read_only_enforced = $6,
+             current_period_start = COALESCE($7, current_period_start),
+             current_period_end = COALESCE($8, current_period_end),
+             cancel_at_period_end = COALESCE($9, cancel_at_period_end),
+             last_reconciled_at = $10, reconciliation_status = $11, updated_at = $10
+         WHERE tenant_id = $12
+         RETURNING *`,
+        [
+          effectiveState,
+          targetPlan.plan_code,
+          targetPlan.plan_version,
+          targetPlan.max_active_seats,
+          targetPlan.monthly_proposal_quota,
+          readOnly,
+          params.currentPeriodStart ?? null,
+          params.currentPeriodEnd ?? null,
+          params.cancelAtPeriodEnd ?? null,
+          params.nowIso,
+          params.status,
+          params.tenantId,
+        ]
+      );
+      await client.query(
+        `INSERT INTO billing_audit_events (
+           id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+           plan_code, plan_version, details_json, occurred_at, recorded_at
+         ) VALUES ($1,$2,'subscription.reconciled',$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$10)`,
+        [
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          effectiveState,
+          targetPlan.plan_code,
+          targetPlan.plan_version,
+          canonicalizeJson({
+            drifted: params.drifted,
+            status: params.status,
+            ...params.details,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+        ]
+      );
+      return this.mapSubscriptionRow(res.rows[0]);
+    });
+  }
+
+  async requestSubscriptionCancellation(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    cancelAtPeriodEnd: boolean;
+    reason: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, params.tenantId, defaultPlan, params.nowIso);
+      const nextState = params.cancelAtPeriodEnd ? current.state : "cancelled";
+      const readOnly = nextState === "cancelled" || current.read_only_enforced;
+      const cancelledAt = params.cancelAtPeriodEnd ? current.cancelled_at : params.nowIso;
+
+      const res = await client.query(
+        `UPDATE tenant_subscriptions
+         SET state = $1, read_only_enforced = $2, cancel_at_period_end = $3, cancelled_at = $4, updated_at = $5
+         WHERE tenant_id = $6
+         RETURNING *`,
+        [nextState, readOnly, params.cancelAtPeriodEnd, cancelledAt, params.nowIso, params.tenantId]
+      );
+      await client.query(
+        `INSERT INTO billing_audit_events (
+           id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+           plan_code, plan_version, details_json, occurred_at, recorded_at
+         ) VALUES ($1,$2,'subscription.cancellation_requested',$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$10)`,
+        [
+          randomUUID(),
+          params.tenantId,
+          current.provider,
+          current.provider_subscription_id,
+          current.state,
+          nextState,
+          current.plan_code,
+          current.plan_version,
+          canonicalizeJson({
+            cancel_at_period_end: params.cancelAtPeriodEnd,
+            reason: params.reason,
+            actor_id: params.actorId,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "billing.cancellation_requested",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          cancel_at_period_end: params.cancelAtPeriodEnd,
+          reason: params.reason,
+          from_state: current.state,
+          to_state: nextState,
+          target_writes_authorized: false,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.mapSubscriptionRow(res.rows[0]);
     });
   }
 }

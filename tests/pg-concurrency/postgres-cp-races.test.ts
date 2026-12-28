@@ -104,6 +104,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig007);
     const mig008 = readFileSync(resolve(ROOT, "db/migrations/008_durable_notification_envelopes.sql"), "utf8");
     await adminPool.query(mig008);
+    const mig009 = readFileSync(resolve(ROOT, "db/migrations/009_durable_billing_and_seat_caps.sql"), "utf8");
+    await adminPool.query(mig009);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1205,6 +1207,139 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         [eB1.id]
       )
     ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("22. Enforces PG16 FORCE RLS, atomic seat-cap race, durable quota reservation race, and webhook dedupe/out-of-order protection", async () => {
+    const rlsCheck = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])`,
+      [["billing_webhook_inbox", "billing_audit_events"]]
+    );
+    expect(rlsCheck.rows).toHaveLength(2);
+    for (const r of rlsCheck.rows) {
+      expect(r.relrowsecurity, r.relname).toBe(true);
+      expect(r.relforcerowsecurity, r.relname).toBe(true);
+    }
+
+    const nowMs = clock.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    await store.getOrCreateTenantSubscription(tenantA, "shadow_pilot_v1", nowIso);
+    await store.getOrCreateTenantSubscription(tenantB, "shadow_pilot_v1", nowIso);
+
+    // Webhook activation + SECURITY DEFINER lookup + cross-tenant isolation
+    const wh1 = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-1",
+      event_type: "payment.succeeded",
+      tenant_id: tenantA,
+      provider_subscription_id: "sub_pg_a1",
+      plan_code: "hosted_team_v1",
+      invoice: {
+        provider_invoice_id: "inv_pg_a1",
+        amount_minor: 499900,
+        currency: "INR",
+        status: "paid",
+        period_start: nowIso,
+        period_end: new Date(nowMs + 30 * 86_400_000).toISOString(),
+      },
+      occurred_at: new Date(nowMs + 10_000).toISOString(),
+      nowIso,
+    });
+    expect(wh1.duplicate).toBe(false);
+    expect(wh1.subscription.state).toBe("active");
+    expect(await store.lookupTenantByProviderSubscription("razorpay", "sub_pg_a1")).toBe(tenantA);
+    expect((await store.listBillingInvoices(tenantB))).toHaveLength(0);
+    expect((await store.listBillingInvoices(tenantA))).toHaveLength(1);
+
+    // Out-of-order older failure is ignored; replay is deduplicated
+    const whOoo = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-ooo",
+      event_type: "payment.failed",
+      tenant_id: tenantA,
+      occurred_at: new Date(nowMs - 10_000).toISOString(),
+      nowIso,
+    });
+    expect(whOoo.ignoredOutOfOrder).toBe(true);
+    expect(whOoo.subscription.state).toBe("active");
+
+    const whDup = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-1",
+      event_type: "payment.succeeded",
+      tenant_id: tenantA,
+      occurred_at: new Date(nowMs + 10_000).toISOString(),
+      nowIso,
+    });
+    expect(whDup.duplicate).toBe(true);
+
+    // Concurrent durable quota reservations must never oversubscribe tenantB's quota
+    const periodKey = nowIso.slice(0, 7);
+    const quotaAttempts = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        store.reserveDurableQuota({
+          tenantId: tenantB,
+          metric: "proposal.submitted",
+          periodKey,
+          quantity: 1,
+          limit: 3,
+          nowIso,
+        })
+      )
+    );
+    expect(quotaAttempts.filter((a) => a.allowed)).toHaveLength(3);
+    expect(quotaAttempts.filter((a) => !a.allowed)).toHaveLength(5);
+    expect(await store.getCommittedDurableQuota(tenantB, "proposal.submitted", periodKey)).toBe(3);
+
+    // Atomic seat-cap race on tenantB (cap at 1 active human seat; 2 concurrent accepts -> strictly 1 succeeds)
+    await adminPool.query(`UPDATE public.tenant_subscriptions SET max_active_seats = 1 WHERE tenant_id = $1`, [tenantB]);
+    const ownerBId = randomUUID();
+    await adminPool.query(
+      `INSERT INTO public.users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+       VALUES ($1, $2, $3, 'org_owner', 'active', true, NULL, $4)`,
+      [ownerBId, tenantB, `pg-b-owner-${ownerBId}`, nowIso]
+    );
+    const ownerBHuman = {
+      id: ownerBId,
+      tenantId: tenantB,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const id1 = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-seat.test",
+      subject: `s1-${randomUUID()}`,
+      email: "pg-seat-1@example.test",
+      emailVerified: true,
+    });
+    const id2 = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-seat.test",
+      subject: `s2-${randomUUID()}`,
+      email: "pg-seat-2@example.test",
+      emailVerified: true,
+    });
+    const inv1 = await service.createInvitation(ownerBHuman, tenantB, {
+      email: "pg-seat-1@example.test",
+      roles: ["reviewer"],
+    });
+    const inv2 = await service.createInvitation(ownerBHuman, tenantB, {
+      email: "pg-seat-2@example.test",
+      roles: ["auditor"],
+    });
+    const seatRace = await Promise.allSettled([
+      service.acceptInvitation(
+        { identityId: id1, subject: `pg-s1`, verifiedEmail: "pg-seat-1@example.test" },
+        { token: inv1.delivery_token }
+      ),
+      service.acceptInvitation(
+        { identityId: id2, subject: `pg-s2`, verifiedEmail: "pg-seat-2@example.test" },
+        { token: inv2.delivery_token }
+      ),
+    ]);
+    expect(seatRace.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(seatRace.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect(await store.countActiveHumanSeats(tenantB)).toBe(1);
   });
 
 });

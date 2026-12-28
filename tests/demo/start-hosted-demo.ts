@@ -151,6 +151,7 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/006_durable_notification_envelopes.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/007_durable_billing_and_seat_caps.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));

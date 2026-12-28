@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { Client, Pool } from "pg";
+import { RazorpayBillingProvider, SubscriptionManager } from "@handrail/billing";
 import {
   EncryptedNotificationQueue,
   HttpRelayNotificationProvider,
@@ -508,6 +509,37 @@ async function main() {
     process.env.HANDRAIL_PUBLIC_URL?.trim() ||
     (cfg.oidc?.redirectUri ? new URL(cfg.oidc.redirectUri).origin : `http://127.0.0.1:${cfg.port}`);
 
+  const subscriptionManager = new SubscriptionManager();
+  const rzpKeyId = resolveSecretValue(process.env, "RAZORPAY_KEY_ID");
+  const rzpKeySecret = resolveSecretValue(process.env, "RAZORPAY_KEY_SECRET");
+  const rzpWebhookSecret = resolveSecretValue(process.env, "RAZORPAY_WEBHOOK_SECRET");
+  if (rzpKeyId || rzpKeySecret || rzpWebhookSecret) {
+    if (!rzpKeyId || !rzpKeySecret || !rzpWebhookSecret) {
+      throw new Error(
+        "Startup aborted (PR-B): RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET must all be set together"
+      );
+    }
+    let planMapping: Record<string, string> = {};
+    const rawPlanMap = process.env.RAZORPAY_PLAN_MAP_JSON?.trim();
+    if (rawPlanMap) {
+      const parsed = JSON.parse(rawPlanMap) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Startup aborted (PR-B): RAZORPAY_PLAN_MAP_JSON must be a JSON object");
+      }
+      planMapping = parsed as Record<string, string>;
+    }
+    subscriptionManager.registerProvider(
+      new RazorpayBillingProvider({
+        keyId: rzpKeyId,
+        keySecret: rzpKeySecret,
+        webhookSecret: rzpWebhookSecret,
+        planMapping,
+        internationalCheckoutEnabled: process.env.RAZORPAY_INTERNATIONAL_ENABLED === "true",
+        allowHttpLoopback: !cfg.isProd,
+      })
+    );
+  }
+
   const app = await buildControlPlaneApp({
     store,
     service,
@@ -516,6 +548,7 @@ async function main() {
     edgeTokensByToken: cfg.edgeTokensByToken,
     oidc: cfg.oidc,
     wakeupHub,
+    subscriptionManager,
     notificationQueue,
     invitationAcceptBaseUrl,
     logger: true,

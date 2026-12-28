@@ -140,12 +140,13 @@ export interface OrganizationInvitationInfo {
 export interface NotificationDeliveryInfo {
   id: string;
   kind: string;
-  status: "queued" | "delivered" | "expired" | "failed";
+  status: "pending" | "sending" | "delivered" | "expired" | "failed";
   key_id: string;
   created_at: string;
   expires_at: string;
   delivered_at: string | null;
   attempts: number;
+  max_attempts?: number;
 }
 
 export interface OrganizationUsageInfo {
@@ -159,27 +160,75 @@ export interface OrganizationUsageInfo {
   target_writes_authorized: false;
 }
 
+export interface BillingPlanInfo {
+  plan_code: string;
+  plan_version: number;
+  display_name: string;
+  billing_interval: "month" | "year";
+  currency: "INR" | "USD";
+  base_amount_minor: number;
+  per_seat_amount_minor: number;
+  monthly_proposal_quota: number;
+  max_active_edges: number;
+  max_active_seats: number;
+  evidence_retention_days: number;
+  target_writes_authorized: false;
+}
+
+export interface BillingInvoiceInfo {
+  id: string;
+  provider: string;
+  provider_invoice_id: string;
+  amount_minor: number;
+  currency: string;
+  status: string;
+  period_start: string;
+  period_end: string;
+  created_at: string;
+}
+
+export interface BillingAuditInfo {
+  id: string;
+  event_type: string;
+  provider: string;
+  provider_event_id: string | null;
+  from_state: string | null;
+  to_state: string | null;
+  plan_code: string;
+  plan_version: number;
+  occurred_at: string;
+  recorded_at: string;
+}
+
 export interface OrganizationSubscriptionInfo {
   active_human_seats?: number | null;
   subscription: {
     id: string;
     plan_code: string;
     plan_version: number;
+    billing_interval?: "month" | "year";
+    currency?: "INR" | "USD";
+    base_amount_minor?: number;
+    per_seat_amount_minor?: number;
+    max_active_seats?: number;
+    monthly_proposal_quota?: number;
     state: string;
     provider: string;
+    provider_subscription_id?: string | null;
     grace_until: string | null;
+    disputed?: boolean;
+    cancel_at_period_end?: boolean;
+    cancelled_at?: string | null;
+    last_reconciled_at?: string | null;
+    reconciliation_status?: "ok" | "drift_detected" | "provider_error";
     read_only_enforced: boolean;
     target_writes_authorized: false;
   };
-  plan: {
-    plan_code: string;
-    display_name: string;
-    monthly_proposal_quota: number;
-    max_active_edges: number;
-    max_active_seats: number;
-    evidence_retention_days: number;
-    target_writes_authorized: false;
-  };
+  plan: BillingPlanInfo;
+  available_plans?: BillingPlanInfo[];
+  invoices?: BillingInvoiceInfo[];
+  billing_audit?: BillingAuditInfo[];
+  international_checkout_enabled?: boolean;
   g7_customer_writes_enabled: boolean;
 }
 
@@ -653,6 +702,27 @@ export const consoleApi = {
     requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),
   getOrganizationSubscription: (orgId: string) =>
     requestJson<OrganizationSubscriptionInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/subscription`),
+  startBillingCheckout: (orgId: string, body: { provider?: string; plan_code: string; currency?: "INR" | "USD"; seat_count?: number }) =>
+    requestJson<{ checkout: { provider: string; provider_subscription_id: string; checkout_url: string | null; status: string } }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/checkout`,
+      body,
+      true
+    ),
+  reconcileBilling: (orgId: string) =>
+    requestJson<{ reconciled: boolean; drifted: boolean }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/reconcile`,
+      {},
+      true
+    ),
+  cancelBillingSubscription: (orgId: string, cancelAtPeriodEnd = true, reason = "Customer requested cancellation") =>
+    requestJson<{ cancelled: boolean; cancel_at_period_end: boolean }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/cancel`,
+      { cancel_at_period_end: cancelAtPeriodEnd, reason },
+      true
+    ),
   getDemoStatus: async (): Promise<DemoStatusInfo | null> => {
     try {
       const res = await fetch("/demo/status", { credentials: "include" });

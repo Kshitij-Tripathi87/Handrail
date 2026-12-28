@@ -25,8 +25,64 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length === 0) {
       throw new HandrailError("INVALID_REQUEST", "Idempotency-Key header is required");
     }
-    const res = await opts.service.createChangeProposal(agent, idempotencyKey, req.body);
-    if (!res.duplicate) {
+
+    const nowIso = new Date(clockNow()).toISOString();
+    const periodKey = nowIso.slice(0, 7);
+    let reservationId: string | null = null;
+    if (opts.store.sweepExpiredSubscriptionGrace && opts.store.reserveDurableQuota) {
+      const sub = await opts.store.sweepExpiredSubscriptionGrace(agent.tenantId, nowIso);
+      if (sub.read_only_enforced) {
+        throw new HandrailError(
+          "FORBIDDEN",
+          `Organization subscription is in '${sub.state}' read-only state; new proposals are paused while audit evidence remains accessible`
+        );
+      }
+      const reserved = await opts.store.reserveDurableQuota({
+        tenantId: agent.tenantId,
+        metric: "proposal.submitted",
+        periodKey,
+        quantity: 1,
+        limit: sub.monthly_proposal_quota,
+        nowIso,
+      });
+      if (!reserved.allowed) {
+        throw new HandrailError(
+          "RATE_LIMITED",
+          `Monthly proposal quota (${sub.monthly_proposal_quota}) reached for period ${periodKey}`
+        );
+      }
+      reservationId = reserved.reservation?.id ?? null;
+    }
+
+    let res: Awaited<ReturnType<typeof opts.service.createChangeProposal>>;
+    try {
+      res = await opts.service.createChangeProposal(agent, idempotencyKey, req.body);
+    } catch (err) {
+      if (reservationId && opts.store.releaseDurableQuota) {
+        await opts.store
+          .releaseDurableQuota({ tenantId: agent.tenantId, reservationId, nowIso: new Date(clockNow()).toISOString() })
+          .catch(() => undefined);
+      }
+      throw err;
+    }
+
+    if (res.duplicate) {
+      if (reservationId && opts.store.releaseDurableQuota) {
+        await opts.store
+          .releaseDurableQuota({ tenantId: agent.tenantId, reservationId, nowIso: new Date(clockNow()).toISOString() })
+          .catch(() => undefined);
+      }
+    } else {
+      if (reservationId && opts.store.settleDurableQuota) {
+        await opts.store
+          .settleDurableQuota({
+            tenantId: agent.tenantId,
+            reservationId,
+            actualQuantity: 1,
+            nowIso: new Date(clockNow()).toISOString(),
+          })
+          .catch(() => undefined);
+      }
       telemetry.inc("handrail_proposals_submitted_total");
       wakeupHub.notify(res.proposal.tenant_id, res.proposal.environment_id);
       await recordUsageEventSafe({

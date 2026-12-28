@@ -25,6 +25,7 @@ services:
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
       - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
       - ../../db/migrations/008_durable_notification_envelopes.sql:/docker-entrypoint-initdb.d/008_durable_notification_envelopes.sql:ro
+      - ../../db/migrations/009_durable_billing_and_seat_caps.sql:/docker-entrypoint-initdb.d/009_durable_billing_and_seat_caps.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/999_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
