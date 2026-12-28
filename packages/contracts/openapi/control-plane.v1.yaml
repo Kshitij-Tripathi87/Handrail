@@ -25,7 +25,12 @@ components:
       type: apiKey
       in: cookie
       name: handrail_cp_session
-      description: Signed HTTP-only OIDC observer session cookie (30-min TTL).
+      description: Signed HTTP-only human session cookie (30-min TTL).
+    CsrfToken:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+      description: CSRF token returned by GET /auth/csrf for cookie-authenticated state changes.
   schemas:
     ErrorResponse:
       type: object
@@ -147,6 +152,77 @@ components:
         status: { $ref: "#/components/schemas/ProposalState" }
         request_digest: { type: string }
         duplicate: { type: boolean }
+    LocalLoginRequest:
+      type: object
+      required: [tenant_id, username, password]
+      properties:
+        tenant_id: { type: string, minLength: 1 }
+        username: { type: string, minLength: 1 }
+        password: { type: string, format: password, writeOnly: true }
+      description: Local development login only; this endpoint is disabled in production.
+    LocalLoginResponse:
+      type: object
+      required: [id, tenant_id, role, mfa_verified, subject]
+      properties:
+        id: { type: string }
+        tenant_id: { type: string, format: uuid }
+        role: { type: string }
+        mfa_verified: { type: boolean }
+        subject: { type: string }
+    PolicyRuleSetV2:
+      type: object
+      additionalProperties: false
+      required: [schema_version, policy_id, version, environment, valid_until, default_decision, rules]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        policy_id: { type: string, minLength: 1 }
+        version: { type: integer, minimum: 1 }
+        environment: { type: string, minLength: 1 }
+        valid_until: { type: string, format: date-time }
+        default_decision: { type: string, const: deny }
+        rules:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [action, decision]
+            properties:
+              action: { type: string, minLength: 1 }
+              allowed_environments:
+                type: array
+                items: { type: string, minLength: 1 }
+              max_rows_override: { type: integer, minimum: 1 }
+              decision: { type: string, enum: [allow, deny, require_approval] }
+              approver_role: { type: string, minLength: 1, default: reviewer }
+              approval_ttl_seconds: { type: integer, minimum: 1, default: 900 }
+    KillSwitchRequest:
+      type: object
+      required: [active]
+      properties:
+        active: { type: boolean }
+        reason: { type: string }
+    WebhookSubscriptionRequest:
+      type: object
+      required: [url, secret]
+      properties:
+        url: { type: string, format: uri }
+        secret: { type: string, minLength: 1, writeOnly: true }
+    BillingCheckoutRequest:
+      type: object
+      additionalProperties: false
+      required: [plan_code]
+      properties:
+        provider: { type: string, minLength: 1, maxLength: 64, default: razorpay }
+        plan_code: { type: string, minLength: 1, maxLength: 64 }
+        currency: { type: string, enum: [INR, USD], default: INR }
+        seat_count: { type: integer, minimum: 1, maximum: 10000 }
+        customer_email: { type: string, format: email }
+    BillingCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        cancel_at_period_end: { type: boolean, default: true }
+        reason: { type: string, minLength: 3, maxLength: 500, default: Customer requested cancellation }
 paths:
   /health:
     get:
@@ -195,6 +271,27 @@ paths:
           description: Session established and redirected to /
         "401":
           description: Invalid state, nonce, issuer, audience, expiry, or signature
+  /auth/login:
+    post:
+      summary: Authenticate a local development user and issue a signed human session cookie
+      description: Disabled in production; production human access uses configured OIDC.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LocalLoginRequest" }
+      responses:
+        "200":
+          description: Local development session established
+          headers:
+            Set-Cookie:
+              description: Signed HTTP-only handrail_cp_session cookie.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LocalLoginResponse" }
+        "401": { description: Invalid credentials }
+        "503": { description: Local login disabled in production }
   /auth/me:
     get:
       summary: Read authenticated human principal and current server-resolved tenant membership roles
@@ -383,6 +480,27 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Environment created with signed initial policy }
+  /v1/environments/{id}/kill-switch:
+    post:
+      summary: Activate or clear an environment emergency kill switch
+      description: Activation stops new dispatch; clearing requires Control Plane administration. This endpoint never enables Gate G7.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KillSwitchRequest" }
+      responses:
+        "200": { description: Kill-switch state updated and affected proposals reported }
+        "400": { description: Missing or invalid active field }
+        "403": { description: Control Plane administrator role required }
   /v1/agents:
     get:
       summary: List registered agent identities (token hashes omitted)
@@ -394,6 +512,21 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Agent registered }
+  /v1/agents/{id}/revoke:
+    post:
+      summary: Revoke an agent identity and its bearer credential
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent credential revoked }
+        "403": { description: Control Plane administrator role required }
+        "404": { description: Agent not found in the active tenant }
   /v1/agent-runs:
     post:
       summary: Create a bounded, durable multi-step agent run
@@ -793,6 +926,65 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Tenant usage summary }
+  /v1/organizations/{id}/billing/checkout:
+    post:
+      summary: Start a provider checkout for a versioned tenant plan
+      description: Checkout is pending until a verified provider webhook or reconciliation updates entitlements. Billing never grants execution authority.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingCheckoutRequest" }
+      responses:
+        "200": { description: Provider checkout session created and persisted as pending }
+        "403": { description: Organization owner role required }
+        "404": { description: Organization or billing plan not found }
+        "503": { description: Configured billing provider or durable billing storage unavailable }
+  /v1/organizations/{id}/billing/reconcile:
+    post:
+      summary: Reconcile the tenant subscription with the configured payment provider
+      description: Records provider state and drift; it does not itself confirm settlement or enable target writes.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Provider state reconciled and drift result recorded }
+        "403": { description: Organization owner or security administrator role required }
+        "409": { description: No linked provider subscription to reconcile }
+        "503": { description: Provider or durable billing storage unavailable }
+  /v1/organizations/{id}/billing/cancel:
+    post:
+      summary: Request immediate or period-end subscription cancellation
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingCancelRequest" }
+      responses:
+        "200": { description: Cancellation request recorded and provider cancellation requested when configured }
+        "403": { description: Organization owner role required }
+        "503": { description: Durable billing storage unavailable }
   /v1/organizations/{id}/subscription:
     get:
       summary: View tenant subscription, plan entitlements, and read-only Gate G7 readiness
@@ -857,6 +1049,28 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Organization provisioned and bound to active session }
+  /v1/policies/{id}/publish:
+    post:
+      summary: Validate, sign, and publish the next deterministic policy version
+      description: Requires policy_admin or org_owner; publication invalidates open proposals approved against an older policy version.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicyRuleSetV2" }
+      responses:
+        "200": { description: Signed policy published and affected proposals invalidated }
+        "400": { description: Invalid policy ruleset }
+        "403": { description: Policy administrator or organization owner role required }
+        "404": { description: Environment not found }
   /v1/policies/{id}/simulate:
     post:
       summary: Deterministically simulate active or draft policy evaluation without side effects
@@ -879,6 +1093,22 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Notification delivery log (never returns raw tokens) }
+  /v1/webhooks/subscriptions:
+    post:
+      summary: Register an authenticated outbound webhook subscription
+      description: URL policy and secret handling are enforced by the service; the supplied signing secret is write-only.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionRequest" }
+      responses:
+        "200": { description: Webhook subscription registered }
+        "400": { description: URL and secret are required or URL policy rejected the endpoint }
+        "403": { description: Organization owner or security administrator role required }
   /v1/billing/webhooks/{provider}:
     post:
       summary: Receive cryptographically signed provider billing webhook (idempotently deduplicated; never enables G7)
