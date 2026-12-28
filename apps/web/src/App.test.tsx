@@ -127,7 +127,7 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
     });
     expect(loginCsrfHeader).toBe("anonymous-csrf-token");
-    expect(screen.getByText(/Maya Lin \(org_owner\)/)).toBeTruthy();
+    expect(screen.getByText(/maya\.lin@northstar\.demo \(org_owner\)/)).toBeTruthy();
   });
 
   it("loads live PENDING_REVIEW proposal diff and completes CSRF-protected human approval modal", async () => {
