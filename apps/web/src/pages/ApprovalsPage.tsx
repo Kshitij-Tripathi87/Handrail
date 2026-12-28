@@ -34,6 +34,8 @@ export function ApprovalsPage({
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
   const [modalAction, setModalAction] = useState<"approve" | "reject" | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -55,6 +57,8 @@ export function ApprovalsPage({
       if (items.length === 0) {
         setDetail(null);
         setEventsData(null);
+        setDetailError(null);
+        setEventsError(null);
       }
     } catch (e: unknown) {
       setLoadError(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Failed to load approval queue");
@@ -68,23 +72,49 @@ export function ApprovalsPage({
   }, [loadQueue]);
 
   useEffect(() => {
-    if (!selectedId || !session) return;
+    if (!selectedId || !session) {
+      setDetail(null);
+      setEventsData(null);
+      setDetailError(null);
+      setEventsError(null);
+      return;
+    }
     let active = true;
+    setDetail(null);
+    setEventsData(null);
+    setDetailError(null);
+    setEventsError(null);
     void consoleApi
       .getProposal(selectedId)
       .then((d) => {
-        if (active) setDetail(d);
+        if (active) {
+          setDetail(d);
+          setDetailError(null);
+        }
       })
-      .catch(() => {
-        if (active) setDetail(null);
+      .catch((e: unknown) => {
+        if (active) {
+          setDetail(null);
+          setDetailError(
+            e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Failed to load proposal details"
+          );
+        }
       });
     void consoleApi
       .getProposalEvents(selectedId)
       .then((ev) => {
-        if (active) setEventsData(ev);
+        if (active) {
+          setEventsData(ev);
+          setEventsError(null);
+        }
       })
-      .catch(() => {
-        if (active) setEventsData(null);
+      .catch((e: unknown) => {
+        if (active) {
+          setEventsData(null);
+          setEventsError(
+            e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Failed to load proposal audit events"
+          );
+        }
       });
     return () => {
       active = false;
@@ -204,6 +234,16 @@ export function ApprovalsPage({
       {loadError && (
         <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
           {loadError}
+        </div>
+      )}
+      {detailError && (
+        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          Proposal details unavailable: {detailError}
+        </div>
+      )}
+      {eventsError && (
+        <div role="alert" className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          Proposal audit events unavailable: {eventsError}
         </div>
       )}
       {notice && (

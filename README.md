@@ -24,7 +24,7 @@ A new organization administrator signs in via OIDC, creates or selects an organi
 1. **Systems & Environments** (`/systems`): inspect the shadow-only boundary, enroll an outbound-only Edge Gateway with a short-lived one-time token, deploy via Docker Compose (`deploy/compose/compose.pilot-edge.yaml`) or Kubernetes Helm (`deploy/helm/edge-gateway`), and verify real heartbeat check-in (`Waiting for first heartbeat` until an authenticated heartbeat arrives).
 2. **Agents** (`/agents`): register a dedicated environment-scoped agent identity (shadow-only agents are server-clamped to `propose, read`), copy the one-time bearer token into `HANDRAIL_TOKEN`, and run the **TypeScript SDK**, **Python SDK**, or **HTTP (curl)** quickstart for `customer.set_support_tier@1`.
 3. **Actions & Evidence** (`/actions`, `/evidence`): inspect the policy decision, human-readable redacted diff, 5-stage lifecycle trace, and download a portable SHA-256 evidence bundle for offline verification (`@handrail/verify`).
-4. **Organization & Usage** (`/organization`, `/billing`): invite separate reviewers, policy/security administrators, and read-only auditors, and view current active human seat counts and monthly proposal usage (commercial checkout and seat-day invoicing are deferred; commercial plans never authorize target writes).
+4. **Organization & Usage** (`/organization`, `/billing`): invite separate reviewers, policy/security administrators, and read-only auditors, and view current active human seat counts and monthly proposal usage. Provider-backed checkout, cancellation, webhook processing, and subscription reconciliation routes are implemented when a billing provider is configured; monthly seat-day proration, automated tax invoicing, and a scheduled reconciliation worker remain deferred. Commercial plans never authorize target writes.
 
 ## Synthetic Demo
 
@@ -60,7 +60,7 @@ Run `pnpm demo:live --smoke-exit` to check that a stale attempt produces zero ta
 | `packages/evidence/`, `packages/verify/`, `packages/observability/` | Hash-chained audit receipts, standalone air-gapped zero-dep offline verifier (`@handrail/verify`), Prometheus & OTLP telemetry |
 | `packages/sdk/`, `packages/sdk-python/` | TypeScript (`@handrail/sdk`) and Python (`handrail-sdk`) client SDKs |
 | `examples/demo-agent/` | Scripted deterministic TypeScript demo client example |
-| `db/` | Control Plane PostgreSQL migrations (`002..007`, baseline `001` retired in v2 cutover), MySQL schema, SQLite schemas, and synthetic target fixtures |
+| `db/` | Control Plane PostgreSQL migrations (`002..009`, including durable encrypted notification envelopes (`008`) and billing/seat caps (`009`); baseline `001` retired in v2 cutover), MySQL schema, SQLite schemas, and synthetic target fixtures |
 | `deploy/` | Hardened Node 24 Dockerfiles, split Compose manifests (`local-demo`, `pilot-control-plane`, `pilot-edge`), Kubernetes Helm chart, and runtime SQL role templates |
 | `scripts/` | Pilot read-only verifier, PostgreSQL backup/restore rehearsal, and independent black-box probe runner |
 | `tests/` | Schema parity, multi-engine adapter contracts, integration, security boundaries, PG16 FORCE RLS/concurrency, chaos, fuzz, pilot shadow, load, and Playwright OIDC E2E |

@@ -383,9 +383,11 @@ export function ActionsPage({
           setBusy(true);
           setErr(null);
           try {
-            await consoleApi.reconcileProposal(reconcileTarget.id, "APPLIED", attestation);
+            const targetId = reconcileTarget.id;
+            await consoleApi.reconcileProposal(targetId, "APPLIED", attestation);
             setReconcileTarget(null);
-            await load();
+            await Promise.all([load(), onRefreshDemo()]);
+            if (selectedId === targetId) await loadSelected(targetId);
           } catch (e: unknown) {
             setErr(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Reconciliation failed");
           } finally {

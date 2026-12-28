@@ -104,13 +104,21 @@ export function PoliciesPage({ session }: { session: SessionInfo | null }) {
     if (!selectedEnvId) return;
     setSubmitting(true);
     setErr(null);
+    setSimResult(null);
     try {
       let draft: Record<string, unknown> | undefined;
-      try {
-        const parsed = JSON.parse(rulesText) as Record<string, unknown>;
-        if (parsed && Object.keys(parsed).length > 0) draft = parsed;
-      } catch {
-        // Fall back to active server policy if draft JSON is incomplete
+      const draftText = rulesText.trim();
+      if (draftText.length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(draftText) as unknown;
+        } catch {
+          throw new Error("Draft policy JSON is invalid. Correct the JSON before running the simulation.");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Draft policy must be a JSON object. Correct it before running the simulation.");
+        }
+        draft = parsed as Record<string, unknown>;
       }
       const res = await consoleApi.simulatePolicy(selectedEnvId, {
         action_name: simAction.trim(),

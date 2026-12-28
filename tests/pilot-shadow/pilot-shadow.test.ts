@@ -701,7 +701,10 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     const spec = parseYamlDocument(raw) as {
       openapi: string;
       paths: Record<string, unknown>;
-      components: { schemas: { ErrorResponse: { properties: { error: { properties: { code: { enum: string[] } } } } } } };
+      components: {
+        securitySchemes: Record<string, unknown>;
+        schemas: { ErrorResponse: { properties: { error: { properties: { code: { enum: string[] } } } } } };
+      };
     };
     expect(spec.openapi).toBe("3.1.0");
     for (const requiredPath of [
@@ -716,12 +719,36 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       "/v1/change-proposals/{id}",
       "/v1/change-proposals/{id}/events",
       "/v1/environments",
+      "/auth/login",
+      "/v1/agents/{id}/revoke",
+      "/v1/environments/{id}/kill-switch",
+      "/v1/organizations/{id}/billing/checkout",
+      "/v1/organizations/{id}/billing/reconcile",
+      "/v1/organizations/{id}/billing/cancel",
+      "/v1/policies/{id}/publish",
+      "/v1/webhooks/subscriptions",
       "/v1/audit/exports",
       "/edge/v1/work/claim",
       "/edge/v1/work/complete",
     ]) {
       expect(spec.paths).toHaveProperty(requiredPath);
     }
+
+    const requiredOperations: Array<[string, "get" | "post" | "put" | "patch" | "delete"]> = [
+      ["/auth/login", "post"],
+      ["/v1/agents/{id}/revoke", "post"],
+      ["/v1/environments/{id}/kill-switch", "post"],
+      ["/v1/organizations/{id}/billing/checkout", "post"],
+      ["/v1/organizations/{id}/billing/reconcile", "post"],
+      ["/v1/organizations/{id}/billing/cancel", "post"],
+      ["/v1/policies/{id}/publish", "post"],
+      ["/v1/webhooks/subscriptions", "post"],
+    ];
+    for (const [path, method] of requiredOperations) {
+      const pathItem = spec.paths[path] as Record<string, unknown>;
+      expect(pathItem?.[method], `${method.toUpperCase()} ${path} must be documented`).toBeDefined();
+    }
+    expect(spec.components.securitySchemes).toHaveProperty("CsrfToken");
 
     const documentedCodes = new Set(spec.components.schemas.ErrorResponse.properties.error.properties.code.enum);
     for (const code of CanonicalErrorCode.options) {
