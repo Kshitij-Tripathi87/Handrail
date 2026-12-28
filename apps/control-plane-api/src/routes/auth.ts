@@ -289,8 +289,11 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       role: primaryRole,
       roles: resolvedRoles,
       mfaVerified: user.mfa_verified,
-      mfaVerifiedViaIdp: user.mfa_verified,
-      mfaVerifiedAtMs: user.mfa_verified ? issuedAtMs : undefined,
+      // A local development password record is not proof of an IdP MFA ceremony.
+      // Keep that assurance channel explicitly false; production write/admin checks
+      // accept only a fresh, cryptographically verified OIDC MFA claim.
+      mfaVerifiedViaIdp: false,
+      mfaVerifiedAtMs: undefined,
       authMethod: "local_dev",
       subject: user.external_subject,
       issuedAtMs,
