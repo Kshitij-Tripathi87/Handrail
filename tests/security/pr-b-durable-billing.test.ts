@@ -55,47 +55,47 @@ describe("PR-B durable billing, Razorpay lifecycle, atomic seat caps & quota res
     const login = async (username: string) => {
       // Match the browser contract: bootstrap anonymous CSRF, bind login to that
       // cookie/token pair, then mint a fresh token bound to the authenticated session.
+      const cookieJar = new Map<string, string>();
+      const mergeSetCookies = (setCookie: string | string[] | undefined) => {
+        const values = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+        for (const raw of values) {
+          const pair = String(raw).split(";")[0];
+          const separator = pair.indexOf("=");
+          if (separator > 0) cookieJar.set(pair.slice(0, separator), pair.slice(separator + 1));
+        }
+      };
+      const cookieHeader = () =>
+        Array.from(cookieJar, ([name, value]) => `${name}=${value}`).join("; ");
+
       const anonymousCsrfRes = await app.inject({ method: "GET", url: "/auth/csrf" });
       if (anonymousCsrfRes.statusCode !== 200) {
         throw new Error(`Anonymous CSRF bootstrap failed: ${anonymousCsrfRes.statusCode}`);
       }
-      const anonymousCookies = (Array.isArray(anonymousCsrfRes.headers["set-cookie"])
-        ? anonymousCsrfRes.headers["set-cookie"]
-        : [anonymousCsrfRes.headers["set-cookie"]]
-      )
-        .filter(Boolean)
-        .map((value) => String(value).split(";")[0]);
+      mergeSetCookies(anonymousCsrfRes.headers["set-cookie"]);
       const anonymousToken = (anonymousCsrfRes.json() as { csrfToken: string }).csrfToken;
 
       const r = await app.inject({
         method: "POST",
         url: "/auth/login",
-        headers: { cookie: anonymousCookies.join("; "), "x-csrf-token": anonymousToken },
+        headers: { cookie: cookieHeader(), "x-csrf-token": anonymousToken },
         payload: { tenant_id: harness.tenantAId, username, password: "correct-horse-battery" },
       });
       if (r.statusCode !== 200) {
         throw new Error(`Login failed for ${username}: ${r.statusCode} ${r.body}`);
       }
-      const sessionCookies = (Array.isArray(r.headers["set-cookie"]) ? r.headers["set-cookie"] : [r.headers["set-cookie"]])
-        .filter(Boolean)
-        .map((value) => String(value).split(";")[0]);
-      const authenticatedCookies = [...anonymousCookies, ...sessionCookies].join("; ");
+      mergeSetCookies(r.headers["set-cookie"]);
+
       const csrfRes = await app.inject({
         method: "GET",
         url: "/auth/csrf",
-        headers: { cookie: authenticatedCookies },
+        headers: { cookie: cookieHeader() },
       });
       if (csrfRes.statusCode !== 200) {
         throw new Error(`Authenticated CSRF bootstrap failed: ${csrfRes.statusCode}`);
       }
-      const csrfCookie = (Array.isArray(csrfRes.headers["set-cookie"])
-        ? csrfRes.headers["set-cookie"]
-        : [csrfRes.headers["set-cookie"]]
-      )
-        .filter(Boolean)
-        .map((value) => String(value).split(";")[0]);
+      mergeSetCookies(csrfRes.headers["set-cookie"]);
       return {
-        cookie: [...anonymousCookies, ...sessionCookies, ...csrfCookie].join("; "),
+        cookie: cookieHeader(),
         csrf: (csrfRes.json() as { csrfToken: string }).csrfToken,
       };
     };
