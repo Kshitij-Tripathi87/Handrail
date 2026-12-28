@@ -114,7 +114,7 @@ describe("OverviewPage data truthfulness", () => {
       expect(screen.getByText("Loading overview data…")).toBeTruthy();
       expect(screen.getByText("Loading recent agent proposals…")).toBeTruthy();
     });
-    expect(screen.queryByText("No proposals received yet.")).toBeNull();
+    expect(screen.queryByText(/No proposals received yet/)).toBeNull();
     expect(screen.getAllByText("…").length).toBeGreaterThan(0);
 
     resolveProposals(jsonResponse({ proposals: [] }));
