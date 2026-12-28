@@ -4,7 +4,6 @@ import {
   ArrowRight,
   BadgeCheck,
   Building2,
-  KeyRound,
   LockKeyhole,
   ShieldCheck,
   Sparkles,
