@@ -17,6 +17,15 @@ pnpm -r --filter '!@handrail/tests' test
 pnpm --filter @handrail/tests test
 ```
 
+## First-Customer Activation (Shadow-Only Default)
+
+A new organization administrator signs in via OIDC, creates or selects an organization in the onboarding gate (provisioning a server-locked `pilot-shadow` environment and signed policy v1), and follows the live **Your first shadow proposal** checklist on **Overview**:
+
+1. **Systems & Environments** (`/systems`): inspect the shadow-only boundary, enroll an outbound-only Edge Gateway with a short-lived one-time token, deploy via Docker Compose (`deploy/compose/compose.pilot-edge.yaml`) or Kubernetes Helm (`deploy/helm/edge-gateway`), and verify real heartbeat check-in (`Waiting for first heartbeat` until an authenticated heartbeat arrives).
+2. **Agents** (`/agents`): register a dedicated environment-scoped agent identity (shadow-only agents are server-clamped to `propose, read`), copy the one-time bearer token into `HANDRAIL_TOKEN`, and run the **TypeScript SDK**, **Python SDK**, or **HTTP (curl)** quickstart for `customer.set_support_tier@1`.
+3. **Actions & Evidence** (`/actions`, `/evidence`): inspect the policy decision, human-readable redacted diff, 5-stage lifecycle trace, and download a portable SHA-256 evidence bundle for offline verification (`@handrail/verify`).
+4. **Organization & Usage** (`/organization`, `/billing`): invite separate reviewers, policy/security administrators, and read-only auditors, and view current active human seat counts and monthly proposal usage (commercial checkout and seat-day invoicing are deferred; commercial plans never authorize target writes).
+
 ## Synthetic demo
 
 After building, run `pnpm demo:live` and open [Settings](http://127.0.0.1:4173/settings). Sign in with OIDC as the synthetic reviewer. In **Overview**, prepare a stale version or a lost acknowledgement. Approve the resulting proposal in **Approvals**, then open **Actions → Events** to inspect the decision and execution timeline. The stale case should end in **Stale**. The lost acknowledgement case should record reconciliation followed by **Applied** with verified readback.

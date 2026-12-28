@@ -6,14 +6,17 @@ import {
   Bot,
   Building2,
   CheckCircle2,
+  CreditCard,
   Database,
   FileText,
   FlaskConical,
   KeyRound,
   LayoutDashboard,
+  Menu,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import { OnboardingGate } from "./OnboardingGate";
 import { OrganizationPage } from "./OrganizationConsole";
@@ -27,6 +30,7 @@ import { SystemsPage } from "./pages/SystemsPage";
 import { AgentsPage } from "./pages/AgentsPage";
 import { EvaluationsPage } from "./pages/EvaluationsPage";
 import { EvidencePage } from "./pages/EvidencePage";
+import { BillingPage } from "./pages/BillingPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import {
   consoleApi,
@@ -50,25 +54,38 @@ interface AuthGateProps {
   onRefreshDemo: () => Promise<void>;
 }
 
-const NAV_ITEMS = [
-  { to: "/", label: "Overview", icon: LayoutDashboard },
-  { to: "/approvals", label: "Approvals", icon: ShieldCheck },
-  { to: "/actions", label: "Actions", icon: Activity },
-  { to: "/policies", label: "Policies", icon: Shield },
-  { to: "/systems", label: "Systems", icon: Database },
-  { to: "/agents", label: "Agents", icon: Bot },
-  { to: "/organization", label: "Organization", icon: Building2 },
-  { to: "/evaluations", label: "Evaluations", icon: FlaskConical },
-  { to: "/evidence", label: "Evidence", icon: FileText },
-  { to: "/settings", label: "Settings", icon: KeyRound },
+interface NavItem {
+  to: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  group: "Operations" | "Governance" | "Infrastructure" | "Account";
+  demoOnly?: boolean;
+}
+
+const NAV_ITEMS: readonly NavItem[] = [
+  { to: "/", label: "Overview", icon: LayoutDashboard, group: "Operations" },
+  { to: "/approvals", label: "Approvals", icon: ShieldCheck, group: "Operations" },
+  { to: "/actions", label: "Actions", icon: Activity, group: "Operations" },
+  { to: "/policies", label: "Policies", icon: Shield, group: "Governance" },
+  { to: "/evidence", label: "Evidence", icon: FileText, group: "Governance" },
+  { to: "/evaluations", label: "Evaluations", icon: FlaskConical, group: "Governance", demoOnly: true },
+  { to: "/systems", label: "Systems", icon: Database, group: "Infrastructure" },
+  { to: "/agents", label: "Agents", icon: Bot, group: "Infrastructure" },
+  { to: "/organization", label: "Organization", icon: Building2, group: "Account" },
+  { to: "/billing", label: "Usage & Billing", icon: CreditCard, group: "Account" },
+  { to: "/settings", label: "Settings", icon: KeyRound, group: "Account" },
 ];
+
+const NAV_GROUPS: ReadonlyArray<NavItem["group"]> = ["Operations", "Governance", "Infrastructure", "Account"];
 
 function NotFoundPage() {
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-3">
+    <div className="rounded-lg border border-[#dce3ec] bg-white p-6 space-y-3">
       <h1 className="text-lg font-semibold text-slate-900">Page not found</h1>
-      <p className="text-sm text-slate-600">The requested Handrail Console route does not exist.</p>
-      <Link to="/" className="inline-block text-sm font-medium text-sky-700 hover:underline">
+      <p className="text-sm text-slate-600">
+        The requested Handrail Console route does not exist or is unavailable in this mode.
+      </p>
+      <Link to="/" className="inline-block text-sm font-medium text-[#0b5cad] hover:underline">
         Return to Overview
       </Link>
     </div>
@@ -87,9 +104,26 @@ function ConsoleShell({
 }: AuthGateProps) {
   const location = useLocation();
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // Close mobile drawer on route navigation or Escape key
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileNavOpen]);
 
   const handleHeaderSwitch = async (tenantId: string) => {
     setSwitchError(null);
+    setSwitching(true);
     try {
       await consoleApi.switchActiveOrganization(tenantId);
       const updated = await consoleApi.me();
@@ -97,31 +131,63 @@ function ConsoleShell({
       await onRefreshIdentity();
     } catch (e: unknown) {
       setSwitchError(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Failed to switch organization");
+    } finally {
+      setSwitching(false);
     }
   };
 
+  const activeOrg = session ? identityOrgs.find((o) => o.tenant_id === session.tenant_id) : undefined;
+  const visibleNavItems = NAV_ITEMS.filter((item) => !item.demoOnly || demoStatus?.enabled);
+
   return (
     <div className="min-h-screen bg-[#f5f7fa] text-[#0f1c2e] flex flex-col overflow-x-hidden">
-      <header className="min-h-14 border-b border-[#dce3ec] bg-white px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 min-w-0 font-semibold text-[#0f1c2e]">
-          <ShieldAlert className="w-5 h-5 text-[#0b5cad]" />
-          <span>Handrail</span>
-          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+      <header className="min-h-14 border-b border-[#dce3ec] bg-white px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <button
+            type="button"
+            aria-label="Toggle navigation menu"
+            aria-expanded={mobileNavOpen}
+            aria-controls="handrail-sidebar-nav"
+            onClick={() => setMobileNavOpen((v) => !v)}
+            className="md:hidden inline-flex items-center justify-center rounded-md border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-100"
+          >
+            {mobileNavOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
+
+          <Link to="/" className="inline-flex items-center gap-2 font-semibold text-[#0f1c2e] hover:opacity-90">
+            <ShieldAlert className="w-5 h-5 text-[#0b5cad] shrink-0" />
+            <span>Handrail</span>
+          </Link>
+
+          <span
+            className={`rounded px-2 py-0.5 text-xs font-medium ${
+              session && isReadOnlyObserver(session)
+                ? "bg-sky-100 text-sky-900"
+                : demoStatus?.enabled
+                ? "bg-amber-100 text-amber-950"
+                : "bg-slate-100 text-slate-700"
+            }`}
+          >
             {session && isReadOnlyObserver(session)
               ? "SHADOW-ONLY OBSERVER"
               : demoStatus?.enabled
               ? "Synthetic Demo Console"
               : "Control Plane Console"}
           </span>
-          {session && identityOrgs.length === 1 && identityOrgs[0]?.tenant_id === session.tenant_id && (
-            <span className="text-sm">{identityOrgs[0].organization_name}</span>
+
+          {session && identityOrgs.length === 1 && activeOrg && (
+            <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-800 max-w-[180px] truncate">
+              {activeOrg.organization_name}
+            </span>
           )}
+
           {session && identityOrgs.length > 1 && (
             <select
               aria-label="Active organization"
+              disabled={switching}
               value={session.tenant_id}
               onChange={(e) => void handleHeaderSwitch(e.target.value)}
-              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-normal text-slate-800"
+              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-800 max-w-[200px] disabled:opacity-60"
             >
               {identityOrgs.map((org) => (
                 <option key={org.tenant_id} value={org.tenant_id}>
@@ -131,51 +197,76 @@ function ConsoleShell({
             </select>
           )}
         </div>
-        <div className="flex items-center gap-3 text-xs text-slate-600">
+
+        <div className="flex items-center gap-2.5 text-xs text-slate-600 min-w-0 max-w-full">
           {session ? (
-            <span className="inline-flex items-center gap-1 text-emerald-800 font-medium">
+            <Link
+              to="/settings"
+              className="inline-flex items-center gap-1.5 text-emerald-800 font-medium hover:underline min-w-0 max-w-full"
+            >
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span className="break-all">
+              <span className="truncate max-w-[240px] sm:max-w-none">
                 {session.subject} ({session.role})
               </span>
-            </span>
+            </Link>
           ) : unboundIdentity?.authenticated ? (
-            <span className="inline-flex items-center gap-1 text-sky-800 font-medium">
+            <span className="inline-flex items-center gap-1 text-sky-800 font-medium min-w-0">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{unboundIdentity.subject} (select organization)</span>
+              <span className="truncate">{unboundIdentity.subject} (select organization)</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 text-amber-800">
+            <Link to="/settings" className="inline-flex items-center gap-1 text-amber-800 font-medium hover:underline">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              Unauthenticated
-            </span>
+              <span>Unauthenticated</span>
+            </Link>
           )}
         </div>
       </header>
 
       <div className="flex-1 flex flex-col md:flex-row min-w-0">
-        <aside className="w-full md:w-56 border-b md:border-b-0 md:border-r border-[#dce3ec] bg-white p-3 sm:p-4">
-          <nav aria-label="Main navigation" className="space-y-1">
-            {NAV_ITEMS.filter((item) => item.to !== "/evaluations" || demoStatus?.enabled).map((item) => {
-              const Icon = item.icon;
-              const active = location.pathname === item.to;
+        <aside
+          id="handrail-sidebar-nav"
+          className={`${
+            mobileNavOpen ? "block" : "hidden"
+          } md:block w-full md:w-56 lg:w-60 shrink-0 border-b md:border-b-0 md:border-r border-[#dce3ec] bg-white px-3 py-3 sm:py-4`}
+        >
+          <nav aria-label="Main navigation" className="space-y-4">
+            {NAV_GROUPS.map((groupName) => {
+              const items = visibleNavItems.filter((item) => item.group === groupName);
+              if (items.length === 0) return null;
               return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className={`flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium ${
-                    active ? "bg-sky-50 text-[#0b5cad]" : "text-slate-700 hover:bg-slate-100"
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  {item.label}
-                </Link>
+                <div key={groupName} className="space-y-1">
+                  <div className="px-3 text-[11px] font-medium text-[#516278]">{groupName}</div>
+                  {items.map((item) => {
+                    const Icon = item.icon;
+                    const active =
+                      item.to === "/"
+                        ? location.pathname === "/"
+                        : location.pathname === item.to ||
+                          (item.to === "/organization" && location.pathname === "/invitations/accept");
+                    return (
+                      <Link
+                        key={item.to}
+                        to={item.to}
+                        aria-current={active ? "page" : undefined}
+                        className={`flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+                          active
+                            ? "bg-sky-50 text-[#0b5cad] ring-1 ring-inset ring-sky-200/80"
+                            : "text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
               );
             })}
           </nav>
         </aside>
 
-        <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-6xl">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-6xl w-full">
           {switchError && (
             <div role="alert" className="mb-4 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
               {switchError}
@@ -238,7 +329,11 @@ function ConsoleShell({
                 path="/invitations/accept"
                 element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
               />
-              <Route path="/evaluations" element={demoStatus?.enabled ? <EvaluationsPage /> : <NotFoundPage />} />
+              <Route path="/billing" element={<BillingPage session={session} />} />
+              <Route
+                path="/evaluations"
+                element={demoStatus?.enabled ? <EvaluationsPage /> : <NotFoundPage />}
+              />
               <Route path="/evidence" element={<EvidencePage session={session} />} />
               <Route
                 path="/settings"
