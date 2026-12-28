@@ -33,7 +33,7 @@ describe("@handrail/web Review Console", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Sign in to Handrail" })).toBeTruthy();
     });
-    expect(screen.getByRole("link", { name: /Continue with Single Sign-On/i })).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("link", { name: /Continue with Single Sign-On/i })).toBeTruthy());
     expect(screen.queryByRole("link", { name: "Overview" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
     expect(screen.queryByLabelText("Organisation / tenant ID")).toBeNull();
