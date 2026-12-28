@@ -469,13 +469,16 @@ jobs:
             exit 1
           fi
           touch /tmp/ci_priv.pem /tmp/ci_pub.pem /tmp/ci_bootstrap_pw /tmp/ci_database_url \
-            /tmp/ci_cookie_secret /tmp/ci_csrf_secret /tmp/ci_edge_token \
+            /tmp/ci_cookie_secret /tmp/ci_csrf_secret /tmp/ci_edge_token /tmp/ci_notif_key_hex \
             /tmp/ci_edge_db_url /tmp/ci_partner_pg_ca.pem
           CP_POSTGRES_SUPERUSER=handrail_cp_bootstrap CP_POSTGRES_PASSWORD_HOST_PATH=/tmp/ci_bootstrap_pw \
             DATABASE_URL_HOST_PATH=/tmp/ci_database_url COOKIE_SECRET_HOST_PATH=/tmp/ci_cookie_secret \
             CSRF_SECRET_HOST_PATH=/tmp/ci_csrf_secret HANDRAIL_SIGNING_KID=k1 \
             HANDRAIL_SIGNING_PRIVATE_KEY_HOST_PATH=/tmp/ci_priv.pem HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH=/tmp/ci_pub.pem \
             HANDRAIL_EDGE_TOKEN_HOST_PATH=/tmp/ci_edge_token \
+            HANDRAIL_NOTIFICATION_KEY_HEX_HOST_PATH=/tmp/ci_notif_key_hex \
+            HANDRAIL_EMAIL_RELAY_URL=https://mail-relay.example/v1/send \
+            HANDRAIL_EMAIL_FROM=no-reply@handrail.example \
             HANDRAIL_EDGE_ID=00000000-0000-4000-8000-000000000003 HANDRAIL_TENANT_ID=00000000-0000-4000-8000-000000000001 \
             HANDRAIL_ENVIRONMENT_ID=00000000-0000-4000-8000-000000000002 HANDRAIL_OIDC_ISSUER=https://idp.example \
             HANDRAIL_OIDC_CLIENT_ID=cid HANDRAIL_OIDC_ALLOWED_AUDITOR_GROUPS=handrail-observers \
@@ -612,6 +615,7 @@ jobs:
               psql "$SOURCE_DB_URL" -f /work/db/migrations/005_organization_lifecycle_and_discovery.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/006_billing_metering_and_subscriptions.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/007_edge_credentials_and_enrollment.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/008_durable_notification_envelopes.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
             '

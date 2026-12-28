@@ -102,6 +102,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig006);
     const mig007 = readFileSync(resolve(ROOT, "db/migrations/007_edge_credentials_and_enrollment.sql"), "utf8");
     await adminPool.query(mig007);
+    const mig008 = readFileSync(resolve(ROOT, "db/migrations/008_durable_notification_envelopes.sql"), "utf8");
+    await adminPool.query(mig008);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1128,6 +1130,81 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     const summaryB = await store.summarizeDurableUsage(tenantB);
     expect(summaryA["proposal.submitted"]).toBe(1);
     expect(summaryB["proposal.submitted"] ?? 0).toBe(0);
+  });
+
+  it("21. Enforces PG16 FORCE RLS, dedupe, atomic concurrent lease claim, and terminal ciphertext wipe CHECK on notification_envelopes", async () => {
+    const rlsCheck = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relrowsecurity, c.relforcerowsecurity
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = 'notification_envelopes'`
+    );
+    expect(rlsCheck.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+
+    const nowMs = clock.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const expIso = new Date(nowMs + 10 * 60_000).toISOString();
+    const makeEnv = (tenantId: string, key: string) => ({
+      id: randomUUID(),
+      tenantId,
+      kind: "invitation" as const,
+      idempotencyKey: key,
+      kid: "notif-k1",
+      ivHex: "aa".repeat(12),
+      authTagHex: "bb".repeat(16),
+      ciphertextBase64: Buffer.from("encrypted-payload").toString("base64"),
+      status: "pending" as const,
+      attempts: 0,
+      maxAttempts: 3,
+      leaseId: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: nowIso,
+      createdAt: nowIso,
+      expiresAt: expIso,
+      deliveredAt: null,
+      lastError: null,
+    });
+
+    const eA1 = makeEnv(tenantA, "pg-notif-a1");
+    const eA2 = makeEnv(tenantA, "pg-notif-a2");
+    const eB1 = makeEnv(tenantB, "pg-notif-b1");
+    const ins1 = await store.enqueueNotificationEnvelope(eA1);
+    const insDup = await store.enqueueNotificationEnvelope(makeEnv(tenantA, "pg-notif-a1"));
+    expect(ins1.duplicate).toBe(false);
+    expect(insDup.duplicate).toBe(true);
+    expect(insDup.envelope.id).toBe(eA1.id);
+    await store.enqueueNotificationEnvelope(eA2);
+    await store.enqueueNotificationEnvelope(eB1);
+
+    // Cross-tenant FORCE RLS isolation
+    const listA = await store.listNotificationEnvelopes(tenantA);
+    const listB = await store.listNotificationEnvelopes(tenantB);
+    expect(listA.map((e) => e.id).sort()).toEqual([eA1.id, eA2.id].sort());
+    expect(listB.map((e) => e.id)).toEqual([eB1.id]);
+
+    // Concurrent claim race: 5 replicas claiming from tenantA must claim each envelope strictly once
+    const leaseExp = new Date(nowMs + 30_000).toISOString();
+    const claims = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        store.claimNotificationEnvelopes({
+          tenantId: tenantA,
+          nowIso,
+          leaseId: randomUUID(),
+          leaseExpiresAtIso: leaseExp,
+          limit: 10,
+        })
+      )
+    );
+    const claimedIds = claims.flatMap((c) => c.claimed.map((e) => e.id));
+    expect(claimedIds).toHaveLength(2);
+    expect(new Set(claimedIds).size).toBe(2);
+
+    // DB CHECK constraint refuses terminal status with non-empty ciphertext
+    await expect(
+      adminPool.query(
+        `UPDATE public.notification_envelopes SET status = 'delivered' WHERE id = $1`,
+        [eB1.id]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
   });
 
 });

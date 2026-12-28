@@ -150,6 +150,7 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/003_production_identity_and_lifecycle.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/006_durable_notification_envelopes.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));
@@ -389,6 +390,7 @@ async function main() {
   const notificationQueue = new EncryptedNotificationQueue({
     keyId: "demo-notif-k1",
     encryptionKey: randomBytes(32),
+    store,
   });
   const mailSink = new InMemoryNotificationProvider();
 
