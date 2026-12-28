@@ -22,7 +22,10 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
     const periodKey = nowIso.slice(0, 7);
     const periodStartIso = `${periodKey}-01T00:00:00.000Z`;
 
-    if (opts.store.sweepExpiredSubscriptionGrace && opts.store.getCommittedDurableQuota) {
+    const hasDurableBilling = opts.store.hasDurableBillingStorage
+      ? opts.store.hasDurableBillingStorage()
+      : Boolean(opts.store.sweepExpiredSubscriptionGrace && opts.store.getCommittedDurableQuota);
+    if (hasDurableBilling && opts.store.sweepExpiredSubscriptionGrace && opts.store.getCommittedDurableQuota) {
       const sub = await opts.store.sweepExpiredSubscriptionGrace(human.tenantId, nowIso);
       const durableTotals = opts.store.summarizeDurableUsage
         ? await opts.store.summarizeDurableUsage(human.tenantId, periodStartIso)
@@ -74,7 +77,10 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
     const nowIso = new Date(clockNow()).toISOString();
     const activeHumanSeats = (await opts.store.countActiveHumanSeats?.(human.tenantId)) ?? null;
 
-    if (opts.store.sweepExpiredSubscriptionGrace && opts.store.listBillingPlans) {
+    const hasDurableBilling = opts.store.hasDurableBillingStorage
+      ? opts.store.hasDurableBillingStorage()
+      : Boolean(opts.store.sweepExpiredSubscriptionGrace && opts.store.listBillingPlans);
+    if (hasDurableBilling && opts.store.sweepExpiredSubscriptionGrace && opts.store.listBillingPlans) {
       const subscription = await opts.store.sweepExpiredSubscriptionGrace(human.tenantId, nowIso);
       const plans = await opts.store.listBillingPlans();
       const plan =
@@ -284,7 +290,10 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
       }
 
       const adapter = subscriptionManager.getProvider(provider);
-      if (adapter && opts.store.applyBillingWebhookAtomic) {
+      const hasDurableBilling = opts.store.hasDurableBillingStorage
+        ? opts.store.hasDurableBillingStorage()
+        : Boolean(opts.store.applyBillingWebhookAtomic);
+      if (adapter && hasDurableBilling && opts.store.applyBillingWebhookAtomic) {
         const event = adapter.verifyWebhook({ rawBody, headers });
         const applied = await opts.store.applyBillingWebhookAtomic({
           provider: event.provider,

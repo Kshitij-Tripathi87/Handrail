@@ -864,6 +864,7 @@ export interface ControlPlaneStore {
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
   listRecentDurableUsageEvents?(tenantId: string, limit?: number): Promise<DurableUsageEventRow[]>;
   countActiveHumanSeats?(tenantId: string): Promise<number | null>;
+  hasDurableBillingStorage?(): boolean;
   listBillingPlans?(): Promise<BillingPlanRow[]>;
   getOrCreateTenantSubscription?(tenantId: string, defaultPlanCode?: string, nowIso?: string): Promise<DurableTenantSubscriptionRow>;
   lookupTenantByProviderSubscription?(provider: string, providerSubscriptionId: string): Promise<string | null>;

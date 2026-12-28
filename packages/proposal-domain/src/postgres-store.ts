@@ -2675,9 +2675,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         throw new HandrailError("STATE_CONFLICT", "Organization is not accepting new memberships");
       }
 
-      // Serialize concurrent membership accepts per tenant and enforce durable active seat cap atomically.
+      // Serialize concurrent membership accepts per tenant with a transaction-local advisory lock
+      // (requires zero UPDATE privilege on `tenants` for least-privilege runtime roles)
+      // and lock tenant_subscriptions to enforce durable active seat caps atomically.
       // Pending invitations and suspended/revoked memberships NEVER consume billable seats.
-      await client.query(`SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, [tenantId]);
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('handrail_seat_cap:' || $1::text))`, [tenantId]);
       const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
       await this.ensureTenantSubscriptionTx(client, tenantId, defaultPlan, params.nowIso);
       const subLock = await client.query<{ max_active_seats: number }>(
@@ -4136,6 +4138,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     );
     const res = await client.query(`SELECT * FROM tenant_subscriptions WHERE tenant_id = $1 FOR UPDATE`, [tenantId]);
     return this.mapSubscriptionRow(res.rows[0]);
+  }
+
+  hasDurableBillingStorage(): boolean {
+    return true;
   }
 
   async listBillingPlans(): Promise<BillingPlanRow[]> {

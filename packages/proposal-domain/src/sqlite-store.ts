@@ -4307,6 +4307,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return this.mapSubscriptionRow(row);
   }
 
+  hasDurableBillingStorage(): boolean {
+    return this.hasDurableBillingSchema;
+  }
+
   async listBillingPlans(): Promise<BillingPlanRow[]> {
     if (!this.hasDurableBillingSchema) return Object.values(FALLBACK_BILLING_PLANS);
     const rows = this.db

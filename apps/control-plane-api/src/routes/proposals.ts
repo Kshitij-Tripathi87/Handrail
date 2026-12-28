@@ -29,7 +29,10 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     const nowIso = new Date(clockNow()).toISOString();
     const periodKey = nowIso.slice(0, 7);
     let reservationId: string | null = null;
-    if (opts.store.sweepExpiredSubscriptionGrace && opts.store.reserveDurableQuota) {
+    const hasDurableBilling = opts.store.hasDurableBillingStorage
+      ? opts.store.hasDurableBillingStorage()
+      : Boolean(opts.store.sweepExpiredSubscriptionGrace && opts.store.reserveDurableQuota);
+    if (hasDurableBilling && opts.store.sweepExpiredSubscriptionGrace && opts.store.reserveDurableQuota) {
       const sub = await opts.store.sweepExpiredSubscriptionGrace(agent.tenantId, nowIso);
       if (sub.read_only_enforced) {
         throw new HandrailError(
