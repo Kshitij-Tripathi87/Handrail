@@ -1292,8 +1292,12 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     expect(quotaAttempts.filter((a) => !a.allowed)).toHaveLength(5);
     expect(await store.getCommittedDurableQuota(tenantB, "proposal.submitted", periodKey)).toBe(3);
 
-    // Atomic seat-cap race on tenantB (cap at 1 active human seat; 2 concurrent accepts -> strictly 1 succeeds)
-    await adminPool.query(`UPDATE public.tenant_subscriptions SET max_active_seats = 1 WHERE tenant_id = $1`, [tenantB]);
+    // Atomic seat-cap race on tenantB (allow exactly 1 additional active seat beyond baseline; 2 concurrent accepts -> strictly 1 succeeds)
+    const baselineSeatsB = await store.countActiveHumanSeats(tenantB);
+    await adminPool.query(`UPDATE public.tenant_subscriptions SET max_active_seats = $2 WHERE tenant_id = $1`, [
+      tenantB,
+      baselineSeatsB + 1,
+    ]);
     const ownerBId = randomUUID();
     await adminPool.query(
       `INSERT INTO public.users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
@@ -1337,9 +1341,12 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         { token: inv2.delivery_token }
       ),
     ]);
-    expect(seatRace.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(seatRace.filter((r) => r.status === "rejected")).toHaveLength(1);
-    expect(await store.countActiveHumanSeats(tenantB)).toBe(1);
+    const fulfilled = seatRace.filter((r) => r.status === "fulfilled");
+    const rejected = seatRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled, JSON.stringify(rejected.map((r) => String(r.reason)))).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0].reason as { code?: string }).code).toBe("STATE_CONFLICT");
+    expect(await store.countActiveHumanSeats(tenantB)).toBe(baselineSeatsB + 1);
   });
 
 });
