@@ -187,6 +187,7 @@ export function ExecutionInspector({
   const { proposal, snapshot, approval, executions = [], attempts = [], compensations = [], environment } = detail;
   const chainValid = typeof eventsData?.chain_valid?.valid === "boolean" ? eventsData.chain_valid.valid : null;
   const eventList = Array.isArray(eventsData?.events) ? eventsData.events : [];
+  const policyDecision = eventList.find((event) => typeof event.payload?.policy_decision === "string")?.payload.policy_decision;
   const stages = buildStages(detail, chainValid);
 
   const isObserver = isReadOnlyObserver(session);
@@ -284,7 +285,8 @@ export function ExecutionInspector({
               Proposal: <code className="text-slate-800">{proposal.id}</code>
             </span>
             <span>Policy v{proposal.policy_version}</span>
-            <span>Rows: {snapshot?.row_count ?? 0}</span>
+            <span>Rows: {snapshot?.row_count ?? "Awaiting preview"}</span>
+            {typeof policyDecision === "string" && <span>Policy decision: {policyDecision}</span>}
           </div>
         </div>
       </div>

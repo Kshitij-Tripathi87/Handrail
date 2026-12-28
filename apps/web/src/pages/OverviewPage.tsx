@@ -12,7 +12,8 @@ import {
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
-import { canTriggerDemo } from "../lib/rbac";
+import { ActivationChecklist } from "../components/ActivationChecklist";
+import { canManageSecurity, canTriggerDemo } from "../lib/rbac";
 
 export function OverviewPage({
   session,
@@ -106,6 +107,7 @@ export function OverviewPage({
         </span>
       </div>
 
+      {session && canManageSecurity(session) && <ActivationChecklist />}
       {authChecked && !session && <UnauthenticatedBanner />}
       {err && (
         <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
@@ -262,7 +264,7 @@ export function OverviewPage({
                   </div>
                 </div>
                 <div className="mt-1.5 text-xs text-slate-600">
-                  Policy v{env.active_policy_version ?? "--"} | Connected Edges: {env.edges?.length ?? 0} |{" "}
+                  Policy v{env.active_policy_version ?? "--"} | Registered Edges: {env.edges?.length ?? 0} |{" "}
                   {env.write_enabled
                     ? "Human approval enforced before dispatch"
                     : "Read-only database boundary enforced; no APPLY or UNDO permitted"}

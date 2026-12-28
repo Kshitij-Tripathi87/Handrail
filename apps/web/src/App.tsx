@@ -113,6 +113,9 @@ function ConsoleShell({
               ? "Synthetic Demo Console"
               : "Control Plane Console"}
           </span>
+          {session && identityOrgs.length === 1 && identityOrgs[0]?.tenant_id === session.tenant_id && (
+            <span className="text-sm">{identityOrgs[0].organization_name}</span>
+          )}
           {session && identityOrgs.length > 1 && (
             <select
               aria-label="Active organization"
@@ -153,7 +156,7 @@ function ConsoleShell({
       <div className="flex-1 flex flex-col md:flex-row min-w-0">
         <aside className="w-full md:w-56 border-b md:border-b-0 md:border-r border-[#dce3ec] bg-white p-3 sm:p-4">
           <nav aria-label="Main navigation" className="space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {NAV_ITEMS.filter((item) => item.to !== "/evaluations" || demoStatus?.enabled).map((item) => {
               const Icon = item.icon;
               const active = location.pathname === item.to;
               return (
@@ -235,7 +238,7 @@ function ConsoleShell({
                 path="/invitations/accept"
                 element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
               />
-              <Route path="/evaluations" element={<EvaluationsPage />} />
+              <Route path="/evaluations" element={demoStatus?.enabled ? <EvaluationsPage /> : <NotFoundPage />} />
               <Route path="/evidence" element={<EvidencePage session={session} />} />
               <Route
                 path="/settings"

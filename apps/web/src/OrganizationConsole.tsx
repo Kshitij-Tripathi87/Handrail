@@ -3,8 +3,6 @@ import { Link } from "react-router-dom";
 import {
   Activity,
   Building2,
-  CheckCircle2,
-  Circle,
   CreditCard,
   Lock,
   MailPlus,
@@ -16,8 +14,6 @@ import {
 import {
   consoleApi,
   ConsoleApiError,
-  type AgentInfo,
-  type EnvironmentInfo,
   type IdentityOrganizationInfo,
   type NotificationDeliveryInfo,
   type OrganizationInvitationInfo,
@@ -26,7 +22,6 @@ import {
   type OrganizationSubscriptionInfo,
   type OrganizationUsageInfo,
   type ProposalEventRow,
-  type ProposalSummary,
   type SessionInfo,
 } from "./api";
 
@@ -47,9 +42,6 @@ export function OrganizationPage({
   const [orgAudit, setOrgAudit] = useState<ProposalEventRow[]>([]);
   const [usage, setUsage] = useState<OrganizationUsageInfo | null>(null);
   const [subInfo, setSubInfo] = useState<OrganizationSubscriptionInfo | null>(null);
-  const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [proposals, setProposals] = useState<ProposalSummary[]>([]);
 
   // Settings form state
   const [editOpen, setEditOpen] = useState(false);
@@ -90,7 +82,7 @@ export function OrganizationPage({
     if (!session) return;
     setErr(null);
     try {
-      const [orgRes, memRes, invRes, usageRes, subRes, notifRes, auditRes, envRes, agRes, propRes] = await Promise.all([
+      const [orgRes, memRes, invRes, usageRes, subRes, notifRes, auditRes] = await Promise.all([
         consoleApi.getOrganization(session.tenant_id),
         consoleApi.listMembers(session.tenant_id),
         consoleApi.listInvitations(session.tenant_id).catch(() => ({ invitations: [], nextCursor: null })),
@@ -98,9 +90,6 @@ export function OrganizationPage({
         consoleApi.getOrganizationSubscription(session.tenant_id).catch(() => null),
         consoleApi.listOrganizationNotifications(session.tenant_id).catch(() => ({ notifications: [] })),
         consoleApi.listOrganizationAudit(session.tenant_id).catch(() => ({ events: [], nextCursor: null })),
-        consoleApi.listEnvironments().catch(() => ({ environments: [] })),
-        consoleApi.listAgents().catch(() => ({ agents: [] })),
-        consoleApi.listProposals().catch(() => ({ proposals: [] })),
       ]);
       setOrg(orgRes.organization);
       setEditName(orgRes.organization.name);
@@ -114,9 +103,6 @@ export function OrganizationPage({
       setSubInfo(subRes);
       setNotifications(notifRes.notifications);
       setOrgAudit(auditRes.events);
-      setEnvs(envRes.environments);
-      setAgents(agRes.agents);
-      setProposals(propRes.proposals);
       try {
         const discovered = await consoleApi.listIdentityOrganizations();
         setIdentityOrgs(Array.isArray(discovered.organizations) ? discovered.organizations : []);
@@ -325,18 +311,6 @@ export function OrganizationPage({
     );
   }
 
-  const connectedEdges = envs.flatMap((e) => e.edges ?? []);
-  const activeAgents = agents.filter((a) => !a.revoked_at);
-  const onboardingSteps = [
-    { label: "Organization provisioned", done: Boolean(org), to: "/organization" },
-    { label: "Team members & roles reviewed", done: members.length >= 2 || invitations.length > 0, to: "/organization" },
-    { label: "Environment & policy active", done: envs.some((e) => (e.active_policy_version ?? 0) >= 1), to: "/policies" },
-    { label: "Edge Gateway heartbeat connected", done: connectedEdges.length > 0, to: "/systems" },
-    { label: "Scoped agent registered", done: activeAgents.length > 0, to: "/agents" },
-    { label: "First policy-evaluated proposal traced", done: proposals.length > 0, to: "/actions" },
-  ];
-  const completedCount = onboardingSteps.filter((s) => s.done).length;
-
   return (
     <div className="space-y-6 min-w-0 overflow-x-hidden">
       {/* Header & Organization Switcher / Creation */}
@@ -446,35 +420,7 @@ export function OrganizationPage({
         </form>
       )}
 
-      {/* Guided Onboarding Readiness Checklist */}
-      <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-900">Organization onboarding progress</h2>
-          <span className="text-xs font-medium text-slate-600 tabular-nums">
-            {completedCount} of {onboardingSteps.length} complete
-          </span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
-          {onboardingSteps.map((step) => (
-            <Link
-              key={step.label}
-              to={step.to}
-              className={`flex items-center gap-2 rounded-md border px-3 py-2 transition-colors ${
-                step.done
-                  ? "border-emerald-200 bg-emerald-50/50 text-emerald-950"
-                  : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
-              }`}
-            >
-              {step.done ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-              ) : (
-                <Circle className="w-4 h-4 text-slate-400 shrink-0" />
-              )}
-              <span>{step.label}</span>
-            </Link>
-          ))}
-        </div>
-      </section>
+      {isOrgAdmin && <Link to="/" className="block text-sm text-sky-800 underline">Organization onboarding progress</Link>}
 
       {/* Organization Profile, Settings, Lifecycle + Gate G7 Boundary */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

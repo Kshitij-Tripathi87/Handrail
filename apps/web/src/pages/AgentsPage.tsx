@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   consoleApi,
@@ -7,43 +8,46 @@ import {
   type EnvironmentInfo,
   type SessionInfo,
 } from "../api";
+import { CopyExample } from "../components/CopyExample";
 import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { canManageSecurity } from "../lib/rbac";
 
-function shellSingleQuoteEscape(value: string): string {
-  return value.replace(/'/g, "'\\''");
-}
-
 export function AgentsPage({ session }: { session: SessionInfo | null }) {
+  const [query] = useSearchParams();
+  const requestedEnv = query.get("environment");
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [delegations, setDelegations] = useState<DelegationInfo[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [clientId, setClientId] = useState("");
   const [envId, setEnvId] = useState("");
-  const [issuedToken, setIssuedToken] = useState<{ token: string; clientId: string; envName: string } | null>(null);
+  const [issuedToken, setIssuedToken] = useState<{ token: string; clientId: string; expiresAt: string; scopes: string[] } | null>(null);
   const [revokeId, setRevokeId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!session) return;
+    setLoading(true);
     try {
       const [agRes, envRes, delRes] = await Promise.all([
         consoleApi.listAgents(),
-        consoleApi.listEnvironments().catch(() => ({ environments: [] })),
-        consoleApi.listDelegations().catch(() => ({ delegations: [] })),
+        consoleApi.listEnvironments(),
+        consoleApi.listDelegations(),
       ]);
       setAgents(agRes.agents);
       setEnvs(envRes.environments);
       setDelegations(delRes.delegations);
       setEnvId((prev) =>
-        prev && envRes.environments.some((e) => e.id === prev) ? prev : envRes.environments[0]?.id ?? ""
+        prev && envRes.environments.some((e) => e.id === prev) ? prev : envRes.environments.find((item) => item.id === requestedEnv)?.id ?? envRes.environments[0]?.id ?? ""
       );
       setErr(null);
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to load agent identities");
+    } finally {
+      setLoading(false);
     }
-  }, [session]);
+  }, [session, requestedEnv]);
 
   useEffect(() => {
     void load();
@@ -72,7 +76,7 @@ export function AgentsPage({ session }: { session: SessionInfo | null }) {
       setIssuedToken({
         token: res.token,
         clientId: res.agent.client_id,
-        envName: res.agent.environment_name ?? selectedEnv?.name ?? "pilot-shadow",
+        expiresAt: res.agent.expires_at, scopes: res.agent.scopes,
       });
       await load();
     } catch (ex: unknown) {
@@ -101,8 +105,10 @@ export function AgentsPage({ session }: { session: SessionInfo | null }) {
         </p>
       </div>
 
-      {err && <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{err}</div>}
+      {loading && <p role="status">Loading agent identities?</p>}
+      {err && <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{err} <button type="button" className="underline" onClick={() => { setErr(null); void load(); }}>Refresh</button></div>}
 
+      {!loading && !err && agents.length === 0 && <p className="text-sm">No registered agents. {isAdmin ? "Select an environment to register your first agent." : "Ask an organization owner or security administrator to register one."}</p>}
       {isAdmin && envs.length > 0 && (
         <form
           onSubmit={(e) => void handleRegister(e)}
@@ -142,28 +148,40 @@ export function AgentsPage({ session }: { session: SessionInfo | null }) {
               <div className="font-semibold">
                 Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed):
               </div>
-              <pre className="overflow-x-auto rounded bg-slate-900 p-2.5 text-[11px] text-slate-100">
-{`curl -X POST '${shellSingleQuoteEscape(
-  (typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://handrail.example") +
-    "/v1/change-proposals"
-)}' \\
-  -H 'Authorization: Bearer ${shellSingleQuoteEscape(issuedToken.token)}' \\
-  -H 'Idempotency-Key: demo-req-1' \\
-  -H 'Content-Type: application/json' \\
-  -d '${shellSingleQuoteEscape(
-    JSON.stringify({
-      action_name: "customer.set_support_tier",
-      environment: issuedToken.envName,
-      parameters: { customer_id: "cus_101", support_tier: "priority" },
-      reason: "VIP escalation",
-      mode: "shadow",
-    })
-  )}'`}
-              </pre>
+              <p>Scopes: {issuedToken.scopes.join(", ")}. Expires {issuedToken.expiresAt}.</p>
+              <p>Save this value as HANDRAIL_TOKEN in your agent?s secret store.</p>
+              <code className="block break-all">{issuedToken.token}</code>
+              <button type="button" onClick={() => setIssuedToken(null)} className="underline">Hide token</button>
             </div>
           )}
         </form>
       )}
+
+      {isAdmin && envs.some((env) => env.id === envId && !env.write_enabled) && <section className="space-y-3 rounded-lg border bg-white p-4">
+        <h2 className="font-semibold">Send your first shadow proposal</h2>
+        <p className="text-sm">Run either example with the Handrail SDK installed. Set HANDRAIL_TOKEN in your process environment and HANDRAIL_CUSTOMER_ID to an approved test record. Repeat the same request to retrieve the same proposal.</p>
+        <CopyExample label="TypeScript example" value={`import { HandrailClient } from "@handrail/sdk";
+const token = process.env.HANDRAIL_TOKEN;
+const customer = process.env.HANDRAIL_CUSTOMER_ID;
+if (!token || !customer) throw new Error("Set HANDRAIL_TOKEN and HANDRAIL_CUSTOMER_ID");
+const client = new HandrailClient({baseUrl: ${JSON.stringify(window.location.origin)}, token});
+const result = await client.proposeChange({
+  action_name: "customer.set_support_tier", environment: ${JSON.stringify(envs.find((env) => env.id === envId)?.name)},
+  parameters: {customer_id: customer, support_tier: "priority"},
+  reason: "First shadow preview", mode: "shadow"
+}, {idempotencyKey: "first-shadow-" + customer});
+console.log(result.proposal_id);`} />
+        <CopyExample label="Python example" value={`import os
+from handrail import CreateProposalRequest, HandrailClient
+
+customer = os.environ["HANDRAIL_CUSTOMER_ID"]
+with HandrailClient(${JSON.stringify(window.location.origin)}, os.environ["HANDRAIL_TOKEN"]) as client:
+    request = CreateProposalRequest(
+        action_name="customer.set_support_tier", environment=${JSON.stringify(envs.find((env) => env.id === envId)?.name)},
+        parameters={"customer_id": customer, "support_tier": "priority"},
+        reason="First shadow preview", mode="shadow")
+    print(client.propose_change(request, idempotency_key="first-shadow-" + customer).proposal_id)`} />
+      </section>}
 
       <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
         <table className="w-full text-left text-xs">

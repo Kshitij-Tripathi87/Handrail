@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Undo2 } from "lucide-react";
 import type { ProposalState } from "@handrail/contracts";
 import {
@@ -27,7 +28,8 @@ export function ActionsPage({
 }) {
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [filter, setFilter] = useState<string>("ALL");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [search, setSearch] = useSearchParams();
+  const selectedId = search.get("proposal");
   const [selectedDetail, setSelectedDetail] = useState<ProposalDetailResponse | null>(null);
   const [eventsData, setEventsData] = useState<{
     events: ProposalEventRow[];
@@ -157,7 +159,7 @@ export function ActionsPage({
                   <td className="p-3 flex flex-wrap gap-2 items-center">
                     <button
                       type="button"
-                      onClick={() => setSelectedId(p.id)}
+                      onClick={() => setSearch({ proposal: p.id })}
                       className="rounded border border-slate-300 bg-white px-2 py-1 hover:bg-slate-100"
                     >
                       Events

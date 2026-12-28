@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router-dom";
 import React, { useCallback, useEffect, useState } from "react";
 import { PlusCircle, Radio } from "lucide-react";
 import {
@@ -8,11 +9,15 @@ import {
   type EnvironmentInfo,
   type SessionInfo,
 } from "../api";
+import { edgeStatus } from "../lib/edgeStatus";
+import { CopyExample } from "../components/CopyExample";
 import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { canManageSecurity } from "../lib/rbac";
 
 export function SystemsPage({ session }: { session: SessionInfo | null }) {
+  const [query] = useSearchParams();
+  const requestedEnv = query.get("environment");
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
   const [deadLetters, setDeadLetters] = useState<DeadLetterTaskInfo[]>([]);
@@ -20,34 +25,40 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
   const [replayTarget, setReplayTarget] = useState<DeadLetterTaskInfo | null>(null);
   const [newEnvName, setNewEnvName] = useState("");
   const [enrollEnvId, setEnrollEnvId] = useState("");
+  const [credentialDays, setCredentialDays] = useState(1);
   const [enrollEdgeName, setEnrollEdgeName] = useState("");
   const [enrolledSecret, setEnrolledSecret] = useState<{
     edgeName: string;
+    expiresAt: string;
     token: string;
     envVars: Record<string, string>;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!session) return;
+    setLoading(true);
     try {
       const [envRes, edgeRes, dlqRes] = await Promise.all([
         consoleApi.listEnvironments(),
-        consoleApi.listEdges().catch(() => ({ gateways: [], credentials: [] })),
-        consoleApi.listDeadLetterOutbox().catch(() => ({ tasks: [] })),
+        consoleApi.listEdges(),
+        consoleApi.listDeadLetterOutbox(),
       ]);
       setEnvs(envRes.environments);
       setEdgeCreds(edgeRes.credentials);
       setDeadLetters(dlqRes.tasks);
       setEnrollEnvId((prev) =>
-        prev && envRes.environments.some((e) => e.id === prev) ? prev : envRes.environments[0]?.id ?? ""
+        prev && envRes.environments.some((e) => e.id === prev) ? prev : envRes.environments.find((item) => item.id === requestedEnv)?.id ?? envRes.environments[0]?.id ?? ""
       );
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to load systems");
+    } finally {
+      setLoading(false);
     }
-  }, [session]);
+  }, [session, requestedEnv]);
 
   useEffect(() => {
     void load();
@@ -77,10 +88,11 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
     setEnrolledSecret(null);
     try {
       const targetEnv = envs.find((x) => x.id === enrollEnvId);
-      const res = await consoleApi.enrollEdge(enrollEnvId, enrollEdgeName.trim(), !targetEnv?.write_enabled);
+      const res = await consoleApi.enrollEdge(enrollEnvId, enrollEdgeName.trim(), !targetEnv?.write_enabled, credentialDays);
       setEnrollEdgeName("");
       setEnrolledSecret({
         edgeName: res.edge.edge_name,
+        expiresAt: res.edge.expires_at,
         token: res.token,
         envVars: res.enrollment_env,
       });
@@ -124,8 +136,10 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
         </p>
       </div>
 
+      {!loading && !err && envs.length === 0 && <p className="text-sm">No environments configured. {isAdmin ? "Create a shadow environment to connect an Edge." : "Ask an organization administrator to create a shadow environment."}</p>}
       {msg && <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{msg}</div>}
-      {err && <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{err}</div>}
+      {loading && <p role="status">Loading environments?</p>}
+      {err && <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{err} <button type="button" className="underline" onClick={() => { setErr(null); void load(); }}>Refresh</button></div>}
 
       {isAdmin && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -185,6 +199,9 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                     </option>
                   ))}
                 </select>
+                <label>Credential lifetime <select value={credentialDays} onChange={(event) => setCredentialDays(Number(event.target.value))}>
+                  <option value={1}>1 day</option><option value={30}>30 days</option>
+                </select></label>
                 <button
                   type="submit"
                   className="rounded bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
@@ -207,6 +224,18 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
               .map(([k, v]) => `${k}=${v}`)
               .join("\n") + `\nHANDRAIL_EDGE_TOKEN=${enrolledSecret.token}`}
           </pre>
+          <p>Expires {enrolledSecret.expiresAt}. The Edge uses this credential on each check-in.</p>
+          <p>On your Edge host, save the token alone in a protected file. From the Handrail checkout, put the following settings in pilot-edge.env and replace the three paths with your secret file locations.</p>
+          <CopyExample label="Edge configuration" value={[
+            ...Object.entries(enrolledSecret.envVars).map(([key, value]) => key + "=" + value),
+            "HANDRAIL_CONTROL_PLANE_URL=" + window.location.origin,
+            "HANDRAIL_EDGE_TOKEN_HOST_PATH=/secure/edge-token",
+            "HANDRAIL_DB_URL_HOST_PATH=/secure/read-only-postgres-url",
+            "HANDRAIL_DB_CA_HOST_PATH=/secure/postgres-ca.pem",
+          ].join("\n")} />
+          <CopyExample label="Edge startup command" value="docker compose --env-file pilot-edge.env -f deploy/compose/compose.pilot-edge.yaml up -d --build" />
+          <p>Use the hosted HTTPS address and DBA-approved read-only role for a partner deployment. Open Overview and refresh setup to check for a heartbeat.</p>
+          <button type="button" className="underline" onClick={() => setEnrolledSecret(null)}>Hide credential</button>
         </div>
       )}
 
@@ -231,7 +260,7 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                     env.kill_switch_state ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"
                   }`}
                 >
-                  {env.kill_switch_state ? "KILL SWITCH ENGAGED" : "Operational"}
+                  {env.kill_switch_state ? "KILL SWITCH ENGAGED" : "Stop inactive"}
                 </span>
               </div>
             </div>
@@ -241,13 +270,13 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
             <div className="rounded border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
               <div className="font-medium text-slate-800 flex items-center gap-1.5">
                 <Radio className="w-3.5 h-3.5 text-sky-700" />
-                Connected Edge Gateways ({env.edges?.length ?? 0})
+                Edge Gateways ({env.edges?.length ?? 0})
               </div>
               {env.edges && env.edges.length > 0 ? (
                 env.edges.map((edge) => (
                   <div key={edge.id} className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                     <span className="text-slate-900">
-                      {edge.edge_name} ({edge.status})
+                      {edge.edge_name} ({edgeStatus(edge, edgeCreds.find((item) => item.edge_id === edge.id))})
                     </span>
                     <span className="text-slate-500">
                       bundle v{edge.bundle_version} | hb: {edge.last_heartbeat_at ?? "never"}

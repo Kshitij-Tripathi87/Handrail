@@ -5,7 +5,11 @@ import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildControlPlaneApp, type OidcConfig } from "@handrail/control-plane-api";
-import { createFullPilotHarness } from "../support/integration-harness.js";
+import { EdgeGateway, EdgeLocalStore } from "@handrail/edge-gateway-core";
+import { createSqliteAdapter } from "@handrail/db-adapters";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createInjectEdgeClient, createFullPilotHarness } from "../support/integration-harness.js";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const WEB_DIST = resolve(ROOT, "apps/web/dist");
@@ -231,7 +235,7 @@ describe("real Chromium shadow observer console", () => {
       });
       expect(proposal.statusCode).toBe(202);
 
-      browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
+      browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, args: ["--no-sandbox"] });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       page.on("pageerror", (err: Error) => browserErrors.push(err.message));
 
@@ -446,9 +450,11 @@ describe("real Chromium shadow observer console", () => {
       const apiUrl = await api.listen({ host: "127.0.0.1", port: 0 });
       apiPort = Number(new URL(apiUrl).port);
 
-      browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
+      browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, args: ["--no-sandbox"] });
       const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       page.on("pageerror", (err: Error) => browserErrors.push(err.message));
+
+      await page.clock.setFixedTime(harness.clock.nowDate());
 
       // 1. OIDC PKCE first login with 0 existing orgs -> lands directly on OnboardingGate
       await page.goto(`${baseUrl}/settings`);
@@ -463,14 +469,73 @@ describe("real Chromium shadow observer console", () => {
       await page.getByRole("link", { name: "Systems" }).waitFor({ state: "visible", timeout: 15_000 });
       await page.getByRole("link", { name: "Systems" }).click();
       await page.getByPlaceholder("edge-aws-prod-shadow-01").fill("edge-veridian-01");
+      const enrollment = page.waitForResponse((r: {url(): string}) => r.url().endsWith("/edges/enroll"));
       await page.getByRole("button", { name: "Enroll Edge" }).click();
+      const {edge: credential, enrollment_env: vars, token} = await (await enrollment).json();
       await page.getByText(/HANDRAIL_EDGE_TOKEN=hr_edg_/i).waitFor({ state: "visible", timeout: 10_000 });
 
       // 3. Register least-privilege scoped agent on /agents
       await page.getByRole("link", { name: "Agents" }).click();
       await page.getByPlaceholder("agent-support-triage").fill("agent-veridian-shadow");
+      const registration = page.waitForResponse((r: {url(): string; request(): {method(): string}}) => r.url().endsWith("/v1/agents") && r.request().method() === "POST");
       await page.getByRole("button", { name: "Register agent" }).click();
-      await page.getByText(/Authorization: Bearer hr_ag_/i).waitFor({ state: "visible", timeout: 10_000 });
+      const agent = await (await registration).json();
+      const sample = await page.getByLabel("TypeScript example").textContent();
+      const pythonSample = await page.getByLabel("Python example").textContent();
+      expect(sample).toContain("proposeChange");
+      expect(sample.includes(agent.token)).toBe(false);
+      await page.getByRole("link", { name: "Overview", exact: true }).click();
+      await page.reload();
+      await page.getByText("Waiting for first heartbeat").waitFor();
+      for (const width of [390, 768, 1440]) {
+        await page.setViewportSize({width, height: 844});
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+      }
+      const local = new EdgeLocalStore(":memory:");
+      try {
+        const edge = new EdgeGateway({
+          config: {edgeId: credential.edge_id, tenantId: vars.HANDRAIL_TENANT_ID,
+            environmentId: credential.environment_id, environmentName: vars.HANDRAIL_ENVIRONMENT_NAME,
+            shadowOnly: true, policyBundleMaxAgeSeconds: 300, undoWindowSeconds: 3600,
+            preimageKeyId: harness.preimageKeyId, preimageKeysById: harness.preimageKeysById},
+          client: createInjectEdgeClient(() => harness.app, token, vars.HANDRAIL_TENANT_ID, credential.environment_id),
+          adapters: {crm_primary: createSqliteAdapter(harness.targetHandle.db)}, localStore: local,
+          now: () => harness.clock.nowDate(),
+        });
+        await edge.refreshBundle();
+        const currentTime = harness.clock.nowIso();
+        harness.clock.setIso(credential.expires_at);
+        try {
+          await expect(edge.sendHeartbeat()).rejects.toThrow();
+        } finally {
+          harness.clock.setIso(currentTime);
+        }
+        await edge.sendHeartbeat();
+        const before = harness.queryTarget("SELECT * FROM customers WHERE customer_id = ?", ["cus_101"]);
+        expect(before).toHaveLength(1);
+        const run = promisify(execFile);
+        const env = {...process.env, HANDRAIL_CUSTOMER_ID: "cus_101", HANDRAIL_TOKEN: agent.token,
+          PYTHONPATH: resolve(ROOT, "packages/sdk-python/src")};
+        const js = await run(process.execPath, ["--input-type=module", "--eval", sample], {cwd: resolve(ROOT, "tests"), env});
+        const py = await run("python", ["-c", pythonSample], {env});
+        expect(js.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+        expect(py.stdout.trim()).toBe(js.stdout.trim());
+        expect(await edge.pollOnce()).toBe(true);
+        expect(harness.queryTarget("SELECT * FROM customers WHERE customer_id = ?", ["cus_101"])).toEqual(before);
+        expect(harness.queryTarget("SELECT * FROM handrail_execution_receipt")).toHaveLength(0);
+        await page.reload();
+        await page.getByRole("link", {name: "Inspect shadow result"}).click();
+        await page.getByText("Shadow-only (no write)", {exact: true}).waitFor();
+        await page.getByText("Policy decision: REQUIRE_APPROVAL", {exact: true}).waitFor();
+        await page.getByRole("link", {name: "Systems", exact: true}).click();
+        await page.getByRole("button", {name: "Revoke", exact: true}).click();
+        await page.getByText("Revoked", {exact: true}).first().waitFor();
+        await expect(edge.sendHeartbeat()).rejects.toThrow();
+        await page.getByRole("link", {name: "Overview", exact: true}).click();
+        await page.getByText(/Credential expired or revoked/).waitFor();
+      } finally {
+        local.close();
+      }
 
       // 4. Deterministic Policy Simulation on /policies
       await page.getByRole("link", { name: "Policies" }).click();

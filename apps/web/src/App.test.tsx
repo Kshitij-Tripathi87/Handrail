@@ -30,7 +30,6 @@ describe("@handrail/web Review Console", () => {
       "Policies",
       "Systems",
       "Agents",
-      "Evaluations",
       "Evidence",
       "Settings",
     ]) {
