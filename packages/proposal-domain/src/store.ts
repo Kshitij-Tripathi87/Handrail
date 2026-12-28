@@ -470,6 +470,27 @@ export interface CreateProposalAtomicResult {
   existingFingerprint?: string;
 }
 
+export interface NotificationEnvelopeRow {
+  id: string;
+  tenantId: string;
+  kind: "invitation";
+  idempotencyKey: string;
+  kid: string;
+  ivHex: string;
+  authTagHex: string;
+  ciphertextBase64: string;
+  status: "pending" | "sending" | "delivered" | "expired" | "failed";
+  attempts: number;
+  maxAttempts: number;
+  leaseId: string | null;
+  leaseExpiresAt: string | null;
+  nextAttemptAt: string;
+  createdAt: string;
+  expiresAt: string;
+  deliveredAt: string | null;
+  lastError: string | null;
+}
+
 export interface TransitionAtomicInput {
   tenantId: string;
   proposalId: string;
@@ -486,6 +507,7 @@ export interface TransitionAtomicInput {
   snapshot?: ProposalSnapshotRow;
   approval?: ApprovalDecisionRow;
   consumeApprovalProposalId?: string;
+  consumeApprovalId?: string;
   execution?: ExecutionRecordRow;
   compensation?: CompensationRecordRow;
   outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
@@ -547,6 +569,37 @@ export interface ControlPlaneStore {
   recordDurableUsageEvent?(event: DurableUsageEventInput): Promise<{ duplicate: boolean }>;
   summarizeDurableUsage?(tenantId: string, sinceIso?: string): Promise<Record<string, number>>;
   countActiveHumanSeats?(tenantId: string): Promise<number | null>;
+  appendAuditEvent?(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void>;
+  enqueueNotificationEnvelope(
+    envelope: NotificationEnvelopeRow
+  ): Promise<{ envelope: NotificationEnvelopeRow; duplicate: boolean }>;
+  claimNotificationEnvelopes(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseId: string;
+    leaseExpiresAtIso: string;
+    limit: number;
+  }): Promise<{ claimed: NotificationEnvelopeRow[]; expiredCount: number; failedCount: number }>;
+  markNotificationDelivered(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    deliveredAtIso: string;
+  }): Promise<boolean>;
+  markNotificationExpired(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+  }): Promise<boolean>;
+  markNotificationRetryOrFailed(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
+  }): Promise<"pending" | "failed" | null>;
+  listNotificationEnvelopes(tenantId: string, limit?: number): Promise<NotificationEnvelopeRow[]>;
   setKillSwitchAtomic(params: {
     tenantId: string;
     environmentId: string;

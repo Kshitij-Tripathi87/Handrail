@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   AcceptInvitationRequestSchema,
   AgentRunLimitsSchema,
+  ApprovalArtifactSchema,
   ApproveProposalRequestSchema,
   assertValidAgentRunTransition,
   assertValidTransition,
@@ -40,6 +41,7 @@ import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
   signEnvelope,
+  verifyEnvelope,
   type SignedPolicyBundle,
 } from "@handrail/action-contracts";
 import { buildEventChain, verifyEventChain } from "@handrail/evidence";
@@ -888,7 +890,11 @@ export class ControlPlaneService {
     });
 
     const activePolicy = await this.store.getActivePolicyVersion(agent.tenantId, proposal.environment_id);
-    if (!activePolicy || activePolicy.version !== proposal.policy_version) {
+    if (
+      !activePolicy ||
+      activePolicy.version !== proposal.policy_version ||
+      activePolicy.digest !== proposal.policy_digest
+    ) {
       await this.store.transitionProposalAtomic({
         tenantId: agent.tenantId,
         proposalId,
@@ -904,19 +910,181 @@ export class ControlPlaneService {
           event_type: "proposal.invalidated_policy_drift",
           actor_id: "system",
           actor_role: "system",
-          payload: { expected_policy: proposal.policy_version, active_policy: activePolicy?.version ?? null },
+          payload: {
+            expected_policy: proposal.policy_version,
+            active_policy: activePolicy?.version ?? null,
+            digest_match: activePolicy ? activePolicy.digest === proposal.policy_digest : false,
+          },
           occurred_at: now.toISOString(),
         },
       });
       throw new HandrailError("DIGEST_MISMATCH", "Policy version changed after approval; re-propose required");
     }
 
+    const nowIso = now.toISOString();
+    const rejectDispatch = async (
+      code: "FORBIDDEN" | "DIGEST_MISMATCH" | "PROPOSAL_EXPIRED" | "SEPARATION_OF_DUTIES",
+      reason: string,
+      details: Record<string, unknown> = {}
+    ): Promise<never> => {
+      await this.store.appendAuditEvent?.({
+        id: randomUUID(),
+        tenant_id: agent.tenantId,
+        aggregate_id: proposalId,
+        event_type: "proposal.apply_rejected",
+        actor_id: agent.id,
+        actor_role: "agent",
+        payload: {
+          error_code: code,
+          reason,
+          ...details,
+        },
+        occurred_at: nowIso,
+      });
+      throw new HandrailError(code, reason);
+    };
+
     const approval = await this.store.getLatestApproval(agent.tenantId, proposalId);
-    if (!approval || approval.decision !== "approved" || approval.consumed_at !== null) {
-      throw new HandrailError("FORBIDDEN", "No unconsumed approval artifact for proposal");
+    if (
+      !approval ||
+      approval.tenant_id !== agent.tenantId ||
+      approval.proposal_id !== proposalId ||
+      approval.decision !== "approved" ||
+      approval.consumed_at !== null
+    ) {
+      return rejectDispatch("FORBIDDEN", "No unconsumed approval artifact for proposal", {
+        approval_id: approval?.id ?? null,
+      });
     }
 
-    const nowIso = now.toISOString();
+    if (!approval.reviewer_id || approval.reviewer_id === proposal.agent_id) {
+      return rejectDispatch("SEPARATION_OF_DUTIES", "Approval violates separation of duties", {
+        approval_id: approval.id,
+      });
+    }
+
+    const approvalExpiresAtMs = Date.parse(approval.expires_at);
+    if (!Number.isFinite(approvalExpiresAtMs) || now.getTime() >= approvalExpiresAtMs) {
+      return rejectDispatch("PROPOSAL_EXPIRED", "Approval decision has expired", {
+        approval_id: approval.id,
+        expires_at: approval.expires_at,
+      });
+    }
+
+    if (!proposal.preview_digest || !proposal.target_set_digest) {
+      return rejectDispatch("DIGEST_MISMATCH", "Proposal is missing preview or target-set digest", {
+        approval_id: approval.id,
+      });
+    }
+
+    const snapshot = await this.store.getSnapshot(agent.tenantId, proposalId);
+    if (!snapshot || snapshot.tenant_id !== agent.tenantId || snapshot.proposal_id !== proposalId) {
+      return rejectDispatch("DIGEST_MISMATCH", "Proposal snapshot is missing before dispatch", {
+        approval_id: approval.id,
+      });
+    }
+    if (snapshot.pk_set_digest !== proposal.target_set_digest) {
+      return rejectDispatch("DIGEST_MISMATCH", "Proposal snapshot digest mismatch before dispatch", {
+        approval_id: approval.id,
+      });
+    }
+
+    if (approval.exact_preview_digest !== proposal.preview_digest) {
+      return rejectDispatch("DIGEST_MISMATCH", "Approval preview digest does not match proposal", {
+        approval_id: approval.id,
+      });
+    }
+    if (approval.policy_version !== proposal.policy_version) {
+      return rejectDispatch("DIGEST_MISMATCH", "Approval policy version does not match proposal", {
+        approval_id: approval.id,
+      });
+    }
+
+    const parsedArtifact = ApprovalArtifactSchema.safeParse(approval.artifact_json);
+    if (!parsedArtifact.success) {
+      return rejectDispatch("FORBIDDEN", "Approval artifact is missing or malformed", {
+        approval_id: approval.id,
+      });
+    }
+    const artifact = parsedArtifact.data;
+
+    const artifactExpiresAtMs = Date.parse(artifact.expires_at);
+    const artifactApprovedAtMs = Date.parse(artifact.approved_at);
+    if (!Number.isFinite(artifactExpiresAtMs) || now.getTime() >= artifactExpiresAtMs) {
+      return rejectDispatch("PROPOSAL_EXPIRED", "Approval artifact has expired", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+        expires_at: artifact.expires_at,
+      });
+    }
+    if (
+      !Number.isFinite(artifactApprovedAtMs) ||
+      artifactApprovedAtMs >= artifactExpiresAtMs ||
+      artifactApprovedAtMs > now.getTime() + 60_000
+    ) {
+      return rejectDispatch("FORBIDDEN", "Approval artifact timestamps are invalid", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+      });
+    }
+    if (artifact.reviewer_subject_id === proposal.agent_id) {
+      return rejectDispatch("SEPARATION_OF_DUTIES", "Approval artifact violates separation of duties", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+      });
+    }
+    if (
+      artifact.artifact_id !== approval.id ||
+      artifact.proposal_id !== proposal.id ||
+      artifact.tenant_id !== agent.tenantId ||
+      artifact.environment_id !== proposal.environment_id ||
+      artifact.action_name !== proposal.action_name ||
+      artifact.action_version !== proposal.action_version ||
+      artifact.policy_version !== proposal.policy_version ||
+      artifact.proposal_digest !== proposal.request_digest ||
+      artifact.preview_digest !== proposal.preview_digest ||
+      artifact.target_set_digest !== proposal.target_set_digest ||
+      artifact.reviewer_subject_id !== approval.reviewer_id ||
+      artifactExpiresAtMs !== approvalExpiresAtMs
+    ) {
+      return rejectDispatch("DIGEST_MISMATCH", "Approval artifact binding mismatch", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+      });
+    }
+
+    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired keys).
+    const keyRows = await this.store.getSigningKeys(true);
+    const signingKey = keyRows.find((k) => k.kid === artifact.kid);
+    if (!signingKey) {
+      return rejectDispatch("FORBIDDEN", "Approval artifact references unknown signing key", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+      });
+    }
+    if (signingKey.status !== "active" && signingKey.status !== "grace") {
+      return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not active for dispatch", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+        key_status: signingKey.status,
+      });
+    }
+    if (signingKey.not_after !== null) {
+      const notAfterMs = Date.parse(signingKey.not_after);
+      if (!Number.isFinite(notAfterMs) || now.getTime() > notAfterMs || artifactApprovedAtMs > notAfterMs) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is past not_after", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
+    }
+    if (!verifyEnvelope(artifact, { [signingKey.kid]: signingKey.public_key_pem })) {
+      return rejectDispatch("FORBIDDEN", "Approval artifact signature verification failed", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+      });
+    }
+
     const ok = await this.store.transitionProposalAtomic({
       tenantId: agent.tenantId,
       proposalId,
@@ -924,6 +1092,7 @@ export class ControlPlaneService {
       nextStatus: "APPLYING",
       updatedAt: nowIso,
       consumeApprovalProposalId: proposalId,
+      consumeApprovalId: approval.id,
       outboxTask: {
         id: randomUUID(),
         tenant_id: agent.tenantId,
@@ -940,7 +1109,7 @@ export class ControlPlaneService {
         event_type: "proposal.apply_queued",
         actor_id: agent.id,
         actor_role: "agent",
-        payload: { approval_id: approval.id },
+        payload: { approval_id: approval.id, kid: artifact.kid },
         occurred_at: nowIso,
       },
     });

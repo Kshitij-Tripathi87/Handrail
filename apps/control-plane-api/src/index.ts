@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { Client, Pool } from "pg";
 import {
   EncryptedNotificationQueue,
@@ -22,6 +22,19 @@ import type { OidcConfig } from "./oidc.js";
 export * from "./app.js";
 export * from "./oidc.js";
 
+export interface ValidatedNotificationConfig {
+  keyId: string;
+  encryptionKey: Buffer;
+  previousKeys: Record<string, Buffer>;
+  providerMode: "https_email_relay" | "in_memory";
+  relay?: {
+    endpointUrl: string;
+    fromAddress: string;
+    apiKey?: string;
+    signingSecret?: string;
+  };
+}
+
 export interface ValidatedControlPlaneConfig {
   isProd: boolean;
   port: number;
@@ -39,6 +52,204 @@ export interface ValidatedControlPlaneConfig {
   expectedAudience?: string;
   edgeTokensByToken: Record<string, { edgeId: string; tenantId: string; environmentId: string }>;
   oidc?: OidcConfig;
+  notification: ValidatedNotificationConfig;
+}
+
+const NOTIF_KEY_ID_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
+const NOTIF_HEX_KEY_PATTERN = /^[0-9a-f]{64}$/i;
+const EMAIL_ADDRESS_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+function safeHexEqual(aHex: string, bHex: string): boolean {
+  const a = createHash("sha256").update(aHex.toLowerCase(), "utf8").digest();
+  const b = createHash("sha256").update(bHex.toLowerCase(), "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+function isWeakNotificationKeyHex(keyHex: string): boolean {
+  const lower = keyHex.toLowerCase();
+  if (lower === "0123456789abcdef".repeat(4)) {
+    return true;
+  }
+  const uniqueNibbles = new Set(lower).size;
+  if (uniqueNibbles < 4) return true;
+  const buf = Buffer.from(lower, "hex");
+  const uniqueBytes = new Set(buf).size;
+  return uniqueBytes < 8;
+}
+
+function matchesDerivedSecret(keyHex: string, secret: string): boolean {
+  const rawHex = Buffer.from(secret, "utf8").toString("hex");
+  const shaHex = createHash("sha256").update(secret, "utf8").digest("hex");
+  return (
+    safeHexEqual(keyHex, secret) ||
+    safeHexEqual(keyHex, rawHex) ||
+    safeHexEqual(keyHex, shaHex)
+  );
+}
+
+function parseNotificationConfig(
+  env: NodeJS.ProcessEnv,
+  isProd: boolean,
+  cookieSecret: string,
+  csrfSecret: string
+): ValidatedNotificationConfig {
+  const keyId = env.HANDRAIL_NOTIFICATION_KEY_ID?.trim() || "notif-k1";
+  if (!NOTIF_KEY_ID_PATTERN.test(keyId)) {
+    throw new Error(
+      "Startup aborted (D-02): HANDRAIL_NOTIFICATION_KEY_ID must match /^[a-zA-Z0-9._-]{1,64}$/"
+    );
+  }
+
+  const rawKeyHex = resolveSecretValue(env, "HANDRAIL_NOTIFICATION_KEY_HEX");
+  let encryptionKey: Buffer;
+  if (isProd) {
+    if (!rawKeyHex) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_KEY_HEX (or HANDRAIL_NOTIFICATION_KEY_HEX_FILE) is required in NODE_ENV=production"
+      );
+    }
+    if (!NOTIF_HEX_KEY_PATTERN.test(rawKeyHex)) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_KEY_HEX must be exactly 64 hexadecimal characters (32 bytes)"
+      );
+    }
+    if (isWeakNotificationKeyHex(rawKeyHex)) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_KEY_HEX must not use a repeated or placeholder key"
+      );
+    }
+    if (matchesDerivedSecret(rawKeyHex, cookieSecret) || matchesDerivedSecret(rawKeyHex, csrfSecret)) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_KEY_HEX must be provisioned independently from COOKIE_SECRET and CSRF_SECRET"
+      );
+    }
+    encryptionKey = Buffer.from(rawKeyHex, "hex");
+  } else if (rawKeyHex) {
+    if (!NOTIF_HEX_KEY_PATTERN.test(rawKeyHex)) {
+      throw new Error(
+        "HANDRAIL_NOTIFICATION_KEY_HEX must be exactly 64 hexadecimal characters (32 bytes)"
+      );
+    }
+    encryptionKey = Buffer.from(rawKeyHex, "hex");
+  } else {
+    encryptionKey = randomBytes(32);
+  }
+
+  const previousKeys: Record<string, Buffer> = {};
+  const rawPrev = resolveSecretValue(env, "HANDRAIL_NOTIFICATION_PREVIOUS_KEYS_JSON");
+  if (rawPrev) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawPrev);
+    } catch {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_PREVIOUS_KEYS_JSON must be valid JSON mapping kid to 64-hex key"
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_NOTIFICATION_PREVIOUS_KEYS_JSON must be a JSON object"
+      );
+    }
+    for (const [prevKid, prevVal] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!NOTIF_KEY_ID_PATTERN.test(prevKid)) {
+        throw new Error(
+          `Startup aborted (D-02): invalid key id '${prevKid}' in HANDRAIL_NOTIFICATION_PREVIOUS_KEYS_JSON`
+        );
+      }
+      if (typeof prevVal !== "string" || !NOTIF_HEX_KEY_PATTERN.test(prevVal)) {
+        throw new Error(
+          `Startup aborted (D-02): previous notification key '${prevKid}' must be exactly 64 hexadecimal characters`
+        );
+      }
+      if (
+        isProd &&
+        (isWeakNotificationKeyHex(prevVal) ||
+          matchesDerivedSecret(prevVal, cookieSecret) ||
+          matchesDerivedSecret(prevVal, csrfSecret))
+      ) {
+        throw new Error(
+          `Startup aborted (D-02): previous notification key '${prevKid}' must be strong and independent from COOKIE_SECRET and CSRF_SECRET`
+        );
+      }
+      const prevBuf = Buffer.from(prevVal, "hex");
+      if (prevKid === keyId && !prevBuf.equals(encryptionKey)) {
+        throw new Error(
+          `Startup aborted (D-02): previous notification key '${prevKid}' conflicts with active HANDRAIL_NOTIFICATION_KEY_ID`
+        );
+      }
+      previousKeys[prevKid] = prevBuf;
+    }
+  }
+
+  const rawProvider = env.HANDRAIL_NOTIFICATION_PROVIDER?.trim().toLowerCase() || undefined;
+  if (rawProvider && rawProvider !== "https_email_relay" && rawProvider !== "in_memory") {
+    throw new Error(
+      "Startup aborted (D-02): HANDRAIL_NOTIFICATION_PROVIDER must be 'https_email_relay' or 'in_memory'"
+    );
+  }
+  const emailRelayUrl = resolveSecretValue(env, "HANDRAIL_EMAIL_RELAY_URL");
+  const fromAddress = env.HANDRAIL_EMAIL_FROM?.trim();
+
+  if (isProd) {
+    if (rawProvider === "in_memory") {
+      throw new Error(
+        "Startup aborted (D-02): in_memory notification provider is forbidden in NODE_ENV=production"
+      );
+    }
+    if (!emailRelayUrl) {
+      throw new Error(
+        "Startup aborted (D-02): HANDRAIL_EMAIL_RELAY_URL is required in NODE_ENV=production"
+      );
+    }
+    if (!fromAddress || !EMAIL_ADDRESS_PATTERN.test(fromAddress)) {
+      throw new Error(
+        "Startup aborted (D-02): a valid HANDRAIL_EMAIL_FROM address is required in NODE_ENV=production"
+      );
+    }
+    const relay = {
+      endpointUrl: emailRelayUrl,
+      fromAddress,
+      apiKey: resolveSecretValue(env, "HANDRAIL_EMAIL_RELAY_API_KEY"),
+      signingSecret: resolveSecretValue(env, "HANDRAIL_EMAIL_RELAY_SIGNING_SECRET"),
+    };
+    // Validate HTTPS + SSRF egress guard immediately at startup without sending mail.
+    new HttpRelayNotificationProvider({ ...relay, allowHttpLoopback: false });
+    return {
+      keyId,
+      encryptionKey,
+      previousKeys,
+      providerMode: "https_email_relay",
+      relay,
+    };
+  }
+
+  if (rawProvider === "https_email_relay" || emailRelayUrl) {
+    if (!emailRelayUrl) {
+      throw new Error("HANDRAIL_EMAIL_RELAY_URL is required when HANDRAIL_NOTIFICATION_PROVIDER=https_email_relay");
+    }
+    const relay = {
+      endpointUrl: emailRelayUrl,
+      fromAddress: fromAddress || "no-reply@handrail.local",
+      apiKey: resolveSecretValue(env, "HANDRAIL_EMAIL_RELAY_API_KEY"),
+      signingSecret: resolveSecretValue(env, "HANDRAIL_EMAIL_RELAY_SIGNING_SECRET"),
+    };
+    new HttpRelayNotificationProvider({ ...relay, allowHttpLoopback: true });
+    return {
+      keyId,
+      encryptionKey,
+      previousKeys,
+      providerMode: "https_email_relay",
+      relay,
+    };
+  }
+
+  return {
+    keyId,
+    encryptionKey,
+    previousKeys,
+    providerMode: "in_memory",
+  };
 }
 
 function loadSigningKeys(env: NodeJS.ProcessEnv): { kid: string; privateKey: string; publicKey: string } {
@@ -138,6 +349,10 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
         }
       : {};
 
+  const cookieSecret = resolveSecretValue(env, "COOKIE_SECRET") ?? "dev-secret-change-in-prod";
+  const csrfSecret = resolveSecretValue(env, "CSRF_SECRET") ?? "dev-csrf-change-in-prod";
+  const notification = parseNotificationConfig(env, isProd, cookieSecret, csrfSecret);
+
   return {
     isProd,
     port: Number(env.PORT ?? 3000),
@@ -147,14 +362,15 @@ export function validateControlPlaneStartupConfig(env: NodeJS.ProcessEnv): Valid
     pgIdleTimeoutMs: Number(env.PG_IDLE_TIMEOUT_MS ?? 30_000),
     pgConnectionTimeoutMs: Number(env.PG_CONNECTION_TIMEOUT_MS ?? 5_000),
     pgStatementTimeoutMs: Number(env.PG_STATEMENT_TIMEOUT_MS ?? 10_000),
-    cookieSecret: resolveSecretValue(env, "COOKIE_SECRET") ?? "dev-secret-change-in-prod",
-    csrfSecret: resolveSecretValue(env, "CSRF_SECRET") ?? "dev-csrf-change-in-prod",
+    cookieSecret,
+    csrfSecret,
     signingKid: kid,
     signingPrivateKey: privateKey,
     signingPublicKey: publicKey,
     expectedAudience: env.HANDRAIL_TOKEN_AUDIENCE,
     edgeTokensByToken,
     oidc,
+    notification,
   };
 }
 
@@ -268,28 +484,25 @@ async function main() {
   });
   await service.ensureSigningKeyRegistered();
 
-  const notifKeyHex = resolveSecretValue(process.env, "HANDRAIL_NOTIFICATION_KEY_HEX");
-  const notifKey =
-    notifKeyHex && /^[0-9a-f]{64}$/i.test(notifKeyHex)
-      ? Buffer.from(notifKeyHex, "hex")
-      : cfg.isProd
-      ? createHash("sha256").update(cfg.cookieSecret, "utf8").digest()
-      : randomBytes(32);
   const notificationQueue = new EncryptedNotificationQueue({
-    keyId: process.env.HANDRAIL_NOTIFICATION_KEY_ID ?? "notif-k1",
-    encryptionKey: notifKey,
+    keyId: cfg.notification.keyId,
+    encryptionKey: cfg.notification.encryptionKey,
+    previousKeys: cfg.notification.previousKeys,
+    store,
   });
 
-  const emailRelayUrl = resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_URL");
-  const notificationProvider: NotificationProvider = emailRelayUrl
-    ? new HttpRelayNotificationProvider({
-        endpointUrl: emailRelayUrl,
-        fromAddress: process.env.HANDRAIL_EMAIL_FROM ?? "no-reply@handrail.local",
-        apiKey: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_API_KEY"),
-        signingSecret: resolveSecretValue(process.env, "HANDRAIL_EMAIL_RELAY_SIGNING_SECRET"),
-        allowHttpLoopback: !cfg.isProd,
-      })
-    : new InMemoryNotificationProvider();
+  const notificationProvider: NotificationProvider =
+    cfg.notification.providerMode === "https_email_relay" && cfg.notification.relay
+      ? new HttpRelayNotificationProvider({
+          ...cfg.notification.relay,
+          allowHttpLoopback: !cfg.isProd,
+        })
+      : (() => {
+          if (cfg.isProd) {
+            throw new Error("Startup aborted (D-02): production requires an explicit HTTPS email relay provider");
+          }
+          return new InMemoryNotificationProvider();
+        })();
 
   const invitationAcceptBaseUrl =
     process.env.HANDRAIL_PUBLIC_URL?.trim() ||

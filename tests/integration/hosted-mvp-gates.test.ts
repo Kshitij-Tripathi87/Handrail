@@ -103,6 +103,7 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
     const notificationQueue = new EncryptedNotificationQueue({
       keyId: "notif-k1",
       encryptionKey: randomBytes(32),
+      store: harness.store,
       now: () => harness.clock.nowDate(),
     });
 
@@ -201,7 +202,7 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       expect(inviteBody.delivery_token).toBeUndefined();
 
       // Verify raw token is encrypted at rest in notification queue and delivered out-of-band via provider
-      const queuedEnv = env.notificationQueue.listEnvelopes(h.tenantAId)[0];
+      const queuedEnv = (await env.notificationQueue.listEnvelopes(h.tenantAId))[0];
       const mailProvider = new InMemoryNotificationProvider(() => h!.clock.nowDate());
       const drained = await env.notificationQueue.drainOnce(mailProvider);
       expect(drained.delivered).toHaveLength(1);

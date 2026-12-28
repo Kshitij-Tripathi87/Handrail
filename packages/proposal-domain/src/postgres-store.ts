@@ -43,6 +43,7 @@ import {
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
+  type NotificationEnvelopeRow,
   type OrganizationInvitationRow,
   type OrganizationMemberRow,
   type OrganizationProfileRow,
@@ -969,71 +970,94 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
-    return this.runInTenantTx(input.tenantId, async (client) => {
-      const sets: string[] = ["status = $1", "revision = revision + 1", "updated_at = $2"];
-      const params: unknown[] = [input.nextStatus, input.updatedAt];
+    const rollbackSentinel = Symbol("rollback_transition");
+    try {
+      return await this.runInTenantTx(input.tenantId, async (client) => {
+        const sets: string[] = ["status = $1", "revision = revision + 1", "updated_at = $2"];
+        const params: unknown[] = [input.nextStatus, input.updatedAt];
 
-      const push = (col: string, val: unknown) => {
-        params.push(val);
-        sets.push(`${col} = $${params.length}`);
-      };
+        const push = (col: string, val: unknown) => {
+          params.push(val);
+          sets.push(`${col} = $${params.length}`);
+        };
 
-      if (input.terminalReason !== undefined) push("terminal_reason", input.terminalReason);
-      if (input.decisionSource !== undefined) push("decision_source", input.decisionSource);
-      if (input.reconciliationRequired !== undefined) push("reconciliation_required", input.reconciliationRequired);
-      if (input.reconciliationAttempts !== undefined) push("reconciliation_attempts", input.reconciliationAttempts);
-      if (input.previewDigest !== undefined) push("preview_digest", input.previewDigest);
-      if (input.targetSetDigest !== undefined) push("target_set_digest", input.targetSetDigest);
-      if (input.undoExpiresAt !== undefined) push("undo_expires_at", input.undoExpiresAt);
+        if (input.terminalReason !== undefined) push("terminal_reason", input.terminalReason);
+        if (input.decisionSource !== undefined) push("decision_source", input.decisionSource);
+        if (input.reconciliationRequired !== undefined) push("reconciliation_required", input.reconciliationRequired);
+        if (input.reconciliationAttempts !== undefined) push("reconciliation_attempts", input.reconciliationAttempts);
+        if (input.previewDigest !== undefined) push("preview_digest", input.previewDigest);
+        if (input.targetSetDigest !== undefined) push("target_set_digest", input.targetSetDigest);
+        if (input.undoExpiresAt !== undefined) push("undo_expires_at", input.undoExpiresAt);
 
-      const idIdx = params.length + 1;
-      const tenIdx = params.length + 2;
-      const revIdx = params.length + 3;
-      const res = await client.query(
-        `UPDATE change_proposals SET ${sets.join(", ")} WHERE id = $${idIdx} AND tenant_id = $${tenIdx} AND revision = $${revIdx}`,
-        [...params, input.proposalId, input.tenantId, input.expectedRevision]
-      );
-      if ((res.rowCount ?? 0) !== 1) return false;
-
-      if (input.snapshot) {
-        const s = input.snapshot;
-        await client.query(
-          `INSERT INTO proposal_row_snapshots (id, tenant_id, proposal_id, row_count, pk_set_digest, redacted_diff_json, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
-           ON CONFLICT (proposal_id) DO UPDATE SET row_count = EXCLUDED.row_count, pk_set_digest = EXCLUDED.pk_set_digest, redacted_diff_json = EXCLUDED.redacted_diff_json`,
-          [s.id, s.tenant_id, s.proposal_id, s.row_count, s.pk_set_digest, canonicalizeJson(s.redacted_diff), s.created_at]
+        const idIdx = params.length + 1;
+        const tenIdx = params.length + 2;
+        const revIdx = params.length + 3;
+        const res = await client.query(
+          `UPDATE change_proposals SET ${sets.join(", ")} WHERE id = $${idIdx} AND tenant_id = $${tenIdx} AND revision = $${revIdx}`,
+          [...params, input.proposalId, input.tenantId, input.expectedRevision]
         );
-      }
+        if ((res.rowCount ?? 0) !== 1) return false;
 
-      if (input.approval) {
-        const a = input.approval;
-        await client.query(
-          `INSERT INTO approval_decisions (
-            id, tenant_id, proposal_id, decision, reviewer_id, exact_preview_digest, policy_version, artifact_json, reason, consumed_at, expires_at, created_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12)`,
-          [
-            a.id,
-            a.tenant_id,
-            a.proposal_id,
-            a.decision,
-            a.reviewer_id,
-            a.exact_preview_digest,
-            a.policy_version,
-            a.artifact_json ? canonicalizeJson(a.artifact_json) : null,
-            a.reason,
-            a.consumed_at,
-            a.expires_at,
-            a.created_at,
-          ]
-        );
-      }
+        if (input.snapshot) {
+          const s = input.snapshot;
+          await client.query(
+            `INSERT INTO proposal_row_snapshots (id, tenant_id, proposal_id, row_count, pk_set_digest, redacted_diff_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+             ON CONFLICT (proposal_id) DO UPDATE SET row_count = EXCLUDED.row_count, pk_set_digest = EXCLUDED.pk_set_digest, redacted_diff_json = EXCLUDED.redacted_diff_json`,
+            [s.id, s.tenant_id, s.proposal_id, s.row_count, s.pk_set_digest, canonicalizeJson(s.redacted_diff), s.created_at]
+          );
+        }
 
-      if (input.consumeApprovalProposalId) {
-        await client.query(
-          `UPDATE approval_decisions SET consumed_at = $1 WHERE tenant_id = $2 AND proposal_id = $3 AND decision = 'approved' AND consumed_at IS NULL`,
-          [input.updatedAt, input.tenantId, input.consumeApprovalProposalId]
-        );
-      }
+        if (input.approval) {
+          const a = input.approval;
+          await client.query(
+            `INSERT INTO approval_decisions (
+              id, tenant_id, proposal_id, decision, reviewer_id, exact_preview_digest, policy_version, artifact_json, reason, consumed_at, expires_at, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12)`,
+            [
+              a.id,
+              a.tenant_id,
+              a.proposal_id,
+              a.decision,
+              a.reviewer_id,
+              a.exact_preview_digest,
+              a.policy_version,
+              a.artifact_json ? canonicalizeJson(a.artifact_json) : null,
+              a.reason,
+              a.consumed_at,
+              a.expires_at,
+              a.created_at,
+            ]
+          );
+        }
+
+        if (input.consumeApprovalProposalId) {
+          const consumed = input.consumeApprovalId
+            ? await client.query(
+                `UPDATE approval_decisions
+                 SET consumed_at = $1
+                 WHERE tenant_id = $2
+                   AND proposal_id = $3
+                   AND id = $4
+                   AND decision = 'approved'
+                   AND consumed_at IS NULL
+                   AND expires_at > $1`,
+                [input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.consumeApprovalId]
+              )
+            : await client.query(
+                `UPDATE approval_decisions
+                 SET consumed_at = $1
+                 WHERE tenant_id = $2
+                   AND proposal_id = $3
+                   AND decision = 'approved'
+                   AND consumed_at IS NULL
+                   AND expires_at > $1`,
+                [input.updatedAt, input.tenantId, input.consumeApprovalProposalId]
+              );
+          if ((consumed.rowCount ?? 0) !== 1) {
+            throw rollbackSentinel;
+          }
+        }
 
       if (input.execution) {
         const ex = input.execution;
@@ -1116,7 +1140,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
       await this.appendAudit(client, input.event);
       return true;
-    });
+      });
+    } catch (err) {
+      if (err === rollbackSentinel) return false;
+      throw err;
+    }
   }
 
   async getAuditEvents(tenantId: string, aggregateId?: string): Promise<AuditEventRow[]> {
@@ -3731,6 +3759,212 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         out[String(r.event_type)] = Number(r.total);
       }
       return out;
+    });
+  }
+
+  async appendAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+    await this.runInTenantTx(ev.tenant_id, async (client) => {
+      await this.appendAudit(client, ev);
+    });
+  }
+
+  private mapNotificationEnvelopeRow(r: Record<string, unknown>): NotificationEnvelopeRow {
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      kind: r.kind as NotificationEnvelopeRow["kind"],
+      idempotencyKey: String(r.idempotency_key),
+      kid: String(r.kid),
+      ivHex: String(r.iv_hex),
+      authTagHex: String(r.auth_tag_hex),
+      ciphertextBase64: String(r.ciphertext_base64),
+      status: r.status as NotificationEnvelopeRow["status"],
+      attempts: Number(r.attempts),
+      maxAttempts: Number(r.max_attempts),
+      leaseId: r.lease_id ? String(r.lease_id) : null,
+      leaseExpiresAt: r.lease_expires_at ? new Date(String(r.lease_expires_at)).toISOString() : null,
+      nextAttemptAt: new Date(String(r.next_attempt_at)).toISOString(),
+      createdAt: new Date(String(r.created_at)).toISOString(),
+      expiresAt: new Date(String(r.expires_at)).toISOString(),
+      deliveredAt: r.delivered_at ? new Date(String(r.delivered_at)).toISOString() : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+    };
+  }
+
+  async enqueueNotificationEnvelope(
+    envelope: NotificationEnvelopeRow
+  ): Promise<{ envelope: NotificationEnvelopeRow; duplicate: boolean }> {
+    return this.runInTenantTx(envelope.tenantId, async (client) => {
+      const inserted = await client.query(
+        `INSERT INTO notification_envelopes (
+          id, tenant_id, kind, idempotency_key, kid, iv_hex, auth_tag_hex, ciphertext_base64,
+          status, attempts, max_attempts, lease_id, lease_expires_at, next_attempt_at,
+          created_at, expires_at, delivered_at, last_error
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+        RETURNING *`,
+        [
+          envelope.id,
+          envelope.tenantId,
+          envelope.kind,
+          envelope.idempotencyKey,
+          envelope.kid,
+          envelope.ivHex,
+          envelope.authTagHex,
+          envelope.ciphertextBase64,
+          envelope.status,
+          envelope.attempts,
+          envelope.maxAttempts,
+          envelope.leaseId,
+          envelope.leaseExpiresAt,
+          envelope.nextAttemptAt,
+          envelope.createdAt,
+          envelope.expiresAt,
+          envelope.deliveredAt,
+          envelope.lastError,
+        ]
+      );
+      if (inserted.rows[0]) {
+        return { envelope: this.mapNotificationEnvelopeRow(inserted.rows[0]), duplicate: false };
+      }
+      const existing = await client.query(
+        `SELECT * FROM notification_envelopes WHERE tenant_id = $1 AND idempotency_key = $2`,
+        [envelope.tenantId, envelope.idempotencyKey]
+      );
+      if (!existing.rows[0]) {
+        throw new Error("Notification envelope insert conflict without existing visible row");
+      }
+      return { envelope: this.mapNotificationEnvelopeRow(existing.rows[0]), duplicate: true };
+    });
+  }
+
+  async claimNotificationEnvelopes(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseId: string;
+    leaseExpiresAtIso: string;
+    limit: number;
+  }): Promise<{ claimed: NotificationEnvelopeRow[]; expiredCount: number; failedCount: number }> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const expiredRes = await client.query(
+        `UPDATE notification_envelopes
+         SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         WHERE tenant_id = $1
+           AND (status = 'pending' OR (status = 'sending' AND lease_expires_at <= $2))
+           AND expires_at <= $2`,
+        [params.tenantId, params.nowIso]
+      );
+      const failedRes = await client.query(
+        `UPDATE notification_envelopes
+         SET status = 'failed', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL,
+             last_error = COALESCE(last_error, 'Delivery lease expired after maximum attempts')
+         WHERE tenant_id = $1
+           AND status = 'sending'
+           AND lease_expires_at <= $2
+           AND attempts >= max_attempts`,
+        [params.tenantId, params.nowIso]
+      );
+      const claimedRes = await client.query(
+        `WITH due AS (
+           SELECT id FROM notification_envelopes
+           WHERE tenant_id = $1
+             AND expires_at > $2
+             AND attempts < max_attempts
+             AND (
+               (status = 'pending' AND next_attempt_at <= $2)
+               OR (status = 'sending' AND lease_expires_at <= $2)
+             )
+           ORDER BY created_at ASC, id ASC
+           LIMIT $5
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE notification_envelopes n
+         SET status = 'sending',
+             lease_id = $3,
+             lease_expires_at = $4,
+             attempts = n.attempts + 1
+         FROM due
+         WHERE n.tenant_id = $1 AND n.id = due.id
+         RETURNING n.*`,
+        [params.tenantId, params.nowIso, params.leaseId, params.leaseExpiresAtIso, params.limit]
+      );
+      return {
+        claimed: claimedRes.rows.map((r) => this.mapNotificationEnvelopeRow(r)),
+        expiredCount: expiredRes.rowCount ?? 0,
+        failedCount: failedRes.rowCount ?? 0,
+      };
+    });
+  }
+
+  async markNotificationDelivered(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    deliveredAtIso: string;
+  }): Promise<boolean> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query(
+        `UPDATE notification_envelopes
+         SET status = 'delivered', delivered_at = $4, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'`,
+        [params.tenantId, params.id, params.leaseId, params.deliveredAtIso]
+      );
+      return (res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async markNotificationExpired(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+  }): Promise<boolean> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query(
+        `UPDATE notification_envelopes
+         SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'`,
+        [params.tenantId, params.id, params.leaseId]
+      );
+      return (res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async markNotificationRetryOrFailed(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
+  }): Promise<"pending" | "failed" | null> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query<{ status: string }>(
+        `UPDATE notification_envelopes
+         SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+             ciphertext_base64 = CASE WHEN attempts >= max_attempts THEN '' ELSE ciphertext_base64 END,
+             lease_id = NULL,
+             lease_expires_at = NULL,
+             next_attempt_at = CASE WHEN attempts >= max_attempts THEN next_attempt_at ELSE $4 END,
+             last_error = $5
+         WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'
+         RETURNING status`,
+        [params.tenantId, params.id, params.leaseId, params.nextAttemptAtIso, params.errorMessage]
+      );
+      const status = res.rows[0]?.status;
+      return status === "failed" || status === "pending" ? status : null;
+    });
+  }
+
+  async listNotificationEnvelopes(tenantId: string, limit = 100): Promise<NotificationEnvelopeRow[]> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM notification_envelopes
+         WHERE tenant_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT $2`,
+        [tenantId, limit]
+      );
+      return res.rows.map((r) => this.mapNotificationEnvelopeRow(r));
     });
   }
 }

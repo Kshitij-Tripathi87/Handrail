@@ -42,6 +42,7 @@ import {
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
+  type NotificationEnvelopeRow,
   type OrganizationInvitationRow,
   type OrganizationMemberRow,
   type OrganizationProfileRow,
@@ -182,6 +183,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasIdentitySchema: boolean;
   private readonly hasBillingSchema: boolean;
   private readonly hasEdgeCredentialsSchema: boolean;
+  private readonly hasNotificationsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -196,6 +198,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasIdentitySchema = hasTable("identity_accounts");
     this.hasBillingSchema = hasTable("usage_ledger_events");
     this.hasEdgeCredentialsSchema = hasTable("edge_credentials");
+    this.hasNotificationsSchema = hasTable("notification_envelopes");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -854,9 +857,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
-    return this.runInTx(() => {
-      const sets: string[] = ["status = ?", "revision = revision + 1", "updated_at = ?"];
-      const params: SQLInputValue[] = [input.nextStatus, input.updatedAt];
+    try {
+      return this.runInTx(() => {
+        const sets: string[] = ["status = ?", "revision = revision + 1", "updated_at = ?"];
+        const params: SQLInputValue[] = [input.nextStatus, input.updatedAt];
 
       if (input.terminalReason !== undefined) {
         sets.push("terminal_reason = ?");
@@ -935,11 +939,33 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       }
 
       if (input.consumeApprovalProposalId) {
-        this.db
-          .prepare(
-            `UPDATE approval_decisions SET consumed_at = ? WHERE tenant_id = ? AND proposal_id = ? AND decision = 'approved' AND consumed_at IS NULL`
-          )
-          .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId);
+        const consumed = input.consumeApprovalId
+          ? this.db
+              .prepare(
+                `UPDATE approval_decisions
+                 SET consumed_at = ?
+                 WHERE tenant_id = ?
+                   AND proposal_id = ?
+                   AND id = ?
+                   AND decision = 'approved'
+                   AND consumed_at IS NULL
+                   AND expires_at > ?`
+              )
+              .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.consumeApprovalId, input.updatedAt)
+          : this.db
+              .prepare(
+                `UPDATE approval_decisions
+                 SET consumed_at = ?
+                 WHERE tenant_id = ?
+                   AND proposal_id = ?
+                   AND decision = 'approved'
+                   AND consumed_at IS NULL
+                   AND expires_at > ?`
+              )
+              .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.updatedAt);
+        if (Number(consumed.changes) !== 1) {
+          throw SqliteControlPlaneStore.ROLLBACK_SENTINEL;
+        }
       }
 
       if (input.execution) {
@@ -1035,7 +1061,11 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       this.appendAuditSync(input.event);
       return true;
-    });
+      });
+    } catch (err) {
+      if (err === SqliteControlPlaneStore.ROLLBACK_SENTINEL) return false;
+      throw err;
+    }
   }
 
   async getAuditEvents(tenantId: string, aggregateId?: string): Promise<AuditEventRow[]> {
@@ -3890,5 +3920,241 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       out[String(r.event_type)] = Number(r.total);
     }
     return out;
+  }
+
+  private static readonly ROLLBACK_SENTINEL = Symbol("rollback_transition");
+
+  async appendAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+    this.runInTx(() => {
+      this.appendAuditSync(ev);
+    });
+  }
+
+  private assertNotificationsSchema(): void {
+    if (!this.hasNotificationsSchema) {
+      throw new Error("notification_envelopes schema missing; apply db/sqlite/006_durable_notification_envelopes.sql");
+    }
+  }
+
+  private mapNotificationEnvelopeRow(r: Record<string, unknown>): NotificationEnvelopeRow {
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      kind: r.kind as NotificationEnvelopeRow["kind"],
+      idempotencyKey: String(r.idempotency_key),
+      kid: String(r.kid),
+      ivHex: String(r.iv_hex),
+      authTagHex: String(r.auth_tag_hex),
+      ciphertextBase64: String(r.ciphertext_base64),
+      status: r.status as NotificationEnvelopeRow["status"],
+      attempts: Number(r.attempts),
+      maxAttempts: Number(r.max_attempts),
+      leaseId: r.lease_id ? String(r.lease_id) : null,
+      leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : null,
+      nextAttemptAt: String(r.next_attempt_at),
+      createdAt: String(r.created_at),
+      expiresAt: String(r.expires_at),
+      deliveredAt: r.delivered_at ? String(r.delivered_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+    };
+  }
+
+  async enqueueNotificationEnvelope(
+    envelope: NotificationEnvelopeRow
+  ): Promise<{ envelope: NotificationEnvelopeRow; duplicate: boolean }> {
+    this.assertNotificationsSchema();
+    return this.runInTx(() => {
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO notification_envelopes (
+            id, tenant_id, kind, idempotency_key, kid, iv_hex, auth_tag_hex, ciphertext_base64,
+            status, attempts, max_attempts, lease_id, lease_expires_at, next_attempt_at,
+            created_at, expires_at, delivered_at, last_error
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          envelope.id,
+          envelope.tenantId,
+          envelope.kind,
+          envelope.idempotencyKey,
+          envelope.kid,
+          envelope.ivHex,
+          envelope.authTagHex,
+          envelope.ciphertextBase64,
+          envelope.status,
+          envelope.attempts,
+          envelope.maxAttempts,
+          envelope.leaseId,
+          envelope.leaseExpiresAt,
+          envelope.nextAttemptAt,
+          envelope.createdAt,
+          envelope.expiresAt,
+          envelope.deliveredAt,
+          envelope.lastError
+        );
+      const row = this.db
+        .prepare(`SELECT * FROM notification_envelopes WHERE tenant_id = ? AND idempotency_key = ?`)
+        .get(envelope.tenantId, envelope.idempotencyKey) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error("Notification envelope persistence failed without stored row");
+      }
+      return { envelope: this.mapNotificationEnvelopeRow(row), duplicate: Number(res.changes) === 0 };
+    });
+  }
+
+  async claimNotificationEnvelopes(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseId: string;
+    leaseExpiresAtIso: string;
+    limit: number;
+  }): Promise<{ claimed: NotificationEnvelopeRow[]; expiredCount: number; failedCount: number }> {
+    if (!this.hasNotificationsSchema) {
+      return { claimed: [], expiredCount: 0, failedCount: 0 };
+    }
+    return this.runInTx(() => {
+      const expiredRes = this.db
+        .prepare(
+          `UPDATE notification_envelopes
+           SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+           WHERE tenant_id = ?
+             AND (status = 'pending' OR (status = 'sending' AND lease_expires_at <= ?))
+             AND expires_at <= ?`
+        )
+        .run(params.tenantId, params.nowIso, params.nowIso);
+
+      const failedRes = this.db
+        .prepare(
+          `UPDATE notification_envelopes
+           SET status = 'failed', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL,
+               last_error = COALESCE(last_error, 'Delivery lease expired after maximum attempts')
+           WHERE tenant_id = ?
+             AND status = 'sending'
+             AND lease_expires_at <= ?
+             AND attempts >= max_attempts`
+        )
+        .run(params.tenantId, params.nowIso);
+
+      const dueRows = this.db
+        .prepare(
+          `SELECT id FROM notification_envelopes
+           WHERE tenant_id = ?
+             AND expires_at > ?
+             AND attempts < max_attempts
+             AND (
+               (status = 'pending' AND next_attempt_at <= ?)
+               OR (status = 'sending' AND lease_expires_at <= ?)
+             )
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`
+        )
+        .all(params.tenantId, params.nowIso, params.nowIso, params.nowIso, params.limit) as Array<{ id: string }>;
+
+      const claimed: NotificationEnvelopeRow[] = [];
+      for (const due of dueRows) {
+        this.db
+          .prepare(
+            `UPDATE notification_envelopes
+             SET status = 'sending', lease_id = ?, lease_expires_at = ?, attempts = attempts + 1
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.leaseId, params.leaseExpiresAtIso, params.tenantId, due.id);
+        const updated = this.db
+          .prepare(`SELECT * FROM notification_envelopes WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, due.id) as Record<string, unknown>;
+        claimed.push(this.mapNotificationEnvelopeRow(updated));
+      }
+      return {
+        claimed,
+        expiredCount: Number(expiredRes.changes),
+        failedCount: Number(failedRes.changes),
+      };
+    });
+  }
+
+  async markNotificationDelivered(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    deliveredAtIso: string;
+  }): Promise<boolean> {
+    this.assertNotificationsSchema();
+    const res = this.db
+      .prepare(
+        `UPDATE notification_envelopes
+         SET status = 'delivered', delivered_at = ?, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+      )
+      .run(params.deliveredAtIso, params.tenantId, params.id, params.leaseId);
+    return Number(res.changes) === 1;
+  }
+
+  async markNotificationExpired(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+  }): Promise<boolean> {
+    this.assertNotificationsSchema();
+    const res = this.db
+      .prepare(
+        `UPDATE notification_envelopes
+         SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+      )
+      .run(params.tenantId, params.id, params.leaseId);
+    return Number(res.changes) === 1;
+  }
+
+  async markNotificationRetryOrFailed(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
+  }): Promise<"pending" | "failed" | null> {
+    this.assertNotificationsSchema();
+    return this.runInTx(() => {
+      const row = this.db
+        .prepare(
+          `SELECT attempts, max_attempts FROM notification_envelopes
+           WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+        )
+        .get(params.tenantId, params.id, params.leaseId) as
+        | { attempts: number; max_attempts: number }
+        | undefined;
+      if (!row) return null;
+      if (Number(row.attempts) >= Number(row.max_attempts)) {
+        this.db
+          .prepare(
+            `UPDATE notification_envelopes
+             SET status = 'failed', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL, last_error = ?
+             WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+          )
+          .run(params.errorMessage, params.tenantId, params.id, params.leaseId);
+        return "failed";
+      }
+      this.db
+        .prepare(
+          `UPDATE notification_envelopes
+           SET status = 'pending', lease_id = NULL, lease_expires_at = NULL, next_attempt_at = ?, last_error = ?
+           WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+        )
+        .run(params.nextAttemptAtIso, params.errorMessage, params.tenantId, params.id, params.leaseId);
+      return "pending";
+    });
+  }
+
+  async listNotificationEnvelopes(tenantId: string, limit = 100): Promise<NotificationEnvelopeRow[]> {
+    if (!this.hasNotificationsSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notification_envelopes
+         WHERE tenant_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapNotificationEnvelopeRow(r));
   }
 }

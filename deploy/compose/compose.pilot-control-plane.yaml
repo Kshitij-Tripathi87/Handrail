@@ -24,6 +24,7 @@ services:
       - ../../db/migrations/005_organization_lifecycle_and_discovery.sql:/docker-entrypoint-initdb.d/005_organization_lifecycle_and_discovery.sql:ro
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
       - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
+      - ../../db/migrations/008_durable_notification_envelopes.sql:/docker-entrypoint-initdb.d/008_durable_notification_envelopes.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/999_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
@@ -60,6 +61,11 @@ services:
       HANDRAIL_SIGNING_PRIVATE_KEY_FILE: /run/secrets/cp_signing_private.pem
       HANDRAIL_SIGNING_PUBLIC_KEY_FILE: /run/secrets/cp_signing_public.pem
       HANDRAIL_EDGE_TOKEN_FILE: /run/secrets/cp_edge_token
+      HANDRAIL_NOTIFICATION_KEY_ID: ${HANDRAIL_NOTIFICATION_KEY_ID:-notif-k1}
+      HANDRAIL_NOTIFICATION_KEY_HEX_FILE: /run/secrets/cp_notification_key_hex
+      HANDRAIL_NOTIFICATION_PROVIDER: https_email_relay
+      HANDRAIL_EMAIL_RELAY_URL: ${HANDRAIL_EMAIL_RELAY_URL:?Set HTTPS HANDRAIL_EMAIL_RELAY_URL}
+      HANDRAIL_EMAIL_FROM: ${HANDRAIL_EMAIL_FROM:?Set HANDRAIL_EMAIL_FROM}
       HANDRAIL_EDGE_ID: ${HANDRAIL_EDGE_ID:?Set provisioned HANDRAIL_EDGE_ID}
       HANDRAIL_TENANT_ID: ${HANDRAIL_TENANT_ID:?Set provisioned HANDRAIL_TENANT_ID}
       HANDRAIL_ENVIRONMENT_ID: ${HANDRAIL_ENVIRONMENT_ID:?Set provisioned HANDRAIL_ENVIRONMENT_ID}
@@ -76,6 +82,7 @@ services:
       - cp_signing_private.pem
       - cp_signing_public.pem
       - cp_edge_token
+      - cp_notification_key_hex
     networks:
       - cp-data-net
       - cp-app-net
@@ -144,6 +151,8 @@ secrets:
     file: ${HANDRAIL_SIGNING_PUBLIC_KEY_HOST_PATH:?Set Ed25519 public key file path}
   cp_edge_token:
     file: ${HANDRAIL_EDGE_TOKEN_HOST_PATH:?Set scoped Edge token secret file path}
+  cp_notification_key_hex:
+    file: ${HANDRAIL_NOTIFICATION_KEY_HEX_HOST_PATH:?Set notification encryption key secret file path}
 
 volumes:
   cp_postgres_data:

@@ -292,7 +292,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
           },
           { allowHttpLoopback: process.env.NODE_ENV !== "production" }
         );
-        opts.notificationQueue.enqueueInvitation({ tenantId: human.tenantId, message: msg });
+        await opts.notificationQueue.enqueueInvitation({ tenantId: human.tenantId, message: msg });
         queued = true;
       }
       // Security hardening: in production with an encrypted notification queue configured,
@@ -315,7 +315,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
       throw new HandrailError("FORBIDDEN", "Insufficient role to view notification delivery records");
     }
-    const envelopes = opts.notificationQueue ? opts.notificationQueue.listEnvelopes(human.tenantId) : [];
+    const envelopes = opts.notificationQueue ? await opts.notificationQueue.listEnvelopes(human.tenantId) : [];
     return {
       notifications: envelopes.map((e) => ({
         id: e.id,
@@ -326,6 +326,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         expires_at: e.expiresAt,
         delivered_at: e.deliveredAt,
         attempts: e.attempts,
+        max_attempts: e.maxAttempts,
       })),
     };
   });
