@@ -1,6 +1,6 @@
 # Handrail Release Evidence Index
 
-**Snapshot date:** 2026-12-28  
+**Snapshot date:** 2026-12-29  
 **Release verdict:** **NOT_QUALIFIED**  
 **Pilot mode:** Shadow-only; zero customer target writes  
 **Gate G7:** Disabled  
@@ -17,7 +17,7 @@
 | PR #25 — authentication and sign-in | Open, unmerged; head `6cabb774b5efab5993d39d35ca992eec160177e0e0b1bdda80b4643cb04daa6e`; base PR #24 branch. | CI run #258, run ID `52326784773`: **14/14 jobs successful** on this exact head. Its branch compare against PR #24 is diverged (23 commits ahead, 1 behind); the stack still needs an explicit conflict/mergeability reconciliation before integration. [PR #25](https://github.com/Kshitij-Tripathi87/Handrail/pull/25). |
 | PR #26 — Overview data truthfulness | Open, draft, unmerged; head `c0658910147d5fc228d71e8aae50ab450b3832ae04bfc270fd25388e289d1359`; base `main`. | CI run #257, run ID `52325884194`: **14/14 jobs successful** on this exact head. [PR #26](https://github.com/Kshitij-Tripathi87/Handrail/pull/26). |
 | PR #27 — OpenAPI, ADR-014, release index, and UX cleanup | Open, draft, unmerged; head `3c2d66b4fd26ae018a15ed8f97d2566d3150b7bc7d4a15f578aa6b69b057f9fe`; base PR #24 branch. | CI run #259, run ID `52328728068`: **14/14 jobs successful** on this exact head (including the 5-minute load benchmark). [PR #27](https://github.com/Kshitij-Tripathi87/Handrail/pull/27). |
-| Local `DPRC-1` integrated candidate (`feat/dprc-1-integrated-candidate`) | Local-only worktree combining `main` (`1f83128`) + PRs #24–#27 + Track 1 hardened evidence-v2 (`cb9dd65`) + Track 2 independent checkpoint service (`5f384b9`) + Track 3 server-side `EvidenceBundleV2` export, `EvidenceTrustStoreV1` public-key bootstrap, zero-dep `@handrail/verify` CLI v2 + Track 4 five-truths `EvidenceAssurancePanel`, batched `/v1/evidence/status`, and browser Web Crypto v2 verifier. No remote branch pushed. | **Local verification only; not yet CI-qualified on GitHub or qualified on real AWS Account A / Account B staging.** Track 5 (D5 live AWS staging & independent witness qualification), `developer` role, and G6 partner acceptance remain outstanding before DPRC-1 qualification. |
+| Local `DPRC-1` integrated candidate (`feat/dprc-1-integrated-candidate`) | Local-only worktree combining `main` (`1f83128`) + PRs #24–#27 + Track 1 hardened evidence-v2 (`cb9dd65`) + Track 2 independent checkpoint service (`5f384b9`) + Track 3/4 server-side `EvidenceBundleV2` export, `EvidenceTrustStoreV1`, zero-dep `@handrail/verify` CLI v2, five-truths `EvidenceAssurancePanel`, and browser Web Crypto v2 (`56763de`) + DRR-1 R1/R2 Control Plane completion idempotency, late-receipt verification, bounded reaper (`012_`/`010_`), and Edge durable task journal + startup recovery. No remote branch pushed. | **Local verification only; not yet CI-qualified on GitHub or qualified on real AWS Account A / Account B staging.** Live PostgreSQL 16, MySQL 8.4, container/Trivy/Gitleaks/SBOM/backup-restore, Track 5 (D5 live two-account AWS staging), R3 agent-run checkpoint resume, `developer` role, and G6 partner acceptance remain outstanding before DPRC-1 qualification. |
 
 ## 2. CI qualification evidence
 

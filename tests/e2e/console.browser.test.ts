@@ -619,7 +619,8 @@ describe("real Chromium shadow observer console", () => {
       await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
 
       await nav.getByRole("link", { name: "Evidence", exact: true }).click();
-      await page.getByText(/Verification Boundary Disclosure/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByText(/Verification Boundary & Public-Key Trust Bootstrap/i).waitFor({ state: "visible", timeout: 10_000 });
+      expect(await page.getByText(/--hmac-secret-file/i).count()).toBe(0);
 
       await nav.getByRole("link", { name: "Organization", exact: true }).click();
       await page.getByText("Veridian Labs").first().waitFor({ state: "visible", timeout: 10_000 });

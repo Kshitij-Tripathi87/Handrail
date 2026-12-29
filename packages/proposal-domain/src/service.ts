@@ -51,13 +51,15 @@ import {
 import { verifyEventChainDetailed } from "@handrail/evidence";
 import { evaluateProposalPolicy, PolicyRuleSetV2Schema, redactDiffRows, type PolicyRuleSetV2 } from "@handrail/policy";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
-import type {
-  AgentRunRow,
-  ChangeProposalRow,
-  ControlPlaneStore,
-  DelegationChainRow,
-  OutboxEventRow,
-  PolicyVersionRow,
+import {
+  computeEdgeCompletionDigest,
+  type AgentRunRow,
+  type ChangeProposalRow,
+  type ControlPlaneStore,
+  type DelegationChainRow,
+  type EdgeCompletionIdempotencyRow,
+  type OutboxEventRow,
+  type PolicyVersionRow,
 } from "./store.js";
 import {
   generateAgentToken,
@@ -2277,13 +2279,10 @@ export class ControlPlaneService {
     tenantId: string,
     payload: EdgeWorkCompletionPayload,
     edgeContext?: { edgeId: string; environmentId: string; shadowOnly?: boolean }
-  ) {
+  ): Promise<{ proposal_id: string; status?: string; idempotent_replay?: boolean; late_receipt_accepted?: boolean }> {
     const outbox: OutboxEventRow | null = await this.store.getOutboxByLease(tenantId, payload.lease_id);
     if (!outbox) {
       throw new HandrailError("NOT_FOUND", "Unknown lease_id");
-    }
-    if (outbox.delivery_state !== "leased") {
-      throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
     }
     if (outbox.proposal_id !== payload.proposal_id || outbox.task_type !== payload.task_type) {
       throw new HandrailError("FORBIDDEN", "Completion payload does not match leased proposal_id or task_type");
@@ -2297,19 +2296,277 @@ export class ControlPlaneService {
       }
     }
 
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const completionDigest = computeEdgeCompletionDigest({
+      tenantId,
+      environmentId: outbox.environment_id,
+      outboxId: outbox.id,
+      leaseId: payload.lease_id,
+      epoch: payload.epoch,
+      proposalId: payload.proposal_id,
+      taskType: payload.task_type,
+      outcome: payload.outcome,
+      errorCode: payload.error_code ?? null,
+      policyDecision: payload.policy_decision ?? null,
+      rowCount: payload.row_count ?? null,
+      previewDigest: payload.preview_digest ?? null,
+      targetSetDigest: payload.target_set_digest ?? null,
+      receipt: payload.receipt ?? null,
+    });
+
+    // R1: Atomic completion idempotency check BEFORE rejecting completed/dead_letter leases.
+    // Same (tenant, outbox, epoch) + same digest => deterministic idempotent replay (zero duplicate effects/audit).
+    // Same (tenant, outbox, epoch) + different digest => fail closed 409 IDEMPOTENCY_CONFLICT + security audit.
+    const existingIdem = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+    if (existingIdem) {
+      if (existingIdem.completion_digest === completionDigest) {
+        return {
+          ...(existingIdem.response as { proposal_id: string; status?: string }),
+          idempotent_replay: true,
+        };
+      }
+      await this.store.appendAuditEvent?.({
+        id: randomUUID(),
+        tenant_id: tenantId,
+        aggregate_id: payload.proposal_id,
+        event_type: "edge.completion_idempotency_conflict",
+        actor_id: edgeContext?.edgeId ?? "edge_gateway",
+        actor_role: "edge_gateway",
+        payload: {
+          outbox_id: outbox.id,
+          lease_id: payload.lease_id,
+          epoch: payload.epoch,
+          expected_digest: existingIdem.completion_digest,
+          received_digest: completionDigest,
+        },
+        occurred_at: nowIso,
+      });
+      throw new HandrailError(
+        "IDEMPOTENCY_CONFLICT",
+        `Conflicting Edge completion payload for already accepted lease '${payload.lease_id}' epoch ${payload.epoch}`
+      );
+    }
+
     const proposal = await this.store.getProposal(tenantId, payload.proposal_id);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
 
-    // Epoch + mandatory lease_token fencing: reject missing or mismatched lease_token/epoch
-    // unless a target execution receipt provides post-commit reconciliation evidence on APPLY/RECONCILE/UNDO.
-    const canBypassFenceWithReceipt = payload.task_type !== "PREVIEW" && Boolean(payload.receipt);
-    const tokenMismatch = Boolean(outbox.lease_token && payload.lease_token !== outbox.lease_token);
-    if ((payload.epoch < outbox.epoch || tokenMismatch) && !canBypassFenceWithReceipt) {
-      throw new HandrailError("STATE_CONFLICT", "Stale lease epoch or token rejected by fencing check");
+    // R1: Narrow, strictly validated late receipt-bearing completion acceptance BEFORE rejecting dead_letter rows.
+    let isLateReceiptRecovery = false;
+    if (outbox.delivery_state === "dead_letter") {
+      const eligibleLateReceipt =
+        payload.task_type !== "PREVIEW" &&
+        Boolean(payload.receipt) &&
+        (payload.outcome === "APPLIED" || payload.outcome === "UNDONE");
+      if (!eligibleLateReceipt || !payload.receipt) {
+        throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
+      }
+
+      // 1. Verify exact historical execution_attempts binding (tenant, outbox, lease_id, token, epoch, edge_id)
+      const histAttempt = await this.store.getExecutionAttemptByLease?.(tenantId, payload.lease_id);
+      if (histAttempt) {
+        const edgeMatches = !edgeContext || histAttempt.edge_id === edgeContext.edgeId;
+        const tokenMatches = Boolean(payload.lease_token && payload.lease_token === histAttempt.lease_token);
+        if (
+          histAttempt.proposal_id !== proposal.id ||
+          histAttempt.outbox_id !== outbox.id ||
+          histAttempt.lease_epoch !== payload.epoch ||
+          !tokenMatches ||
+          !edgeMatches
+        ) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "Late receipt completion failed historical execution_attempt binding verification"
+          );
+        }
+      } else if (outbox.lease_token && payload.lease_token !== outbox.lease_token) {
+        throw new HandrailError("STATE_CONFLICT", "Late receipt completion failed lease_token verification");
+      }
+
+      // 2. Verify target receipt binds to exact proposal, operation kind, and request_digest
+      const expectedReceiptKind = payload.outcome === "UNDONE" ? "undo" : "apply";
+      if (
+        payload.receipt.proposalId !== proposal.id ||
+        payload.receipt.requestDigest !== proposal.request_digest ||
+        payload.receipt.kind !== expectedReceiptKind ||
+        !payload.receipt.receiptId ||
+        !payload.receipt.effectDigest
+      ) {
+        await this.store.appendAuditEvent?.({
+          id: randomUUID(),
+          tenant_id: tenantId,
+          aggregate_id: proposal.id,
+          event_type: "edge.late_receipt_binding_rejected",
+          actor_id: edgeContext?.edgeId ?? "edge_gateway",
+          actor_role: "edge_gateway",
+          payload: {
+            outbox_id: outbox.id,
+            lease_id: payload.lease_id,
+            epoch: payload.epoch,
+            receipt_id: payload.receipt.receiptId,
+          },
+          occurred_at: nowIso,
+        });
+        throw new HandrailError(
+          "DIGEST_MISMATCH",
+          "Late target receipt does not match proposal logical operation key or request digest"
+        );
+      }
+
+      // 3. Check proposal state compatibility: converge identically if same receipt already applied;
+      // reject and audit conflicts instead of silently overwriting terminal decisions.
+      if (payload.outcome === "APPLIED") {
+        if (proposal.status === "APPLIED") {
+          const existingExecs = (await this.store.listExecutionRecords?.(tenantId, proposal.id)) ?? [];
+          const matchingExec = existingExecs.find(
+            (e) => e.receipt_id === payload.receipt!.receiptId && e.effect_digest === payload.receipt!.effectDigest
+          );
+          if (matchingExec) {
+            const response = { proposal_id: proposal.id, status: "APPLIED" };
+            await this.store.saveEdgeCompletionIdempotency?.({
+              tenant_id: tenantId,
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              lease_epoch: payload.epoch,
+              proposal_id: proposal.id,
+              task_type: payload.task_type,
+              completion_digest: completionDigest,
+              response,
+              accepted_at: nowIso,
+            });
+            return { ...response, idempotent_replay: true };
+          }
+          await this.store.appendAuditEvent?.({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: "edge.late_receipt_conflict",
+            actor_id: edgeContext?.edgeId ?? "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              receipt_id: payload.receipt.receiptId,
+              current_status: proposal.status,
+            },
+            occurred_at: nowIso,
+          });
+          throw new HandrailError("STATE_CONFLICT", "Conflicting late receipt for already APPLIED proposal");
+        }
+        if (proposal.status !== "APPLYING") {
+          await this.store.appendAuditEvent?.({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: "edge.late_receipt_conflict",
+            actor_id: edgeContext?.edgeId ?? "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              receipt_id: payload.receipt.receiptId,
+              current_status: proposal.status,
+            },
+            occurred_at: nowIso,
+          });
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Late APPLY receipt cannot overwrite proposal in '${proposal.status}' state; operator reconciliation required`
+          );
+        }
+      } else {
+        // payload.outcome === "UNDONE"
+        if (proposal.status === "UNDONE") {
+          const existingComps = (await this.store.listCompensationRecords?.(tenantId, proposal.id)) ?? [];
+          const matchingComp = existingComps.find((c) => c.undo_digest === payload.receipt!.effectDigest);
+          if (matchingComp) {
+            const response = { proposal_id: proposal.id, status: "UNDONE" };
+            await this.store.saveEdgeCompletionIdempotency?.({
+              tenant_id: tenantId,
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              lease_epoch: payload.epoch,
+              proposal_id: proposal.id,
+              task_type: payload.task_type,
+              completion_digest: completionDigest,
+              response,
+              accepted_at: nowIso,
+            });
+            return { ...response, idempotent_replay: true };
+          }
+          throw new HandrailError("STATE_CONFLICT", "Conflicting late undo receipt for already UNDONE proposal");
+        }
+        if (proposal.status !== "UNDO_PENDING") {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Late UNDO receipt cannot overwrite proposal in '${proposal.status}' state; operator reconciliation required`
+          );
+        }
+      }
+
+      isLateReceiptRecovery = true;
+    } else if (outbox.delivery_state !== "leased") {
+      throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
+    } else {
+      // Active lease fencing: reject missing or mismatched lease_token/epoch
+      const tokenMismatch = Boolean(outbox.lease_token && payload.lease_token !== outbox.lease_token);
+      if (payload.epoch < outbox.epoch || tokenMismatch) {
+        throw new HandrailError("STATE_CONFLICT", "Stale lease epoch or token rejected by fencing check");
+      }
     }
 
-    const now = this.now();
-    const nowIso = now.toISOString();
+    const makeIdem = (response: Record<string, unknown>): EdgeCompletionIdempotencyRow => ({
+      tenant_id: tenantId,
+      outbox_id: outbox.id,
+      lease_id: payload.lease_id,
+      lease_epoch: payload.epoch,
+      proposal_id: proposal.id,
+      task_type: payload.task_type,
+      completion_digest: completionDigest,
+      response,
+      accepted_at: nowIso,
+    });
+
+    const finalizeTransition = async (
+      transitionInput: Parameters<ControlPlaneStore["transitionProposalAtomic"]>[0],
+      response: { proposal_id: string; status?: string }
+    ): Promise<{ proposal_id: string; status?: string; idempotent_replay?: boolean; late_receipt_accepted?: boolean }> => {
+      try {
+        const applied = await this.store.transitionProposalAtomic({
+          ...transitionInput,
+          completionIdempotency: makeIdem(response),
+          ...(isLateReceiptRecovery ? { supersedePendingReconcile: true } : {}),
+        });
+        if (!applied) {
+          const raced = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+          if (raced) {
+            if (raced.completion_digest === completionDigest) {
+              return { ...(raced.response as { proposal_id: string; status?: string }), idempotent_replay: true };
+            }
+            throw new HandrailError(
+              "IDEMPOTENCY_CONFLICT",
+              `Conflicting concurrent completion for lease '${payload.lease_id}' epoch ${payload.epoch}`
+            );
+          }
+          throw new HandrailError("STATE_CONFLICT", "Proposal revision changed concurrently during completion");
+        }
+      } catch (err) {
+        if (err instanceof HandrailError) throw err;
+        // Handle unique constraint race on edge_completion_idempotency
+        const raced = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+        if (raced) {
+          if (raced.completion_digest === completionDigest) {
+            return { ...(raced.response as { proposal_id: string; status?: string }), idempotent_replay: true };
+          }
+          throw new HandrailError(
+            "IDEMPOTENCY_CONFLICT",
+            `Conflicting concurrent completion for lease '${payload.lease_id}' epoch ${payload.epoch}`
+          );
+        }
+        throw err;
+      }
+      return { ...response, ...(isLateReceiptRecovery ? { late_receipt_accepted: true } : {}) };
+    };
 
     if (payload.task_type === "PREVIEW") {
       if (proposal.status !== "PROPOSED") {
@@ -2318,62 +2575,68 @@ export class ControlPlaneService {
 
       if (payload.outcome === "PREVIEW_DENIED") {
         const isPolicyDeny = payload.error_code === "POLICY_DENY" || payload.error_code === "ACTION_NOT_ALLOWED";
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: isPolicyDeny ? "REJECTED" : "FAILED",
-          ...(isPolicyDeny ? { terminalReason: "policy_denied" as const, decisionSource: "policy" as const } : {}),
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "completed",
-            verificationStatus: "verified",
-            errorCode: payload.error_code ?? null,
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: isPolicyDeny ? "REJECTED" : "FAILED",
+            ...(isPolicyDeny ? { terminalReason: "policy_denied" as const, decisionSource: "policy" as const } : {}),
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "completed",
+              verificationStatus: "verified",
+              errorCode: payload.error_code ?? null,
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: isPolicyDeny ? "proposal.policy_denied" : "proposal.preview_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? null, message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: isPolicyDeny ? "proposal.policy_denied" : "proposal.preview_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? null, message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: isPolicyDeny ? "REJECTED" : "FAILED" }
+        );
       }
 
       if (payload.outcome === "FAILED") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "FAILED",
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "FAILED",
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.preview_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.preview_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "FAILED" }
+        );
       }
 
       // PREVIEW_OK -> evaluate policy rules deterministically
@@ -2429,98 +2692,104 @@ export class ControlPlaneService {
 
       // Shadow proposals (or shadow-only environments) stay in PROPOSED with redacted snapshot recorded
       if (proposal.mode === "shadow" || !env?.write_enabled) {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "PROPOSED",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type:
-              effectiveDecision === "NO_OP"
-                ? "proposal.shadow_no_op_recorded"
-                : "proposal.shadow_preview_recorded",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              preview_digest: payload.preview_digest ?? null,
-              policy_decision: effectiveDecision,
-              no_op: effectiveDecision === "NO_OP",
-              mode: "shadow",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "PROPOSED",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type:
+                effectiveDecision === "NO_OP"
+                  ? "proposal.shadow_no_op_recorded"
+                  : "proposal.shadow_preview_recorded",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                preview_digest: payload.preview_digest ?? null,
+                policy_decision: effectiveDecision,
+                no_op: effectiveDecision === "NO_OP",
+                mode: "shadow",
+              },
+              occurred_at: nowIso,
             },
-            occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "PROPOSED" }
+        );
       }
 
       if (effectiveDecision === "NO_OP") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "REJECTED",
-          terminalReason: "no_op",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.no_op_recorded",
-            actor_id: "system",
-            actor_role: "system",
-            payload: {
-              reason: policyEval.reason,
-              policy_decision: "NO_OP",
-              terminal_reason: "no_op",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "REJECTED",
+            terminalReason: "no_op",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.no_op_recorded",
+              actor_id: "system",
+              actor_role: "system",
+              payload: {
+                reason: policyEval.reason,
+                policy_decision: "NO_OP",
+                terminal_reason: "no_op",
+              },
+              occurred_at: nowIso,
             },
-            occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "REJECTED" }
+        );
       }
 
       if (effectiveDecision === "DENY") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "REJECTED",
-          terminalReason: policyEval.terminalReason ?? "policy_denied",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.policy_denied",
-            actor_id: "system",
-            actor_role: "system",
-            payload: { reason: policyEval.reason, rule_id: policyEval.ruleId },
-            occurred_at: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "REJECTED",
+            terminalReason: policyEval.terminalReason ?? "policy_denied",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.policy_denied",
+              actor_id: "system",
+              actor_role: "system",
+              payload: { reason: policyEval.reason, rule_id: policyEval.ruleId },
+              occurred_at: nowIso,
+            },
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "REJECTED" }
+        );
       }
 
       if (effectiveDecision === "ALLOW") {
@@ -2535,117 +2804,126 @@ export class ControlPlaneService {
           now,
           expiresAt: proposal.expires_at,
         });
-        await this.store.transitionProposalAtomic({
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPROVED",
+            decisionSource: "auto_non_production",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            approval: {
+              id: autoArtifact.artifact_id,
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              decision: "approved",
+              reviewer_id: POLICY_AUTO_APPROVER_UUID,
+              exact_preview_digest: payload.preview_digest ?? "",
+              policy_version: proposal.policy_version,
+              artifact_json: autoArtifact as unknown as Record<string, unknown>,
+              reason: policyEval.reason,
+              consumed_at: null,
+              expires_at: proposal.expires_at,
+              created_at: nowIso,
+            },
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.auto_approved_non_prod",
+              actor_id: "system",
+              actor_role: "system",
+              payload: { artifact_id: autoArtifact.artifact_id },
+              occurred_at: nowIso,
+            },
+          },
+          { proposal_id: proposal.id, status: "APPROVED" }
+        );
+      }
+
+      // REQUIRE_APPROVAL -> PENDING_REVIEW
+      return finalizeTransition(
+        {
           tenantId,
           proposalId: proposal.id,
           expectedRevision: proposal.revision,
-          nextStatus: "APPROVED",
-          decisionSource: "auto_non_production",
+          nextStatus: "PENDING_REVIEW",
           previewDigest: payload.preview_digest ?? null,
           targetSetDigest: payload.target_set_digest ?? null,
           updatedAt: nowIso,
           snapshot,
-          approval: {
-            id: autoArtifact.artifact_id,
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            decision: "approved",
-            reviewer_id: POLICY_AUTO_APPROVER_UUID,
-            exact_preview_digest: payload.preview_digest ?? "",
-            policy_version: proposal.policy_version,
-            artifact_json: autoArtifact as unknown as Record<string, unknown>,
-            reason: policyEval.reason,
-            consumed_at: null,
-            expires_at: proposal.expires_at,
-            created_at: nowIso,
-          },
           completeLeaseId: payload.lease_id,
           attemptUpdate: previewAttemptOk,
           event: {
             id: randomUUID(),
             tenant_id: tenantId,
             aggregate_id: proposal.id,
-            event_type: "proposal.auto_approved_non_prod",
-            actor_id: "system",
-            actor_role: "system",
-            payload: { artifact_id: autoArtifact.artifact_id },
+            event_type: "proposal.pending_review",
+            actor_id: "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: { preview_digest: payload.preview_digest ?? null, rule_id: policyEval.ruleId },
             occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
-      }
-
-      // REQUIRE_APPROVAL -> PENDING_REVIEW
-      await this.store.transitionProposalAtomic({
-        tenantId,
-        proposalId: proposal.id,
-        expectedRevision: proposal.revision,
-        nextStatus: "PENDING_REVIEW",
-        previewDigest: payload.preview_digest ?? null,
-        targetSetDigest: payload.target_set_digest ?? null,
-        updatedAt: nowIso,
-        snapshot,
-        completeLeaseId: payload.lease_id,
-        attemptUpdate: previewAttemptOk,
-        event: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          aggregate_id: proposal.id,
-          event_type: "proposal.pending_review",
-          actor_id: "edge_gateway",
-          actor_role: "edge_gateway",
-          payload: { preview_digest: payload.preview_digest ?? null, rule_id: policyEval.ruleId },
-          occurred_at: nowIso,
         },
-      });
-      return { proposal_id: proposal.id };
+        { proposal_id: proposal.id, status: "PENDING_REVIEW" }
+      );
     }
 
     if (payload.task_type === "APPLY" || payload.task_type === "RECONCILE") {
       if (payload.task_type === "RECONCILE" && proposal.status === "UNDO_PENDING") {
         const nextStatus = payload.outcome === "UNDONE" && payload.receipt ? "UNDONE" : "FAILED";
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus,
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: nextStatus === "UNDONE" ? "completed" : "failed",
-            verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
-            targetReceiptDigest: payload.receipt?.effectDigest ?? null,
-            errorCode: nextStatus === "UNDONE" ? null : payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
-          },
-          compensation: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            status: nextStatus,
-            changed_columns: [],
-            undo_digest: payload.receipt?.effectDigest ?? null,
-            blocked_reason: nextStatus === "FAILED" ? payload.message ?? "Reconciliation confirmed no undo receipt" : null,
-            actor_id: EDGE_SYSTEM_ACTOR_UUID,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: nextStatus === "UNDONE" ? "proposal.reconciled_undone" : "proposal.reconciled_undo_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              receipt_id: payload.receipt?.receiptId ?? null,
-              message: payload.message ?? "",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus,
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: nextStatus === "UNDONE" ? "completed" : "failed",
+              verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
+              targetReceiptDigest: payload.receipt?.effectDigest ?? null,
+              errorCode: nextStatus === "UNDONE" ? null : payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            compensation: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              status: nextStatus,
+              changed_columns: [],
+              undo_digest: payload.receipt?.effectDigest ?? null,
+              blocked_reason: nextStatus === "FAILED" ? payload.message ?? "Reconciliation confirmed no undo receipt" : null,
+              actor_id: EDGE_SYSTEM_ACTOR_UUID,
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: nextStatus === "UNDONE" ? "proposal.reconciled_undone" : "proposal.reconciled_undo_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                receipt_id: payload.receipt?.receiptId ?? null,
+                late_receipt_recovery: isLateReceiptRecovery,
+                message: payload.message ?? "",
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
-        return { proposal_id: proposal.id, status: nextStatus };
+          { proposal_id: proposal.id, status: nextStatus }
+        );
       }
       if (proposal.status !== "APPLYING") {
         return { proposal_id: proposal.id, status: proposal.status };
@@ -2654,175 +2932,210 @@ export class ControlPlaneService {
         const undoExpiresAt = new Date(
           now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
         ).toISOString();
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "APPLIED",
-          reconciliationRequired: false,
-          undoExpiresAt,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "completed",
-            verificationStatus: "verified",
-            targetReceiptDigest: payload.receipt.effectDigest,
-            finishedAt: nowIso,
-          },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "APPLIED",
-            receipt_id: payload.receipt.receiptId,
-            affected_row_count: payload.receipt.affectedCount,
-            effect_digest: payload.receipt.effectDigest,
-            error_code: null,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: payload.task_type === "RECONCILE" ? "proposal.reconciled_applied" : "proposal.applied",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              receipt_id: payload.receipt.receiptId,
-              effect_digest: payload.receipt.effectDigest,
-              affected_count: payload.receipt.affectedCount,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPLIED",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            undoExpiresAt,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "completed",
+              verificationStatus: "verified",
+              targetReceiptDigest: payload.receipt.effectDigest,
+              stage: "terminal",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "APPLIED",
+              receipt_id: payload.receipt.receiptId,
+              affected_row_count: payload.receipt.affectedCount,
+              effect_digest: payload.receipt.effectDigest,
+              error_code: null,
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type:
+                payload.task_type === "RECONCILE" || isLateReceiptRecovery
+                  ? "proposal.reconciled_applied"
+                  : "proposal.applied",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                receipt_id: payload.receipt.receiptId,
+                effect_digest: payload.receipt.effectDigest,
+                affected_count: payload.receipt.affectedCount,
+                late_receipt_recovery: isLateReceiptRecovery,
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
+          { proposal_id: proposal.id, status: "APPLIED" }
+        );
       } else if (payload.outcome === "STALE") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "STALE",
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: "STALE",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "STALE",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: "STALE",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "STALE",
+              receipt_id: null,
+              affected_row_count: 0,
+              effect_digest: null,
+              error_code: "STALE",
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.stale",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { message: payload.message ?? "Row or target set changed since preview" },
+              occurred_at: nowIso,
+            },
           },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "STALE",
-            receipt_id: null,
-            affected_row_count: 0,
-            effect_digest: null,
-            error_code: "STALE",
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.stale",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { message: payload.message ?? "Row or target set changed since preview" },
-            occurred_at: nowIso,
-          },
-        });
+          { proposal_id: proposal.id, status: "STALE" }
+        );
       } else if (payload.outcome === "RECONCILIATION_REQUIRED") {
         const nextAttempts = proposal.reconciliation_attempts + 1;
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "APPLYING",
-          reconciliationRequired: true,
-          reconciliationAttempts: nextAttempts,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "reconciliation_required",
-            verificationStatus: "reconciliation_required",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
-          },
-          outboxTask: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            environment_id: proposal.environment_id,
-            proposal_id: proposal.id,
-            task_type: "RECONCILE",
-            next_attempt_at: nowIso,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.reconciliation_required",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              attempt: nextAttempts,
-              error_code: payload.error_code ?? "INTERNAL_ERROR",
-              message: payload.message ?? "Ambiguous post-commit outcome requires target receipt reconciliation",
+        const maxReconcileAttempts = 5;
+        const exceededMax = nextAttempts > maxReconcileAttempts;
+        const result = await finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPLYING",
+            reconciliationRequired: true,
+            reconciliationAttempts: exceededMax ? proposal.reconciliation_attempts : nextAttempts,
+            operatorInterventionRequired: exceededMax,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "reconciliation_required",
+              verificationStatus: "reconciliation_required",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: exceededMax ? "operator_required" : "reconciliation_required",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            ...(exceededMax
+              ? {}
+              : {
+                  outboxTask: {
+                    id: randomUUID(),
+                    tenant_id: tenantId,
+                    environment_id: proposal.environment_id,
+                    proposal_id: proposal.id,
+                    task_type: "RECONCILE" as const,
+                    next_attempt_at: nowIso,
+                    created_at: nowIso,
+                  },
+                }),
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: exceededMax
+                ? "proposal.operator_intervention_required"
+                : "proposal.reconciliation_required",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                attempt: nextAttempts,
+                max_reconciliation_attempts: maxReconcileAttempts,
+                error_code: payload.error_code ?? "INTERNAL_ERROR",
+                message: payload.message ?? "Ambiguous post-commit outcome requires target receipt reconciliation",
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
-        this.emitOutboxWakeup(tenantId, proposal.environment_id);
+          { proposal_id: proposal.id, status: "APPLYING" }
+        );
+        if (!exceededMax && !result.idempotent_replay) {
+          this.emitOutboxWakeup(tenantId, proposal.environment_id);
+        }
+        return result;
       } else {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "FAILED",
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "FAILED",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "FAILED",
+              receipt_id: null,
+              affected_row_count: 0,
+              effect_digest: null,
+              error_code: payload.error_code ?? "INTERNAL_ERROR",
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "FAILED",
-            receipt_id: null,
-            affected_row_count: 0,
-            effect_digest: null,
-            error_code: payload.error_code ?? "INTERNAL_ERROR",
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
+          { proposal_id: proposal.id, status: "FAILED" }
+        );
       }
-      return { proposal_id: proposal.id };
     }
 
     if (payload.task_type === "UNDO") {
@@ -2836,48 +3149,60 @@ export class ControlPlaneService {
           ? "UNDO_BLOCKED"
           : "FAILED";
 
-      await this.store.transitionProposalAtomic({
-        tenantId,
-        proposalId: proposal.id,
-        expectedRevision: proposal.revision,
-        nextStatus,
-        updatedAt: nowIso,
-        completeLeaseId: payload.lease_id,
-        attemptUpdate: {
-          leaseId: payload.lease_id,
-          status: nextStatus === "UNDONE" ? "completed" : "failed",
-          verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
-          targetReceiptDigest: payload.receipt?.effectDigest ?? null,
-          errorCode: nextStatus === "UNDO_BLOCKED" ? "UNDO_BLOCKED" : payload.error_code ?? null,
-          finishedAt: nowIso,
+      return finalizeTransition(
+        {
+          tenantId,
+          proposalId: proposal.id,
+          expectedRevision: proposal.revision,
+          nextStatus,
+          reconciliationRequired: false,
+          operatorInterventionRequired: false,
+          updatedAt: nowIso,
+          completeLeaseId: payload.lease_id,
+          attemptUpdate: {
+            leaseId: payload.lease_id,
+            status: nextStatus === "UNDONE" ? "completed" : "failed",
+            verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
+            targetReceiptDigest: payload.receipt?.effectDigest ?? null,
+            errorCode: nextStatus === "UNDO_BLOCKED" ? "UNDO_BLOCKED" : payload.error_code ?? null,
+            stage: "terminal",
+            finishedAt: nowIso,
+          },
+          compensation: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            proposal_id: proposal.id,
+            status: nextStatus,
+            changed_columns: [],
+            undo_digest: payload.receipt?.effectDigest ?? null,
+            blocked_reason: payload.outcome === "UNDO_BLOCKED" ? payload.message ?? "Later edit detected" : null,
+            actor_id: EDGE_SYSTEM_ACTOR_UUID,
+            created_at: nowIso,
+          },
+          event: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type:
+              nextStatus === "UNDONE"
+                ? isLateReceiptRecovery
+                  ? "proposal.reconciled_undone"
+                  : "proposal.undone"
+                : nextStatus === "UNDO_BLOCKED"
+                ? "proposal.undo_blocked"
+                : "proposal.undo_failed",
+            actor_id: "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              message: payload.message ?? "",
+              receipt_id: payload.receipt?.receiptId ?? null,
+              late_receipt_recovery: isLateReceiptRecovery,
+            },
+            occurred_at: nowIso,
+          },
         },
-        compensation: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          proposal_id: proposal.id,
-          status: nextStatus,
-          changed_columns: [],
-          undo_digest: payload.receipt?.effectDigest ?? null,
-          blocked_reason: payload.outcome === "UNDO_BLOCKED" ? payload.message ?? "Later edit detected" : null,
-          actor_id: EDGE_SYSTEM_ACTOR_UUID,
-          created_at: nowIso,
-        },
-        event: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          aggregate_id: proposal.id,
-          event_type:
-            nextStatus === "UNDONE"
-              ? "proposal.undone"
-              : nextStatus === "UNDO_BLOCKED"
-              ? "proposal.undo_blocked"
-              : "proposal.undo_failed",
-          actor_id: "edge_gateway",
-          actor_role: "edge_gateway",
-          payload: { message: payload.message ?? "", receipt_id: payload.receipt?.receiptId ?? null },
-          occurred_at: nowIso,
-        },
-      });
+        { proposal_id: proposal.id, status: nextStatus }
+      );
     }
 
     return { proposal_id: proposal.id };

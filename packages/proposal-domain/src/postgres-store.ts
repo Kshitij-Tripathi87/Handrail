@@ -65,6 +65,7 @@ import {
   type DurableTenantSubscriptionRow,
   type DurableUsageEventInput,
   type DurableUsageEventRow,
+  type EdgeCompletionIdempotencyRow,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -110,6 +111,9 @@ function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
     decision_source: (r.decision_source as ChangeProposalRow["decision_source"]) ?? null,
     reconciliation_required: Boolean(r.reconciliation_required),
     reconciliation_attempts: Number(r.reconciliation_attempts),
+    ...(r.operator_intervention_required !== undefined
+      ? { operator_intervention_required: Boolean(r.operator_intervention_required) }
+      : {}),
     parameters: parseJsonField<Record<string, unknown>>(r.parameters_json),
     request_digest: String(r.request_digest),
     preview_digest: r.preview_digest ? String(r.preview_digest) : null,
@@ -142,6 +146,15 @@ function mapPgOutbox(r: Record<string, unknown>): OutboxEventRow {
     dead_letter_reason: r.dead_letter_reason ? String(r.dead_letter_reason) : null,
     last_error_code: r.last_error_code ? String(r.last_error_code) : null,
     replayed_from_id: r.replayed_from_id ? String(r.replayed_from_id) : null,
+    ...(r.recovery_disposition !== undefined
+      ? { recovery_disposition: r.recovery_disposition ? (String(r.recovery_disposition) as OutboxEventRow["recovery_disposition"]) : null }
+      : {}),
+    ...(r.reconciliation_generation !== undefined
+      ? { reconciliation_generation: Number(r.reconciliation_generation) }
+      : {}),
+    ...(r.last_recovery_at !== undefined
+      ? { last_recovery_at: r.last_recovery_at ? new Date(String(r.last_recovery_at)).toISOString() : null }
+      : {}),
     created_at: new Date(String(r.created_at)).toISOString(),
   };
 }
@@ -192,6 +205,7 @@ function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private evidenceV2SchemaPromise: Promise<boolean> | null = null;
   private checkpointOutboxSchemaPromise: Promise<boolean> | null = null;
+  private recoverySchemaPromise: Promise<boolean> | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -228,6 +242,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.checkpointOutboxSchemaPromise;
+  }
+
+  private hasRecoverySchema(client?: PoolClient): Promise<boolean> {
+    if (!this.recoverySchemaPromise) {
+      const executor = client ?? this.pool;
+      this.recoverySchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'edge_completion_idempotency'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.recoverySchemaPromise;
   }
 
   /**
@@ -1226,10 +1256,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           sets.push(`${col} = $${params.length}`);
         };
 
+        const hasRecovery = await this.hasRecoverySchema(client);
         if (input.terminalReason !== undefined) push("terminal_reason", input.terminalReason);
         if (input.decisionSource !== undefined) push("decision_source", input.decisionSource);
         if (input.reconciliationRequired !== undefined) push("reconciliation_required", input.reconciliationRequired);
         if (input.reconciliationAttempts !== undefined) push("reconciliation_attempts", input.reconciliationAttempts);
+        if (input.operatorInterventionRequired !== undefined && hasRecovery) {
+          push("operator_intervention_required", input.operatorInterventionRequired);
+        }
         if (input.previewDigest !== undefined) push("preview_digest", input.previewDigest);
         if (input.targetSetDigest !== undefined) push("target_set_digest", input.targetSetDigest);
         if (input.undoExpiresAt !== undefined) push("undo_expires_at", input.undoExpiresAt);
@@ -1348,27 +1382,103 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
       if (input.attemptUpdate) {
         const au = input.attemptUpdate;
-        await client.query(
-          `UPDATE execution_attempts
-           SET status = $1, verification_status = $2, target_receipt_digest = COALESCE($3, target_receipt_digest),
-               error_code = $4, finished_at = $5
-           WHERE tenant_id = $6 AND lease_id = $7`,
-          [
-            au.status,
-            au.verificationStatus,
-            au.targetReceiptDigest ?? null,
-            au.errorCode ?? null,
-            au.finishedAt ?? input.updatedAt,
-            input.tenantId,
-            au.leaseId,
-          ]
-        );
+        if (hasRecovery) {
+          await client.query(
+            `UPDATE execution_attempts
+             SET status = $1, verification_status = $2, target_receipt_digest = COALESCE($3, target_receipt_digest),
+                 error_code = $4, stage = COALESCE($5, stage), finished_at = $6
+             WHERE tenant_id = $7 AND lease_id = $8`,
+            [
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.stage ?? "terminal",
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId,
+            ]
+          );
+        } else {
+          await client.query(
+            `UPDATE execution_attempts
+             SET status = $1, verification_status = $2, target_receipt_digest = COALESCE($3, target_receipt_digest),
+                 error_code = $4, finished_at = $5
+             WHERE tenant_id = $6 AND lease_id = $7`,
+            [
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId,
+            ]
+          );
+        }
       }
 
       if (input.completeLeaseId) {
+        if (hasRecovery) {
+          await client.query(
+            `UPDATE outbox_events
+             SET delivery_state = 'completed', recovery_disposition = 'terminal', last_recovery_at = $1
+             WHERE tenant_id = $2 AND lease_id = $3`,
+            [input.updatedAt, input.tenantId, input.completeLeaseId]
+          );
+        } else {
+          await client.query(
+            `UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = $1 AND lease_id = $2`,
+            [input.tenantId, input.completeLeaseId]
+          );
+        }
+      }
+
+      if (input.supersedePendingReconcile) {
+        if (hasRecovery) {
+          await client.query(
+            `UPDATE outbox_events
+             SET delivery_state = 'completed',
+                 dead_letter_reason = 'superseded_by_receipt',
+                 recovery_disposition = 'terminal',
+                 last_recovery_at = $1
+             WHERE tenant_id = $2
+               AND proposal_id = $3
+               AND task_type = 'RECONCILE'
+               AND delivery_state = 'pending'`,
+            [input.updatedAt, input.tenantId, input.proposalId]
+          );
+        } else {
+          await client.query(
+            `UPDATE outbox_events
+             SET delivery_state = 'completed'
+             WHERE tenant_id = $1
+               AND proposal_id = $2
+               AND task_type = 'RECONCILE'
+               AND delivery_state = 'pending'`,
+            [input.tenantId, input.proposalId]
+          );
+        }
+      }
+
+      if (input.completionIdempotency && hasRecovery) {
+        const ci = input.completionIdempotency;
         await client.query(
-          `UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = $1 AND lease_id = $2`,
-          [input.tenantId, input.completeLeaseId]
+          `INSERT INTO edge_completion_idempotency (
+            tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+            completion_digest, response_json, accepted_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)`,
+          [
+            ci.tenant_id,
+            ci.outbox_id,
+            ci.lease_id,
+            ci.lease_epoch,
+            ci.proposal_id,
+            ci.task_type,
+            ci.completion_digest,
+            canonicalizeJson(ci.response),
+            ci.accepted_at,
+          ]
         );
       }
 
@@ -1685,6 +1795,117 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async getExecutionAttemptByLease(tenantId: string, leaseId: string): Promise<ExecutionAttemptRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM execution_attempts WHERE tenant_id = $1 AND lease_id = $2 LIMIT 1`,
+        [tenantId, leaseId]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        proposal_id: String(r.proposal_id),
+        outbox_id: String(r.outbox_id),
+        edge_id: String(r.edge_id),
+        lease_id: String(r.lease_id),
+        lease_token: String(r.lease_token),
+        lease_epoch: Number(r.lease_epoch),
+        status: r.status as ExecutionAttemptRow["status"],
+        verification_status: r.verification_status as ExecutionAttemptRow["verification_status"],
+        target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
+        error_code: r.error_code ? String(r.error_code) : null,
+        ...(r.stage !== undefined ? { stage: r.stage ? String(r.stage) : null } : {}),
+        ...(r.last_heartbeat_at !== undefined
+          ? { last_heartbeat_at: r.last_heartbeat_at ? new Date(String(r.last_heartbeat_at)).toISOString() : null }
+          : {}),
+        started_at: new Date(String(r.started_at)).toISOString(),
+        finished_at: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
+      };
+    });
+  }
+
+  async getEdgeCompletionIdempotency(
+    tenantId: string,
+    outboxId: string,
+    leaseEpoch: number
+  ): Promise<EdgeCompletionIdempotencyRow | null> {
+    return this.runInTenantTx(tenantId, async (client) => {
+      if (!(await this.hasRecoverySchema(client))) return null;
+      const res = await client.query(
+        `SELECT * FROM edge_completion_idempotency
+         WHERE tenant_id = $1 AND outbox_id = $2 AND lease_epoch = $3`,
+        [tenantId, outboxId, leaseEpoch]
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        tenant_id: String(r.tenant_id),
+        outbox_id: String(r.outbox_id),
+        lease_id: String(r.lease_id),
+        lease_epoch: Number(r.lease_epoch),
+        proposal_id: String(r.proposal_id),
+        task_type: r.task_type as EdgeTaskType,
+        completion_digest: String(r.completion_digest),
+        response: parseJsonField<Record<string, unknown>>(r.response_json),
+        accepted_at: new Date(String(r.accepted_at)).toISOString(),
+      };
+    });
+  }
+
+  async saveEdgeCompletionIdempotency(
+    row: EdgeCompletionIdempotencyRow
+  ): Promise<{ inserted: boolean; existing?: EdgeCompletionIdempotencyRow }> {
+    return this.runInTenantTx(row.tenant_id, async (client) => {
+      if (!(await this.hasRecoverySchema(client))) return { inserted: true };
+      const ins = await client.query(
+        `INSERT INTO edge_completion_idempotency (
+          tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+          completion_digest, response_json, accepted_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+        ON CONFLICT (tenant_id, outbox_id, lease_epoch) DO NOTHING
+        RETURNING outbox_id`,
+        [
+          row.tenant_id,
+          row.outbox_id,
+          row.lease_id,
+          row.lease_epoch,
+          row.proposal_id,
+          row.task_type,
+          row.completion_digest,
+          canonicalizeJson(row.response),
+          row.accepted_at,
+        ]
+      );
+      if ((ins.rowCount ?? 0) === 1) return { inserted: true };
+      const ex = await client.query(
+        `SELECT * FROM edge_completion_idempotency
+         WHERE tenant_id = $1 AND outbox_id = $2 AND lease_epoch = $3`,
+        [row.tenant_id, row.outbox_id, row.lease_epoch]
+      );
+      const r = ex.rows[0];
+      return {
+        inserted: false,
+        ...(r
+          ? {
+              existing: {
+                tenant_id: String(r.tenant_id),
+                outbox_id: String(r.outbox_id),
+                lease_id: String(r.lease_id),
+                lease_epoch: Number(r.lease_epoch),
+                proposal_id: String(r.proposal_id),
+                task_type: r.task_type as EdgeTaskType,
+                completion_digest: String(r.completion_digest),
+                response: parseJsonField<Record<string, unknown>>(r.response_json),
+                accepted_at: new Date(String(r.accepted_at)).toISOString(),
+              },
+            }
+          : {}),
+      };
+    });
+  }
+
   async heartbeatOutboxLease(params: {
     tenantId: string;
     leaseId: string;
@@ -1719,10 +1940,21 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         `UPDATE outbox_events SET lease_expires_at = $1 WHERE tenant_id = $2 AND id = $3`,
         [params.leaseExpiresAtIso, params.tenantId, row.id]
       );
-      await client.query(
-        `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = $1 AND lease_id = $2 AND status = 'leased'`,
-        [params.tenantId, params.leaseId]
-      );
+      if (await this.hasRecoverySchema(client)) {
+        await client.query(
+          `UPDATE execution_attempts
+           SET status = CASE WHEN status = 'leased' THEN 'acked' ELSE status END,
+               stage = $1,
+               last_heartbeat_at = $2
+           WHERE tenant_id = $3 AND lease_id = $4`,
+          [params.stage, params.nowIso, params.tenantId, params.leaseId]
+        );
+      } else {
+        await client.query(
+          `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = $1 AND lease_id = $2 AND status = 'leased'`,
+          [params.tenantId, params.leaseId]
+        );
+      }
       return { ok: true, leaseExpiresAt: params.leaseExpiresAtIso };
     });
   }
@@ -1834,10 +2066,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     nowIso: string;
     reconcileRetryDelayMs: number;
-  }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }> {
+    maxReconciliationAttempts?: number;
+  }): Promise<{ expiredIds: string[]; reconciliationIds: string[]; operatorRequiredIds?: string[] }> {
+    const maxReconcileAttempts = Math.max(1, params.maxReconciliationAttempts ?? 5);
     return this.runInTenantTx(params.tenantId, async (client) => {
+      const hasRecovery = await this.hasRecoverySchema(client);
       const expiredIds: string[] = [];
       const reconciliationIds: string[] = [];
+      const operatorRequiredIds: string[] = [];
 
       // Lock Order Tier 3: SKIP LOCKED avoids contention with active reviewer approvals (Fixes D4)
       const expRows = await client.query<{ id: string; revision: string }>(
@@ -1869,14 +2105,18 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       const staleLeases = await client.query<{
         outbox_id: string;
         proposal_id: string;
+        task_type: string;
         lease_id: string | null;
         epoch: string;
+        attempts: string;
         environment_id: string;
         revision: string;
         status: string;
         reconciliation_attempts: string;
+        expires_at: string;
       }>(
-        `SELECT o.id AS outbox_id, o.proposal_id, o.lease_id, o.epoch, p.environment_id, p.revision, p.status, p.reconciliation_attempts
+        `SELECT o.id AS outbox_id, o.proposal_id, o.task_type, o.lease_id, o.epoch, o.attempts,
+                p.environment_id, p.revision, p.status, p.reconciliation_attempts, p.expires_at
          FROM outbox_events o
          JOIN change_proposals p ON p.id = o.proposal_id AND p.tenant_id = o.tenant_id
          WHERE o.tenant_id = $1 AND o.delivery_state = 'leased' AND o.lease_expires_at <= $2
@@ -1886,10 +2126,39 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       );
 
       for (const sl of staleLeases.rows) {
-        await client.query(
-          `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'lease_expired' WHERE id = $1 AND tenant_id = $2`,
-          [sl.outbox_id, params.tenantId]
-        );
+        const isTerminalProposal =
+          sl.status === "APPLIED" ||
+          sl.status === "UNDONE" ||
+          sl.status === "UNDO_BLOCKED" ||
+          sl.status === "FAILED" ||
+          sl.status === "STALE" ||
+          sl.status === "REJECTED" ||
+          sl.status === "EXPIRED";
+
+        const deadReason = isTerminalProposal ? "proposal_terminal" : "lease_expired";
+        const disposition = isTerminalProposal
+          ? "terminal"
+          : sl.task_type === "PREVIEW"
+          ? "resume_safe"
+          : "receipt_lookup_required";
+
+        if (hasRecovery) {
+          await client.query(
+            `UPDATE outbox_events
+             SET delivery_state = 'dead_letter',
+                 dead_letter_reason = $1,
+                 recovery_disposition = $2,
+                 last_recovery_at = $3
+             WHERE id = $4 AND tenant_id = $5`,
+            [deadReason, disposition, params.nowIso, sl.outbox_id, params.tenantId]
+          );
+        } else {
+          await client.query(
+            `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = $1 WHERE id = $2 AND tenant_id = $3`,
+            [deadReason, sl.outbox_id, params.tenantId]
+          );
+        }
+
         if (sl.lease_id) {
           await client.query(
             `UPDATE execution_attempts SET status = 'reconciliation_required', verification_status = 'reconciliation_required', finished_at = $1
@@ -1897,20 +2166,153 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             [params.nowIso, params.tenantId, sl.lease_id]
           );
         }
+
+        if (isTerminalProposal) {
+          continue;
+        }
+
+        // Safe read-only PREVIEW requeue (bounded to 3 attempts, deduplicated)
+        if (
+          sl.task_type === "PREVIEW" &&
+          sl.status === "PROPOSED" &&
+          new Date(String(sl.expires_at)) > new Date(params.nowIso) &&
+          Number(sl.attempts) < 3
+        ) {
+          const existingPreview = await client.query<{ id: string }>(
+            `SELECT id FROM outbox_events
+             WHERE tenant_id = $1 AND proposal_id = $2 AND task_type = 'PREVIEW' AND delivery_state IN ('pending', 'leased')
+             LIMIT 1`,
+            [params.tenantId, sl.proposal_id]
+          );
+          if (existingPreview.rows.length === 0) {
+            const retryAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
+            if (hasRecovery) {
+              await client.query(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                  epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, last_recovery_at, created_at
+                ) VALUES ($1,$2,$3,$4,'PREVIEW','pending',NULL,NULL,$5,NULL,$6,$7,0,'resume_safe',$8,$8)`,
+                [
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  Number(sl.epoch),
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso,
+                ]
+              );
+            } else {
+              await client.query(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                  epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
+                ) VALUES ($1,$2,$3,$4,'PREVIEW','pending',NULL,NULL,$5,NULL,$6,$7,0,$8)`,
+                [
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  Number(sl.epoch),
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso,
+                ]
+              );
+            }
+            await this.notifyOutbox(client, params.tenantId, sl.environment_id);
+          }
+          continue;
+        }
+
+        // Mutating APPLY / UNDO / RECONCILE: NEVER blindly requeue APPLY or UNDO.
         if (sl.status === "APPLYING" || sl.status === "UNDO_PENDING") {
+          const existingReconcile = await client.query<{ id: string }>(
+            `SELECT id FROM outbox_events
+             WHERE tenant_id = $1 AND proposal_id = $2 AND task_type = 'RECONCILE' AND delivery_state IN ('pending', 'leased')
+             LIMIT 1`,
+            [params.tenantId, sl.proposal_id]
+          );
+          if (existingReconcile.rows.length > 0) {
+            continue;
+          }
+
           const nextAttempts = Number(sl.reconciliation_attempts) + 1;
+          if (nextAttempts > maxReconcileAttempts) {
+            if (hasRecovery) {
+              await client.query(
+                `UPDATE change_proposals
+                 SET reconciliation_required = true, operator_intervention_required = true, revision = revision + 1, updated_at = $1
+                 WHERE id = $2 AND tenant_id = $3 AND revision = $4`,
+                [params.nowIso, sl.proposal_id, params.tenantId, Number(sl.revision)]
+              );
+              await client.query(
+                `UPDATE outbox_events SET recovery_disposition = 'operator_required', last_recovery_at = $1 WHERE id = $2 AND tenant_id = $3`,
+                [params.nowIso, sl.outbox_id, params.tenantId]
+              );
+            } else {
+              await client.query(
+                `UPDATE change_proposals
+                 SET reconciliation_required = true, revision = revision + 1, updated_at = $1
+                 WHERE id = $2 AND tenant_id = $3 AND revision = $4`,
+                [params.nowIso, sl.proposal_id, params.tenantId, Number(sl.revision)]
+              );
+            }
+            await this.appendAudit(client, {
+              id: randomUUID(),
+              tenant_id: params.tenantId,
+              aggregate_id: sl.proposal_id,
+              event_type: "proposal.operator_intervention_required",
+              actor_id: "reaper",
+              actor_role: "reaper",
+              payload: {
+                stale_outbox_id: sl.outbox_id,
+                reconciliation_attempts: Number(sl.reconciliation_attempts),
+                max_reconciliation_attempts: maxReconcileAttempts,
+                reason: "max_reconciliation_attempts_exceeded",
+              },
+              occurred_at: params.nowIso,
+            });
+            operatorRequiredIds.push(sl.proposal_id);
+            continue;
+          }
+
           await client.query(
             `UPDATE change_proposals SET reconciliation_required = true, reconciliation_attempts = $1, revision = revision + 1, updated_at = $2
              WHERE id = $3 AND tenant_id = $4 AND revision = $5`,
             [nextAttempts, params.nowIso, sl.proposal_id, params.tenantId, Number(sl.revision)]
           );
-          const nextAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
-          await client.query(
-            `INSERT INTO outbox_events (
-              id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token, epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
-            ) VALUES ($1, $2, $3, $4, 'RECONCILE', 'pending', NULL, NULL, $5, NULL, 0, $6, 1, $7)`,
-            [randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, Number(sl.epoch), nextAt, params.nowIso]
-          );
+          const backoffMultiplier = Math.min(16, 2 ** Math.max(0, nextAttempts - 1));
+          const nextAt = new Date(
+            new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs * backoffMultiplier
+          ).toISOString();
+
+          if (hasRecovery) {
+            await client.query(
+              `INSERT INTO outbox_events (
+                id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, reconciliation_generation, last_recovery_at, created_at
+              ) VALUES ($1,$2,$3,$4,'RECONCILE','pending',NULL,NULL,$5,NULL,0,$6,1,'receipt_lookup_required',$7,$8,$8)`,
+              [
+                randomUUID(),
+                params.tenantId,
+                sl.environment_id,
+                sl.proposal_id,
+                Number(sl.epoch),
+                nextAt,
+                nextAttempts,
+                params.nowIso,
+              ]
+            );
+          } else {
+            await client.query(
+              `INSERT INTO outbox_events (
+                id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token, epoch, lease_expires_at, attempts, next_attempt_at, priority, created_at
+              ) VALUES ($1, $2, $3, $4, 'RECONCILE', 'pending', NULL, NULL, $5, NULL, 0, $6, 1, $7)`,
+              [randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, Number(sl.epoch), nextAt, params.nowIso]
+            );
+          }
           await this.notifyOutbox(client, params.tenantId, sl.environment_id);
           await this.appendAudit(client, {
             id: randomUUID(),
@@ -1919,14 +2321,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             event_type: "proposal.reconciliation_flagged",
             actor_id: "reaper",
             actor_role: "reaper",
-            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts },
+            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts, generation: nextAttempts },
             occurred_at: params.nowIso,
           });
           reconciliationIds.push(sl.proposal_id);
         }
       }
 
-      return { expiredIds, reconciliationIds };
+      return { expiredIds, reconciliationIds, operatorRequiredIds };
     });
   }
 

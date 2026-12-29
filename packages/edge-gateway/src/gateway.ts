@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   HandrailError,
   type CanonicalErrorCode,
@@ -26,8 +25,20 @@ import {
   redactDiffRows,
   type PolicyRuleSetV2,
 } from "@handrail/policy";
-import { EdgeLocalStore } from "./preimage-store.js";
+import {
+  EdgeLocalStore,
+  type EdgeEffectState,
+  type EdgeTaskJournalRow,
+} from "./preimage-store.js";
 import { CircuitBreaker, Semaphore } from "./resilience.js";
+
+export interface EdgeStartupRecoveryReport {
+  flushedOutbox: number;
+  recoveredFromReceipt: number;
+  flaggedForReconciliation: number;
+  supersededExpired: number;
+  unresolvedCount: number;
+}
 
 export interface EdgeWorkCompletionPayload {
   lease_id: string;
@@ -111,6 +122,7 @@ export class EdgeGateway {
   private localRegistry = new ActionRegistry();
   private localKillSwitch = false;
   private readonly revokedAgentIds = new Set<string>();
+  private startupRecoveryCompleted = false;
 
   constructor(params: {
     config: EdgeGatewayConfig;
@@ -225,6 +237,25 @@ export class EdgeGateway {
     return this.cachedBundle;
   }
 
+  isStartupRecoveryCompleted(): boolean {
+    return this.startupRecoveryCompleted;
+  }
+
+  getLocalRecoveryMetrics(): {
+    pendingOutboxCount: number;
+    quarantinedOutboxCount: number;
+    unresolvedJournalCount: number;
+    recoveryCompleted: boolean;
+  } {
+    const allOutbox = this.localStore.listOutbox({ includeQuarantined: true });
+    return {
+      pendingOutboxCount: allOutbox.filter((o) => !o.quarantined).length,
+      quarantinedOutboxCount: allOutbox.filter((o) => o.quarantined).length,
+      unresolvedJournalCount: this.localStore.listIncompleteJournals().length,
+      recoveryCompleted: this.startupRecoveryCompleted,
+    };
+  }
+
   async verifyAssignment(assignment: EdgeTaskAssignment): Promise<SignedPolicyBundle> {
     const bundle = await this.ensureFreshBundle();
 
@@ -250,37 +281,221 @@ export class EdgeGateway {
     if (now >= new Date(assignment.expires_at)) {
       throw new HandrailError("PROPOSAL_EXPIRED", "Assignment lease expired before execution");
     }
-    const acceptedNonce = this.localStore.consumeNonce(assignment.nonce, assignment.expires_at, now.toISOString());
-    if (!acceptedNonce) {
-      throw new HandrailError("STATE_CONFLICT", "Duplicate assignment nonce detected (replay blocked)");
-    }
+    const assignmentDigest = sha256Canonical(assignment);
+    this.localStore.acceptAssignmentAtomic({
+      leaseId: assignment.lease_id,
+      tenantId: assignment.proposal.tenant_id,
+      environmentId: assignment.proposal.environment_id,
+      edgeId: assignment.edge_id,
+      proposalId: assignment.proposal.proposal_id,
+      taskType: assignment.task_type,
+      epoch: assignment.epoch,
+      nonce: assignment.nonce,
+      assignmentDigest,
+      assignmentJson: JSON.stringify(assignment),
+      requestDigest: assignment.proposal.request_digest,
+      actionName: assignment.proposal.action,
+      actionVersion: assignment.proposal.action_version,
+      policyVersion: assignment.proposal.policy_version,
+      leaseToken: assignment.lease_token ?? null,
+      expiresAt: assignment.expires_at,
+      nowIso: now.toISOString(),
+    });
     return bundle;
   }
 
-  async flushOutbox(): Promise<number> {
+  /**
+   * Startup receipt-first recovery bootstrap (DRR-1 / R2).
+   * MUST run after `refreshBundle()` and BEFORE worker claim loops start.
+   *
+   * Safety invariant: NEVER blindly calls `adapter.apply()` or `adapter.undo()` during recovery.
+   * Always flushes already-queued completions first, then inspects durable target receipts
+   * for interrupted mutation journals and reconstructs exact completion or RECONCILIATION_REQUIRED.
+   */
+  async recoverOnStartup(): Promise<EdgeStartupRecoveryReport> {
+    await this.ensureFreshBundle();
+    const now = this.now();
+    const nowIso = now.toISOString();
+
+    let flushedOutbox = await this.flushOutbox();
+    let recoveredFromReceipt = 0;
+    let flaggedForReconciliation = 0;
+    let supersededExpired = 0;
+
+    const incomplete: EdgeTaskJournalRow[] = this.localStore.listIncompleteJournals();
+    for (const j of incomplete) {
+      const isMutation = j.task_type === "APPLY" || j.task_type === "UNDO";
+      if (!isMutation) {
+        // Read-only PREVIEW or RECONCILE interrupted before completion:
+        // mark superseded if expired so Control Plane reaper can safely requeue read-only work.
+        this.localStore.markJournalStage(j.lease_id, {
+          stage: "delivered",
+          effectState: "not_started",
+          lastError: "interrupted_readonly_superseded_on_restart",
+          updatedAt: nowIso,
+        });
+        supersededExpired += 1;
+        continue;
+      }
+
+      // Shadow-only Edge must never attempt mutation recovery or emit APPLY/UNDO receipts
+      if (this.config.shadowOnly) {
+        this.localStore.markJournalStage(j.lease_id, {
+          stage: "quarantined",
+          effectState: "unknown",
+          lastError: "shadow_only_edge_refused_mutation_recovery",
+          updatedAt: nowIso,
+        });
+        continue;
+      }
+
+      // Receipt-first reconciliation for interrupted APPLY or UNDO (NEVER calls apply() or undo()!)
+      let receipt: ReceiptRecord | null = null;
+      let targetReadError: string | null = null;
+      try {
+        const actionDef = this.localRegistry.get(j.action_name, j.action_version);
+        const adapter = this.adapters[actionDef.connection];
+        if (!adapter) {
+          throw new HandrailError("EDGE_UNAVAILABLE", `No database adapter configured for '${actionDef.connection}'`);
+        }
+        const kind = j.task_type === "UNDO" ? "undo" : "apply";
+        receipt = await this.getTargetSemaphore(actionDef.connection).run(() =>
+          this.getTargetBreaker(actionDef.connection).execute(() =>
+            adapter.readReceipt(j.proposal_id, kind, j.request_digest, this.faultInjector)
+          )
+        );
+      } catch (err) {
+        targetReadError = (err as Error).message;
+      }
+
+      const outboxId = `${j.lease_id}:${j.epoch}`;
+      if (receipt) {
+        const completion: EdgeWorkCompletionPayload = {
+          lease_id: j.lease_id,
+          ...(j.lease_token ? { lease_token: j.lease_token } : {}),
+          epoch: j.epoch,
+          proposal_id: j.proposal_id,
+          task_type: j.task_type,
+          outcome: j.task_type === "UNDO" ? "UNDONE" : "APPLIED",
+          receipt,
+        };
+        this.localStore.recordCompletionOutboxAtomic({
+          outboxId,
+          proposalId: j.proposal_id,
+          leaseId: j.lease_id,
+          epoch: j.epoch,
+          payloadJson: JSON.stringify(completion),
+          effectState: "committed",
+          receiptId: receipt.receiptId,
+          receiptDigest: receipt.effectDigest,
+          nowIso,
+        });
+        recoveredFromReceipt += 1;
+      } else {
+        // No durable receipt observed (or target unavailable): NEVER guess FAILED or re-run mutation!
+        const completion: EdgeWorkCompletionPayload = {
+          lease_id: j.lease_id,
+          ...(j.lease_token ? { lease_token: j.lease_token } : {}),
+          epoch: j.epoch,
+          proposal_id: j.proposal_id,
+          task_type: j.task_type,
+          outcome: "RECONCILIATION_REQUIRED",
+          error_code: targetReadError ? "EDGE_UNAVAILABLE" : "INTERNAL_ERROR",
+          message:
+            targetReadError
+              ? `Startup recovery target read unavailable: ${targetReadError}`
+              : "Edge restarted after accepting/starting mutation with no observed receipt; Control Plane reconciliation required",
+        };
+        this.localStore.recordCompletionOutboxAtomic({
+          outboxId,
+          proposalId: j.proposal_id,
+          leaseId: j.lease_id,
+          epoch: j.epoch,
+          payloadJson: JSON.stringify(completion),
+          effectState: "commit_unknown",
+          lastError: completion.message ?? null,
+          nowIso,
+        });
+        flaggedForReconciliation += 1;
+      }
+    }
+
+    flushedOutbox += await this.flushOutbox();
+    this.startupRecoveryCompleted = true;
+
+    return {
+      flushedOutbox,
+      recoveredFromReceipt,
+      flaggedForReconciliation,
+      supersededExpired,
+      unresolvedCount: this.localStore.listIncompleteJournals().length,
+    };
+  }
+
+  async flushOutbox(opts: { respectBackoff?: boolean } = {}): Promise<number> {
+    const now = this.now();
+    const nowIso = now.toISOString();
     let flushed = 0;
-    for (const item of this.localStore.listOutbox()) {
+    const items = opts.respectBackoff ? this.localStore.listOutbox({ dueAtIso: nowIso }) : this.localStore.listOutbox();
+
+    for (const item of items) {
+      let payload: EdgeWorkCompletionPayload;
+      try {
+        payload = JSON.parse(item.payload_json) as EdgeWorkCompletionPayload;
+      } catch (parseErr) {
+        this.localStore.quarantineOutboxAtomic(
+          item.id,
+          item.lease_id,
+          `Corrupt local outbox JSON: ${(parseErr as Error).message}`,
+          nowIso
+        );
+        continue;
+      }
+
       try {
         await this.faultInjector?.check("control_plane_unreachable");
-        const payload = JSON.parse(item.payload_json) as EdgeWorkCompletionPayload;
         await this.client.completeWork(payload);
-        this.localStore.removeOutbox(item.id);
+        this.localStore.markOutboxDeliveredAtomic(item.id, payload.lease_id, nowIso);
         flushed += 1;
       } catch (err) {
-        const isPermanentRejection =
-          (err instanceof HandrailError &&
-            (err.code === "NOT_FOUND" ||
-              err.code === "STATE_CONFLICT" ||
-              err.code === "FORBIDDEN" ||
-              err.code === "INVALID_REQUEST")) ||
-          (err instanceof Error && /\bHTTP (400|403|404|409)\b/.test(err.message));
-        if (isPermanentRejection) {
-          // Control Plane definitively rejected this stale or superseded lease completion;
-          // drop from local outbox instead of retrying forever.
-          this.localStore.removeOutbox(item.id);
-        } else {
-          this.localStore.bumpOutboxAttempt(item.id);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof HandrailError ? err.code : null;
+        const hasAuthoritativeReceipt = Boolean(payload.receipt);
+
+        // Auth/credential errors (401/403): NEVER silently drop evidence; retry with persisted backoff.
+        const isAuthError =
+          code === "UNAUTHENTICATED" ||
+          code === "FORBIDDEN" ||
+          /\bHTTP (401|403)\b/.test(errMsg);
+        if (isAuthError) {
+          const backoffMs = Math.min(30_000, 500 * 2 ** Math.min(6, item.attempts));
+          this.localStore.scheduleOutboxRetry(item.id, new Date(now.getTime() + backoffMs).toISOString(), errMsg);
+          continue;
         }
+
+        // Idempotency conflict or conflicting receipt on 409: quarantine forensic record; never delete!
+        const isIdempotencyConflict = code === "IDEMPOTENCY_CONFLICT" || code === "DIGEST_MISMATCH";
+        const isStateConflict = code === "STATE_CONFLICT" || /\bHTTP 409\b/.test(errMsg);
+        if (isIdempotencyConflict || (isStateConflict && hasAuthoritativeReceipt)) {
+          this.localStore.quarantineOutboxAtomic(item.id, payload.lease_id, errMsg, nowIso);
+          continue;
+        }
+
+        // Permanent rejection on non-receipt stale/superseded task (e.g. expired PREVIEW or stale RECONCILIATION_REQUIRED):
+        const isNonReceiptPermanent =
+          !hasAuthoritativeReceipt &&
+          (isStateConflict ||
+            code === "NOT_FOUND" ||
+            code === "INVALID_REQUEST" ||
+            /\bHTTP (400|404)\b/.test(errMsg));
+        if (isNonReceiptPermanent) {
+          this.localStore.markOutboxDeliveredAtomic(item.id, payload.lease_id, nowIso);
+          continue;
+        }
+
+        // Transient failure or unknown 404 on receipt-bearing completion: retain with persisted exponential backoff.
+        const backoffMs = Math.min(30_000, 500 * 2 ** Math.min(6, item.attempts));
+        this.localStore.scheduleOutboxRetry(item.id, new Date(now.getTime() + backoffMs).toISOString(), errMsg);
       }
     }
     return flushed;
@@ -570,11 +785,20 @@ export class EdgeGateway {
               now.toISOString()
             );
 
+            // R2: Durably record target-effect intent BEFORE invoking target mutation transaction.
+            this.localStore.markJournalStage(assignment.lease_id, {
+              stage: "target_intent_persisted",
+              effectState: "commit_unknown",
+              updatedAt: this.now().toISOString(),
+            });
+            await this.faultInjector?.check("after_journal_intent_before_target");
+
             applyDispatched = true;
             const applyRes = await runTarget(() =>
               adapter.apply(plan, currentPreview.snapshot, lease, this.faultInjector)
             );
             if (applyRes.status === "APPLIED") {
+              await this.faultInjector?.check("after_target_commit_before_local_outbox");
               completion = {
                 lease_id: assignment.lease_id,
                 epoch: assignment.epoch,
@@ -629,8 +853,15 @@ export class EdgeGateway {
             this.config.preimageKeysById,
             now
           );
+          this.localStore.markJournalStage(assignment.lease_id, {
+            stage: "target_intent_persisted",
+            effectState: "commit_unknown",
+            updatedAt: this.now().toISOString(),
+          });
+          applyDispatched = true;
           const undoRes = await runTarget(() => adapter.undo(plan, preimage, lease, this.faultInjector));
           if (undoRes.status === "UNDONE") {
+            await this.faultInjector?.check("after_target_commit_before_local_outbox");
             completion = {
               lease_id: assignment.lease_id,
               epoch: assignment.epoch,
@@ -733,14 +964,28 @@ export class EdgeGateway {
       completion = { ...completion, lease_token: assignment.lease_token };
     }
 
-    this.localStore.enqueueOutbox({
-      id: randomUUID(),
-      proposal_id: completion.proposal_id,
-      lease_id: completion.lease_id,
+    const completionEffectState: EdgeEffectState =
+      completion.outcome === "APPLIED" || completion.outcome === "UNDONE"
+        ? "committed"
+        : completion.outcome === "RECONCILIATION_REQUIRED"
+        ? "commit_unknown"
+        : completion.outcome === "STALE" || completion.outcome === "PREVIEW_OK" || completion.outcome === "PREVIEW_DENIED"
+        ? "not_committed_proven"
+        : "unknown";
+
+    this.localStore.recordCompletionOutboxAtomic({
+      outboxId: `${completion.lease_id}:${completion.epoch}`,
+      proposalId: completion.proposal_id,
+      leaseId: completion.lease_id,
       epoch: completion.epoch,
-      payload_json: JSON.stringify(completion),
-      created_at: now.toISOString(),
+      payloadJson: JSON.stringify(completion),
+      effectState: completionEffectState,
+      receiptId: completion.receipt?.receiptId ?? null,
+      receiptDigest: completion.receipt?.effectDigest ?? null,
+      lastError: completion.error_code ?? null,
+      nowIso: now.toISOString(),
     });
+    await this.faultInjector?.check("after_local_outbox_before_cp_flush");
     await this.flushOutbox();
     return completion;
   }

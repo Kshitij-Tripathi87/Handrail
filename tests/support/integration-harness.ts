@@ -49,6 +49,7 @@ export interface FullPilotHarness {
   cpDbPath: string;
   targetHandle: TempSqliteHandle;
   edge: EdgeGateway;
+  edgeId: string;
   edgeLocalDbPath: string;
   tenantAId: string;
   tenantBId: string;
@@ -264,6 +265,7 @@ export async function createFullPilotHarness(
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/007_durable_billing_and_seat_caps.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/008_evidence_v2_and_key_lifecycle.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/009_checkpoint_outbox_and_anchors.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/010_durable_restart_recovery.sql"), "utf8"));
 
   const mainTok = generateAgentToken("ag1");
   const readOnlyTok = generateAgentToken("ag2");
@@ -521,6 +523,7 @@ export async function createFullPilotHarness(
     get edge() {
       return edge;
     },
+    edgeId,
     edgeLocalDbPath,
     tenantAId,
     tenantBId,

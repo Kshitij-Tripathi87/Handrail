@@ -528,6 +528,7 @@ export interface ChangeProposalRow {
   decision_source: DecisionSource | null;
   reconciliation_required: boolean;
   reconciliation_attempts: number;
+  operator_intervention_required?: boolean;
   parameters: Record<string, unknown>;
   request_digest: string;
   preview_digest: string | null;
@@ -597,6 +598,8 @@ export interface ExecutionAttemptRow {
   verification_status: VerificationStatus;
   target_receipt_digest: string | null;
   error_code: string | null;
+  stage?: string | null;
+  last_heartbeat_at?: string | null;
   started_at: string;
   finished_at: string | null;
 }
@@ -647,7 +650,84 @@ export interface OutboxEventRow {
   dead_letter_reason?: string | null;
   last_error_code?: string | null;
   replayed_from_id?: string | null;
+  recovery_disposition?: "resume_safe" | "receipt_lookup_required" | "readback_required" | "operator_required" | "terminal" | null;
+  reconciliation_generation?: number;
+  last_recovery_at?: string | null;
   created_at: string;
+}
+
+export interface EdgeCompletionIdempotencyRow {
+  tenant_id: string;
+  outbox_id: string;
+  lease_id: string;
+  lease_epoch: number;
+  proposal_id: string;
+  task_type: EdgeTaskType;
+  completion_digest: string;
+  response: Record<string, unknown>;
+  accepted_at: string;
+}
+
+/**
+ * Deterministic SHA-256 digest over all decision-relevant Edge completion fields.
+ * Used for atomic `(tenant_id, outbox_id, lease_epoch)` completion idempotency so
+ * identical retries after lost HTTP responses replay cleanly while conflicting payloads
+ * fail closed with 409 IDEMPOTENCY_CONFLICT.
+ */
+export function computeEdgeCompletionDigest(params: {
+  tenantId: string;
+  environmentId: string;
+  outboxId: string;
+  leaseId: string;
+  epoch: number;
+  proposalId: string;
+  taskType: EdgeTaskType;
+  outcome: string;
+  errorCode?: string | null;
+  policyDecision?: string | null;
+  rowCount?: number | null;
+  previewDigest?: string | null;
+  targetSetDigest?: string | null;
+  receipt?: {
+    receiptId: string;
+    proposalId: string;
+    kind: string;
+    requestDigest: string;
+    effectDigest: string;
+    affectedCount: number;
+  } | null;
+}): string {
+  return createHash("sha256")
+    .update(
+      canonicalizeJson({
+        protocol: "handrail.edge-completion.v1",
+        tenant_id: params.tenantId,
+        environment_id: params.environmentId,
+        outbox_id: params.outboxId,
+        lease_id: params.leaseId,
+        epoch: params.epoch,
+        proposal_id: params.proposalId,
+        task_type: params.taskType,
+        outcome: params.outcome,
+        error_code: params.errorCode ?? null,
+        policy_decision: params.policyDecision ?? null,
+        row_count: params.rowCount ?? null,
+        preview_digest: params.previewDigest ?? null,
+        target_set_digest: params.targetSetDigest ?? null,
+        receipt: params.receipt
+          ? {
+              receiptId: params.receipt.receiptId,
+              proposalId: params.receipt.proposalId,
+              kind: params.receipt.kind,
+              requestDigest: params.receipt.requestDigest,
+              effectDigest: params.receipt.effectDigest,
+              affectedCount: params.receipt.affectedCount,
+            }
+          : null,
+      }),
+      "utf8"
+    )
+    .digest("hex");
 }
 
 export interface SigningKeyRow {
@@ -817,6 +897,7 @@ export interface TransitionAtomicInput {
   decisionSource?: DecisionSource | null;
   reconciliationRequired?: boolean;
   reconciliationAttempts?: number;
+  operatorInterventionRequired?: boolean;
   previewDigest?: string | null;
   targetSetDigest?: string | null;
   undoExpiresAt?: string | null;
@@ -829,12 +910,15 @@ export interface TransitionAtomicInput {
   compensation?: CompensationRecordRow;
   outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
   completeLeaseId?: string;
+  completionIdempotency?: EdgeCompletionIdempotencyRow;
+  supersedePendingReconcile?: boolean;
   attemptUpdate?: {
     leaseId: string;
     status: ExecutionAttemptStatus;
     verificationStatus: VerificationStatus;
     targetReceiptDigest?: string | null;
     errorCode?: string | null;
+    stage?: string | null;
     finishedAt?: string | null;
   };
   event: AuditEventAppendInput;
@@ -1282,6 +1366,16 @@ export interface ControlPlaneStore {
     nowIso: string;
   }): Promise<{ outbox: OutboxEventRow; proposal: ChangeProposalRow; approval: ApprovalDecisionRow | null } | null>;
   getOutboxByLease(tenantId: string, leaseId: string): Promise<OutboxEventRow | null>;
+  getExecutionAttemptByLease?(tenantId: string, leaseId: string): Promise<ExecutionAttemptRow | null>;
+  getEdgeCompletionIdempotency?(
+    tenantId: string,
+    outboxId: string,
+    leaseEpoch: number
+  ): Promise<EdgeCompletionIdempotencyRow | null>;
+  saveEdgeCompletionIdempotency?(
+    row: EdgeCompletionIdempotencyRow
+  ): Promise<{ inserted: boolean; existing?: EdgeCompletionIdempotencyRow }>;
+  appendAuditEvent?(event: AuditEventAppendInput): Promise<void>;
   heartbeatOutboxLease(params: {
     tenantId: string;
     leaseId: string;
@@ -1321,7 +1415,8 @@ export interface ControlPlaneStore {
     tenantId: string;
     nowIso: string;
     reconcileRetryDelayMs: number;
-  }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }>;
+    maxReconciliationAttempts?: number;
+  }): Promise<{ expiredIds: string[]; reconciliationIds: string[]; operatorRequiredIds?: string[] }>;
 
   listActiveTenantIds(): Promise<string[]>;
   tryRunWithLeaderLock<T>(lockName: string, fn: () => Promise<T>): Promise<{ acquired: boolean; result?: T }>;

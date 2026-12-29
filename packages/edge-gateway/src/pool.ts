@@ -16,10 +16,13 @@ export interface EdgeWorkerPoolOptions {
 
 export interface EdgePoolMetrics {
   running: boolean;
+  recoveryCompleted: boolean;
   concurrency: number;
   inFlightTasks: number;
   completedTasks: number;
   failedClaims: number;
+  pendingOutboxCount: number;
+  unresolvedJournalCount: number;
   controlPlaneCircuitState: string;
 }
 
@@ -70,12 +73,16 @@ export class EdgeWorkerPool {
   }
 
   getMetrics(): EdgePoolMetrics {
+    const local = this.gateway.getLocalRecoveryMetrics();
     return {
       running: this.running,
+      recoveryCompleted: local.recoveryCompleted,
       concurrency: this.concurrency,
       inFlightTasks: this.inFlightTasks,
       completedTasks: this.completedTasks,
       failedClaims: this.failedClaims,
+      pendingOutboxCount: local.pendingOutboxCount,
+      unresolvedJournalCount: local.unresolvedJournalCount,
       controlPlaneCircuitState: this.cpBreaker.getState(),
     };
   }
@@ -83,8 +90,11 @@ export class EdgeWorkerPool {
   async start(): Promise<void> {
     if (this.running) return;
     this.stopping = false;
-    this.running = true;
     await this.gateway.refreshBundle();
+    // R2: Complete durable startup recovery (outbox flush + receipt-first journal reconciliation)
+    // BEFORE enabling normal claim loops.
+    await this.gateway.recoverOnStartup();
+    this.running = true;
     this.lastBundleRefreshMs = performance.now();
 
     this.maintenanceTimer = setInterval(() => {
@@ -98,7 +108,7 @@ export class EdgeWorkerPool {
 
   private async runMaintenanceTick(): Promise<void> {
     try {
-      await this.gateway.flushOutbox();
+      await this.gateway.flushOutbox({ respectBackoff: true });
       if (performance.now() - this.lastBundleRefreshMs >= this.bundleRefreshIntervalMs) {
         await this.gateway.refreshBundle();
         this.lastBundleRefreshMs = performance.now();

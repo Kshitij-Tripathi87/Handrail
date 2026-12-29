@@ -64,6 +64,7 @@ import {
   type DurableTenantSubscriptionRow,
   type DurableUsageEventInput,
   type DurableUsageEventRow,
+  type EdgeCompletionIdempotencyRow,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -129,6 +130,9 @@ function mapProposalRow(r: Record<string, unknown>): ChangeProposalRow {
     decision_source: (r.decision_source as ChangeProposalRow["decision_source"]) ?? null,
     reconciliation_required: Number(r.reconciliation_required) === 1,
     reconciliation_attempts: Number(r.reconciliation_attempts),
+    ...(r.operator_intervention_required !== undefined
+      ? { operator_intervention_required: Number(r.operator_intervention_required) === 1 }
+      : {}),
     parameters: JSON.parse(String(r.parameters_json)) as Record<string, unknown>,
     request_digest: String(r.request_digest),
     preview_digest: r.preview_digest ? String(r.preview_digest) : null,
@@ -161,6 +165,15 @@ function mapOutboxRow(r: Record<string, unknown>): OutboxEventRow {
     dead_letter_reason: r.dead_letter_reason ? String(r.dead_letter_reason) : null,
     last_error_code: r.last_error_code ? String(r.last_error_code) : null,
     replayed_from_id: r.replayed_from_id ? String(r.replayed_from_id) : null,
+    ...(r.recovery_disposition !== undefined
+      ? { recovery_disposition: r.recovery_disposition ? (String(r.recovery_disposition) as OutboxEventRow["recovery_disposition"]) : null }
+      : {}),
+    ...(r.reconciliation_generation !== undefined
+      ? { reconciliation_generation: Number(r.reconciliation_generation) }
+      : {}),
+    ...(r.last_recovery_at !== undefined
+      ? { last_recovery_at: r.last_recovery_at ? String(r.last_recovery_at) : null }
+      : {}),
     created_at: String(r.created_at),
   };
 }
@@ -217,6 +230,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasNotificationsSchema: boolean;
   private readonly hasEvidenceV2Schema: boolean;
   private readonly hasCheckpointOutboxSchema: boolean;
+  private readonly hasRecoverySchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -240,6 +254,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasEvidenceV2Schema =
       hasColumn("audit_events", "hash_version") && hasColumn("signing_keys", "purpose");
     this.hasCheckpointOutboxSchema = hasTable("checkpoint_outbox") && hasTable("checkpoint_anchors");
+    this.hasRecoverySchema =
+      hasTable("edge_completion_idempotency") && hasColumn("change_proposals", "operator_intervention_required");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -1096,6 +1112,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         sets.push("reconciliation_attempts = ?");
         params.push(input.reconciliationAttempts);
       }
+      if (input.operatorInterventionRequired !== undefined && this.hasRecoverySchema) {
+        sets.push("operator_intervention_required = ?");
+        params.push(input.operatorInterventionRequired ? 1 : 0);
+      }
       if (input.previewDigest !== undefined) {
         sets.push("preview_digest = ?");
         params.push(input.previewDigest);
@@ -1232,28 +1252,109 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       if (input.attemptUpdate && this.hasV2Schema) {
         const au = input.attemptUpdate;
-        this.db
-          .prepare(
-            `UPDATE execution_attempts
-             SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
-                 error_code = ?, finished_at = ?
-             WHERE tenant_id = ? AND lease_id = ?`
-          )
-          .run(
-            au.status,
-            au.verificationStatus,
-            au.targetReceiptDigest ?? null,
-            au.errorCode ?? null,
-            au.finishedAt ?? input.updatedAt,
-            input.tenantId,
-            au.leaseId
-          );
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
+                   error_code = ?, stage = COALESCE(?, stage), finished_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.stage ?? "terminal",
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
+                   error_code = ?, finished_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId
+            );
+        }
       }
 
       if (input.completeLeaseId) {
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed', recovery_disposition = 'terminal', last_recovery_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(input.updatedAt, input.tenantId, input.completeLeaseId);
+        } else {
+          this.db
+            .prepare(`UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = ? AND lease_id = ?`)
+            .run(input.tenantId, input.completeLeaseId);
+        }
+      }
+
+      if (input.supersedePendingReconcile) {
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed',
+                   dead_letter_reason = 'superseded_by_receipt',
+                   recovery_disposition = 'terminal',
+                   last_recovery_at = ?
+               WHERE tenant_id = ?
+                 AND proposal_id = ?
+                 AND task_type = 'RECONCILE'
+                 AND delivery_state = 'pending'`
+            )
+            .run(input.updatedAt, input.tenantId, input.proposalId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed'
+               WHERE tenant_id = ?
+                 AND proposal_id = ?
+                 AND task_type = 'RECONCILE'
+                 AND delivery_state = 'pending'`
+            )
+            .run(input.tenantId, input.proposalId);
+        }
+      }
+
+      if (input.completionIdempotency && this.hasRecoverySchema) {
+        const ci = input.completionIdempotency;
         this.db
-          .prepare(`UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = ? AND lease_id = ?`)
-          .run(input.tenantId, input.completeLeaseId);
+          .prepare(
+            `INSERT INTO edge_completion_idempotency (
+              tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+              completion_digest, response_json, accepted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            ci.tenant_id,
+            ci.outbox_id,
+            ci.lease_id,
+            ci.lease_epoch,
+            ci.proposal_id,
+            ci.task_type,
+            ci.completion_digest,
+            canonicalizeJson(ci.response),
+            ci.accepted_at
+          );
       }
 
       if (input.outboxTask) {
@@ -1581,6 +1682,107 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return r ? mapOutboxRow(r) : null;
   }
 
+  async getExecutionAttemptByLease(tenantId: string, leaseId: string): Promise<ExecutionAttemptRow | null> {
+    if (!this.hasV2Schema) return null;
+    const r = this.db
+      .prepare(`SELECT * FROM execution_attempts WHERE tenant_id = ? AND lease_id = ? LIMIT 1`)
+      .get(tenantId, leaseId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      proposal_id: String(r.proposal_id),
+      outbox_id: String(r.outbox_id),
+      edge_id: String(r.edge_id),
+      lease_id: String(r.lease_id),
+      lease_token: String(r.lease_token),
+      lease_epoch: Number(r.lease_epoch),
+      status: r.status as ExecutionAttemptRow["status"],
+      verification_status: r.verification_status as ExecutionAttemptRow["verification_status"],
+      target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
+      error_code: r.error_code ? String(r.error_code) : null,
+      ...(r.stage !== undefined ? { stage: r.stage ? String(r.stage) : null } : {}),
+      ...(r.last_heartbeat_at !== undefined ? { last_heartbeat_at: r.last_heartbeat_at ? String(r.last_heartbeat_at) : null } : {}),
+      started_at: String(r.started_at),
+      finished_at: r.finished_at ? String(r.finished_at) : null,
+    };
+  }
+
+  async getEdgeCompletionIdempotency(
+    tenantId: string,
+    outboxId: string,
+    leaseEpoch: number
+  ): Promise<EdgeCompletionIdempotencyRow | null> {
+    if (!this.hasRecoverySchema) return null;
+    const r = this.db
+      .prepare(
+        `SELECT * FROM edge_completion_idempotency
+         WHERE tenant_id = ? AND outbox_id = ? AND lease_epoch = ?`
+      )
+      .get(tenantId, outboxId, leaseEpoch) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      tenant_id: String(r.tenant_id),
+      outbox_id: String(r.outbox_id),
+      lease_id: String(r.lease_id),
+      lease_epoch: Number(r.lease_epoch),
+      proposal_id: String(r.proposal_id),
+      task_type: r.task_type as EdgeTaskType,
+      completion_digest: String(r.completion_digest),
+      response: JSON.parse(String(r.response_json)) as Record<string, unknown>,
+      accepted_at: String(r.accepted_at),
+    };
+  }
+
+  async saveEdgeCompletionIdempotency(
+    row: EdgeCompletionIdempotencyRow
+  ): Promise<{ inserted: boolean; existing?: EdgeCompletionIdempotencyRow }> {
+    if (!this.hasRecoverySchema) return { inserted: true };
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM edge_completion_idempotency
+           WHERE tenant_id = ? AND outbox_id = ? AND lease_epoch = ?`
+        )
+        .get(row.tenant_id, row.outbox_id, row.lease_epoch) as Record<string, unknown> | undefined;
+      if (existing) {
+        return {
+          inserted: false,
+          existing: {
+            tenant_id: String(existing.tenant_id),
+            outbox_id: String(existing.outbox_id),
+            lease_id: String(existing.lease_id),
+            lease_epoch: Number(existing.lease_epoch),
+            proposal_id: String(existing.proposal_id),
+            task_type: existing.task_type as EdgeTaskType,
+            completion_digest: String(existing.completion_digest),
+            response: JSON.parse(String(existing.response_json)) as Record<string, unknown>,
+            accepted_at: String(existing.accepted_at),
+          },
+        };
+      }
+      this.db
+        .prepare(
+          `INSERT INTO edge_completion_idempotency (
+            tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+            completion_digest, response_json, accepted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          row.tenant_id,
+          row.outbox_id,
+          row.lease_id,
+          row.lease_epoch,
+          row.proposal_id,
+          row.task_type,
+          row.completion_digest,
+          canonicalizeJson(row.response),
+          row.accepted_at
+        );
+      return { inserted: true };
+    });
+  }
+
   async heartbeatOutboxLease(params: {
     tenantId: string;
     leaseId: string;
@@ -1609,11 +1811,23 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .run(params.leaseExpiresAtIso, params.tenantId, String(row.id));
 
       if (this.hasV2Schema) {
-        this.db
-          .prepare(
-            `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = ? AND lease_id = ? AND status = 'leased'`
-          )
-          .run(params.tenantId, params.leaseId);
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = CASE WHEN status = 'leased' THEN 'acked' ELSE status END,
+                   stage = ?,
+                   last_heartbeat_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(params.stage, params.nowIso, params.tenantId, params.leaseId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = ? AND lease_id = ? AND status = 'leased'`
+            )
+            .run(params.tenantId, params.leaseId);
+        }
       }
       return { ok: true, leaseExpiresAt: params.leaseExpiresAtIso };
     });
@@ -1742,10 +1956,13 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     nowIso: string;
     reconcileRetryDelayMs: number;
-  }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }> {
+    maxReconciliationAttempts?: number;
+  }): Promise<{ expiredIds: string[]; reconciliationIds: string[]; operatorRequiredIds?: string[] }> {
+    const maxReconcileAttempts = Math.max(1, params.maxReconciliationAttempts ?? 5);
     return this.runInTx(() => {
       const expiredIds: string[] = [];
       const reconciliationIds: string[] = [];
+      const operatorRequiredIds: string[] = [];
 
       const expRows = this.db
         .prepare(
@@ -1775,7 +1992,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       const staleLeases = this.db
         .prepare(
-          `SELECT o.id AS outbox_id, o.proposal_id, o.lease_id, o.epoch, p.environment_id, p.revision, p.status, p.reconciliation_attempts
+          `SELECT o.id AS outbox_id, o.proposal_id, o.task_type, o.lease_id, o.epoch, o.attempts,
+                  p.environment_id, p.revision, p.status, p.reconciliation_attempts, p.expires_at
            FROM outbox_events o
            JOIN change_proposals p ON p.id = o.proposal_id AND p.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.delivery_state = 'leased' AND o.lease_expires_at <= ?`
@@ -1783,21 +2001,53 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .all(params.tenantId, params.nowIso) as Array<{
         outbox_id: string;
         proposal_id: string;
+        task_type: string;
         lease_id: string | null;
         epoch: number;
+        attempts: number;
         environment_id: string;
         revision: number;
         status: string;
         reconciliation_attempts: number;
+        expires_at: string;
       }>;
 
       for (const sl of staleLeases) {
+        const isTerminalProposal =
+          sl.status === "APPLIED" ||
+          sl.status === "UNDONE" ||
+          sl.status === "UNDO_BLOCKED" ||
+          sl.status === "FAILED" ||
+          sl.status === "STALE" ||
+          sl.status === "REJECTED" ||
+          sl.status === "EXPIRED";
+
+        const deadReason = isTerminalProposal ? "proposal_terminal" : "lease_expired";
+        const disposition = isTerminalProposal
+          ? "terminal"
+          : sl.task_type === "PREVIEW"
+          ? "resume_safe"
+          : "receipt_lookup_required";
+
         if (this.hasV2Schema) {
-          this.db
-            .prepare(
-              `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'lease_expired' WHERE id = ? AND tenant_id = ?`
-            )
-            .run(sl.outbox_id, params.tenantId);
+          if (this.hasRecoverySchema) {
+            this.db
+              .prepare(
+                `UPDATE outbox_events
+                 SET delivery_state = 'dead_letter',
+                     dead_letter_reason = ?,
+                     recovery_disposition = ?,
+                     last_recovery_at = ?
+                 WHERE id = ? AND tenant_id = ?`
+              )
+              .run(deadReason, disposition, params.nowIso, sl.outbox_id, params.tenantId);
+          } else {
+            this.db
+              .prepare(
+                `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = ? WHERE id = ? AND tenant_id = ?`
+              )
+              .run(deadReason, sl.outbox_id, params.tenantId);
+          }
           if (sl.lease_id) {
             this.db
               .prepare(
@@ -1812,8 +2062,119 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             .run(sl.outbox_id, params.tenantId);
         }
 
+        if (isTerminalProposal) {
+          continue;
+        }
+
+        // Safe read-only PREVIEW requeue (bounded to 3 attempts, deduplicated)
+        if (sl.task_type === "PREVIEW" && sl.status === "PROPOSED" && sl.expires_at > params.nowIso && Number(sl.attempts) < 3) {
+          const existingPreview = this.db
+            .prepare(
+              `SELECT id FROM outbox_events
+               WHERE tenant_id = ? AND proposal_id = ? AND task_type = 'PREVIEW' AND delivery_state IN ('pending', 'leased')
+               LIMIT 1`
+            )
+            .get(params.tenantId, sl.proposal_id) as { id?: string } | undefined;
+          if (!existingPreview?.id) {
+            const retryAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
+            if (this.hasRecoverySchema) {
+              this.db
+                .prepare(
+                  `INSERT INTO outbox_events (
+                    id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                    epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, last_recovery_at, created_at
+                  ) VALUES (?, ?, ?, ?, 'PREVIEW', 'pending', NULL, NULL, ?, NULL, ?, ?, 0, 'resume_safe', ?, ?)`
+                )
+                .run(
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  sl.epoch,
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso,
+                  params.nowIso
+                );
+            } else {
+              this.db
+                .prepare(
+                  `INSERT INTO outbox_events (
+                    id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
+                  ) VALUES (?, ?, ?, ?, 'PREVIEW', 'pending', NULL, ?, NULL, ?, ?, ?)`
+                )
+                .run(
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  sl.epoch,
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso
+                );
+            }
+          }
+          continue;
+        }
+
+        // Mutating APPLY / UNDO / RECONCILE: NEVER blindly requeue APPLY or UNDO.
+        // Deduplicate pending RECONCILE tasks and bound reconciliation attempts.
         if (sl.status === "APPLYING" || sl.status === "UNDO_PENDING") {
+          const existingReconcile = this.db
+            .prepare(
+              `SELECT id FROM outbox_events
+               WHERE tenant_id = ? AND proposal_id = ? AND task_type = 'RECONCILE' AND delivery_state IN ('pending', 'leased')
+               LIMIT 1`
+            )
+            .get(params.tenantId, sl.proposal_id) as { id?: string } | undefined;
+          if (existingReconcile?.id) {
+            continue;
+          }
+
           const nextAttempts = Number(sl.reconciliation_attempts) + 1;
+          if (nextAttempts > maxReconcileAttempts) {
+            if (this.hasRecoverySchema) {
+              this.db
+                .prepare(
+                  `UPDATE change_proposals
+                   SET reconciliation_required = 1, operator_intervention_required = 1, revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND tenant_id = ? AND revision = ?`
+                )
+                .run(params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
+              this.db
+                .prepare(
+                  `UPDATE outbox_events SET recovery_disposition = 'operator_required', last_recovery_at = ? WHERE id = ? AND tenant_id = ?`
+                )
+                .run(params.nowIso, sl.outbox_id, params.tenantId);
+            } else {
+              this.db
+                .prepare(
+                  `UPDATE change_proposals
+                   SET reconciliation_required = 1, revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND tenant_id = ? AND revision = ?`
+                )
+                .run(params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
+            }
+            this.appendAuditSync({
+              id: randomUUID(),
+              tenant_id: params.tenantId,
+              aggregate_id: sl.proposal_id,
+              event_type: "proposal.operator_intervention_required",
+              actor_id: "reaper",
+              actor_role: "reaper",
+              payload: {
+                stale_outbox_id: sl.outbox_id,
+                reconciliation_attempts: Number(sl.reconciliation_attempts),
+                max_reconciliation_attempts: maxReconcileAttempts,
+                reason: "max_reconciliation_attempts_exceeded",
+              },
+              occurred_at: params.nowIso,
+            });
+            operatorRequiredIds.push(sl.proposal_id);
+            continue;
+          }
+
           this.db
             .prepare(
               `UPDATE change_proposals SET reconciliation_required = 1, reconciliation_attempts = ?, revision = revision + 1, updated_at = ?
@@ -1821,14 +2182,39 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             )
             .run(nextAttempts, params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
 
-          const nextAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
-          this.db
-            .prepare(
-              `INSERT INTO outbox_events (
-                id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
-              ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, ?, NULL, 0, ?, ?)`
-            )
-            .run(randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, sl.epoch, nextAt, params.nowIso);
+          const backoffMultiplier = Math.min(16, 2 ** Math.max(0, nextAttempts - 1));
+          const nextAt = new Date(
+            new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs * backoffMultiplier
+          ).toISOString();
+
+          if (this.hasRecoverySchema) {
+            this.db
+              .prepare(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                  epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, reconciliation_generation, last_recovery_at, created_at
+                ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, NULL, ?, NULL, 0, ?, 1, 'receipt_lookup_required', ?, ?, ?)`
+              )
+              .run(
+                randomUUID(),
+                params.tenantId,
+                sl.environment_id,
+                sl.proposal_id,
+                sl.epoch,
+                nextAt,
+                nextAttempts,
+                params.nowIso,
+                params.nowIso
+              );
+          } else {
+            this.db
+              .prepare(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
+                ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, ?, NULL, 0, ?, ?)`
+              )
+              .run(randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, sl.epoch, nextAt, params.nowIso);
+          }
 
           this.appendAuditSync({
             id: randomUUID(),
@@ -1837,14 +2223,14 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             event_type: "proposal.reconciliation_flagged",
             actor_id: "reaper",
             actor_role: "reaper",
-            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts },
+            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts, generation: nextAttempts },
             occurred_at: params.nowIso,
           });
           reconciliationIds.push(sl.proposal_id);
         }
       }
 
-      return { expiredIds, reconciliationIds };
+      return { expiredIds, reconciliationIds, operatorRequiredIds };
     });
   }
 
