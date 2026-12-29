@@ -11,6 +11,7 @@ import {
 import { WorkersRuntime } from "./runtime.js";
 
 export * from "./runtime.js";
+export * from "./checkpoint-publisher.js";
 
 async function main() {
   const sqlitePath = process.env.HANDRAIL_CP_SQLITE_PATH?.trim();

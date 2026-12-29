@@ -8,19 +8,28 @@ import {
   type AgentRunState,
   type AgentRunUsage,
   type AuditEventHashVersion,
+  type CheckpointAnchorResultV1,
+  type CheckpointArchiveRecordV1,
+  type CheckpointLeafOpeningV1,
+  type CheckpointLifecycleState,
+  type CheckpointOutboxStatus,
   type DecisionSource,
   type EdgeTaskType,
   type ExecutionAttemptStatus,
   type HumanRbacRole,
   type InvitationStatus,
   type MembershipStatus,
+  type MerkleConsistencyProofV1,
+  type MerkleInclusionProofV1,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SignedTreeHeadV1,
   type SigningKeyPurpose,
   type SigningKeyStatus,
   type TerminalReason,
   type VerificationStatus,
+  type WitnessReceiptV1,
   type RbacRole,
 } from "@handrail/contracts";
 import type { ActionDefinition } from "@handrail/action-contracts";
@@ -1379,4 +1388,93 @@ export interface ControlPlaneStore {
     settledAtIso: string;
   }): Promise<void>;
   expireStaleAiBudgetReservations(tenantId: string, olderThanIso: string, nowIso: string): Promise<number>;
+
+  // Transactional checkpoint outbox & anchor index (ADR-015, PR-D2)
+  listPendingCheckpointOutbox?(tenantId: string, nowIso: string, limit?: number): Promise<CheckpointOutboxRow[]>;
+  getCheckpointOutboxById?(tenantId: string, checkpointId: string): Promise<CheckpointOutboxRow | null>;
+  claimCoalescedCheckpointBatch?(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseDurationMs: number;
+    limit?: number;
+  }): Promise<CoalescedCheckpointBatchItem[]>;
+  recordCheckpointDispatchFailure?(params: {
+    tenantId: string;
+    outboxIds: string[];
+    error: string;
+    nextAttemptAt: string;
+    nowIso: string;
+  }): Promise<void>;
+  recordCheckpointAnchorResult?(params: {
+    tenantId: string;
+    headOutboxId: string;
+    coveredOutboxIds: string[];
+    coveredFromSequence: number;
+    coveredToSequence: number;
+    opening: CheckpointLeafOpeningV1;
+    result: CheckpointAnchorResultV1;
+    nowIso: string;
+    retryAtIso?: string;
+  }): Promise<CheckpointAnchorRow>;
+  listCheckpointAnchors?(tenantId: string, aggregateId?: string): Promise<CheckpointAnchorRow[]>;
+}
+
+export interface CheckpointOutboxRow {
+  id: string;
+  tenant_id: string;
+  aggregate_id: string;
+  sequence: number;
+  event_id: string;
+  event_digest: string;
+  hash_version: AuditEventHashVersion;
+  commitment_nonce: string;
+  leaf_hash: string;
+  status: CheckpointOutboxStatus;
+  coalesced_into_id: string | null;
+  attempts: number;
+  next_attempt_at: string;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  dispatched_at: string | null;
+  acknowledged_at: string | null;
+}
+
+export interface CoalescedCheckpointBatchItem {
+  tenantId: string;
+  aggregateId: string;
+  headOutboxId: string;
+  coveredOutboxIds: string[];
+  coveredFromSequence: number;
+  coveredToSequence: number;
+  leafHash: string;
+  retentionDays: number;
+  opening: CheckpointLeafOpeningV1;
+}
+
+export interface CheckpointAnchorRow {
+  id: string;
+  tenant_id: string;
+  aggregate_id: string;
+  covered_from_sequence: number;
+  covered_to_sequence: number;
+  checkpoint_id: string;
+  batch_id: string;
+  log_id: string;
+  leaf_index: number;
+  leaf_hash: string;
+  tree_size: number;
+  root_hash: string;
+  state: CheckpointLifecycleState;
+  anchored: boolean;
+  leaf_opening: CheckpointLeafOpeningV1;
+  signed_tree_head: SignedTreeHeadV1 | null;
+  inclusion_proof: MerkleInclusionProofV1 | null;
+  consistency_proof: MerkleConsistencyProofV1 | null;
+  archive_record: CheckpointArchiveRecordV1 | null;
+  witness_receipt: WitnessReceiptV1 | null;
+  failure_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  anchored_at: string | null;
 }

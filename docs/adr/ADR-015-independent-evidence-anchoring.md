@@ -1,9 +1,9 @@
 # ADR-015 — Independent Evidence Anchoring and Verifiable Checkpoints
 
-**Status:** Accepted — Phase 0 Architecture Baseline (PR-D1 implemented; production qualification requires PR-D2..PR-D5 and live AWS staging verification)  
+**Status:** Accepted — D1 + D2 Protocol & Architecture Baseline (D1 and D2 local implementation in `DPRC-1`; production qualification requires D3–D5 and real two-account AWS staging verification)  
 **Date:** 2026-12-28  
 **Decision owners:** Handrail architecture owner, Control Plane owner, Security owner  
-**Applies to:** Audit event hashing (`handrail.audit-event.v2`), signing-key lifecycle, independent checkpoint anchoring (`handrail.checkpoint.v1`), portable evidence exports, and offline verification (`@handrail/verify`)  
+**Applies to:** Audit event hashing (`handrail.audit-event.v2`), signing-key lifecycle, independent checkpoint anchoring (`handrail.checkpoint-leaf.v1`, `handrail.signed-tree-head.v1`, `handrail.checkpoint-archive.v1`, `handrail.witness-receipt.v1`), portable evidence exports (`handrail.evidence-bundle.v2`), and offline verification (`@handrail/verify`)  
 **Companion ADR:** ADR-014 (Target Outcome Reconciliation) remains a separate, unratified draft and is not merged into this decision.  
 **Safety boundary:** Partner environments remain shadow-only. Gate G7 remains disabled. Release status remains `NOT_QUALIFIED`.
 
@@ -65,44 +65,91 @@ Extend `signing_keys` with:
 - Evidence checkpoint signing uses dedicated AWS KMS **`ECC_NIST_EDWARDS25519`** (`SIGN_VERIFY`, `ED25519_SHA_512`, `MessageType: RAW`) in the dedicated security account (`ap-south-1` candidate). Because AWS KMS asymmetric keys require manual rotation, historical public keys and validity windows are retained permanently for offline verification.
 - Revoked keys fail closed by default. Signatures with timestamps at or after `compromised_at` are classified `KEY_UNTRUSTED`; signatures strictly predating `compromised_at` require explicit opt-in historical evaluation and surface a distinct warning.
 
-### 2.3 Four-Zone Trust Architecture & Independent Anchoring
+### 2.3 Four-Zone Trust Architecture & Independent Anchoring (D2–D5 Frozen Contracts)
 
 ```mermaid
 flowchart LR
     subgraph APP["AWS Account A — Application / Control Plane"]
-        CP["Control Plane API\n(audit_events + evidence_heads\n+ checkpoint_outbox)"]
-        W["Outbox Relay Worker\n(no KMS sign key, no S3 write)"]
-        WEB["Console Web App\n(read-only status + export)"]
+        CP["Control Plane API\n(audit_events + evidence_heads\n+ checkpoint_outbox + checkpoint_anchors)"]
+        W["Outbox Relay Worker\n(batch & coalesce by aggregate;\nno KMS sign key, no S3 admin)"]
+        WEB["Console Web App\n(5-truths status + D3 bundle export)"]
     end
 
-    subgraph SEC["AWS Account B — Evidence Security Account"]
-        SVC["Independent Checkpoint Service\n(scoped digests/refs only;\nNO payloads or target creds)"]
-        KMS["AWS KMS ECC_NIST_EDWARDS25519\n(purpose: evidence_checkpoint)"]
-        S3["S3 Object Lock Bucket\n(Versioning + COMPLIANCE Mode)"]
-        PUB["Public Key History\n(out-of-band distribution)"]
+    subgraph SEC["AWS Account B — Evidence Security Domain"]
+        Q["Durable Ingestion Queue\n(SQS FIFO interface + DB dedupe)"]
+        SVC["Independent Checkpoint Service\n(apps/checkpoint-service;\nseparate durable DB; opaque leaves only)"]
+        KMS["AWS KMS ECC_NIST_EDWARDS25519\n(SIGN_VERIFY, ED25519_SHA_512, RAW)\n+ separate symmetric SSE-KMS key"]
+        S3["S3 Object Lock Bucket\n(Versioning + COMPLIANCE Mode\n+ version-pinned readback verify)"]
+        WIT["Independent Witness Interface\n(consistency check + fork/rollback detection\n+ signed WitnessReceiptV1)"]
+        PUB["Public Key History\n(checkpoint + witness SPKI keys)"]
     end
 
     subgraph AUD["Customer / Auditor (Air-Gapped)"]
-        EXP["Portable Evidence Bundle"]
-        CLI["@handrail/verify\n(node:crypto only; public keys)"]
+        EXP["Portable Evidence Bundle v2\n(events + opening + STH + proofs + archive ref + witness receipt)"]
+        CLI["@handrail/verify\n(node:crypto only; public keys only)"]
     end
 
     CP -->|"Atomic TX commit"| W
-    W -->|"Scoped refs + digests only"| SVC
-    SVC -->|"Sign canonical STH (< 4 KB)"| KMS
-    SVC -->|"PutObject + HeadObject verify"| S3
-    SVC -->|"Durable AnchorAck"| W
+    W -->|"Opaque submissionId + leafHash + retentionDays"| Q
+    Q -->|"Idempotent delivery"| SVC
+    SVC -->|"Sign domain-separated STH (<= 4096 B, RAW)"| KMS
+    SVC -->|"PutObject + GetObject(VersionId) + GetObjectRetention"| S3
+    SVC -->|"STH + ConsistencyProof"| WIT
+    WIT -->|"Signed WitnessReceiptV1"| SVC
+    SVC -->|"AnchorReceipt (state=ANCHORED only after archive+witness)"| W
     PUB -.->|"Pinned trust store"| CLI
     WEB -->|"Download bundle"| EXP
     EXP --> CLI
 ```
 
-Key architectural rules:
-- **Account separation:** Control Plane principals have zero `kms:Sign`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutObjectRetention`, or `s3:BypassGovernanceRetention` permissions on Account B.
-- **Data minimization:** Checkpoint submissions transmit only scoped opaque references (`tenantRef`, `aggregateRef`), `sequence`, `eventDigest`, `eventProtocol`, and per-leaf 128-bit `leafSalt` commitment — never business payloads, PII, or target credentials.
-- **Merkle transparency structure (RFC 9162 algorithmic reference):** Batched checkpoint leaves are coalesced per `(tenant_id, aggregate_id)` per 5-minute window (initial proposed target) into a global append-only SHA-256 Merkle tree using the `0x00` leaf / `0x01` interior domain separation and inclusion/consistency proof algorithms described in RFC 9162 as a reference (Handrail does not claim to be an RFC 9162 Certificate Transparency log). Per-leaf 128-bit `leafSalt` prevents cross-tenant correlation from revealed sibling hashes. Consistency proofs and an independent tree-head witness verify append-only growth and detect log equivocation.
-- **Immutable storage:** S3 bucket versioning + Object Lock in **COMPLIANCE mode** (version-specific retention; unique/content-addressed object keys with pinned `VersionId` verification — never resolving evidence by reading a mutable `"latest"` key). Pilot/production retention is set by contract/legal review (minimum 90-day pilot retention for `shadow_pilot_v1`; separate 1-day retention bucket strictly for automated staging deletion-denial tests). The checkpoint service confirms `VersionId`, `ObjectLockMode=COMPLIANCE`, and `RetainUntilDate` before acknowledging the outbox row.
-- **Failure isolation:** Checkpoint outages surface honestly as `ANCHOR_PENDING` / degraded and never modify execution authority or authorize blind target retries.
+#### Frozen D2.0 Protocol Contracts (`packages/contracts/src/checkpoint.ts`)
+
+1. **Privacy-Preserving Leaf Commitment (`handrail.checkpoint-leaf.v1`):**
+   Account A generates a cryptographically random 256-bit `nonce` (64 lowercase hex chars) inside the same database transaction as the `audit_events` row and computes the RFC 9162 domain-separated leaf commitment:
+   ```text
+   leafHash = SHA-256(0x00 || UTF-8(canonicalizeJson({
+     protocol: "handrail.checkpoint-leaf.v1",
+     tenantId,
+     aggregateId,
+     sequence,
+     eventDigest,
+     hashVersion,
+     checkpointId,
+     nonce
+   })))
+   ```
+   - Account B (queue, Checkpoint Service DB, S3 archive, and Witness) receives and stores **only** `{ submissionId: checkpointId, leafHash, retentionDays }` — zero `tenantId`, `aggregateId`, `customerId`, `eventDigest`, approval metadata, or business payloads enter the externally inspectable transparency log.
+   - Account A retains the private opening (`CheckpointLeafOpeningV1`) under tenant RLS and embeds it exclusively in the owning customer's D3 bundle so the offline verifier can reopen `leafHash` and bind it cryptographically to the tenant's audit chain.
+
+2. **RFC 9162 Binary Merkle Tree & Proofs (`handrail.merkle-inclusion-proof.v1`, `handrail.merkle-consistency-proof.v1`):**
+   - Leaf hashes use `0x00` domain separation; internal nodes use `SHA-256(0x01 || left || right)`; empty tree root is `SHA-256("")`.
+   - Inclusion (`PATH`) and consistency (`SUBPROOF`) proofs implement RFC 9162 §2.1.3 and §2.1.4 verbatim and are validated across all boundary sizes (`0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64, 128, 256, 257`).
+   - RFC 9162 is an Experimental RFC used strictly as Handrail's algorithmic reference; Handrail does not claim full Certificate Transparency protocol conformance.
+
+3. **Signed Tree Head (`handrail.signed-tree-head.v1`):**
+   - Signed fields: `{ protocolVersion, logId, treeSize, rootHash, issuedAt, keyId, keyArn?, signatureAlgorithm: "ED25519_SHA_512" }`.
+   - Signing input bytes: `UTF-8("handrail.signed-tree-head.v1\n" + canonicalizeJson(unsignedSth))`, strictly enforced `<= 4096` bytes before calling AWS KMS.
+   - AWS KMS contract: `KeySpec: ECC_NIST_EDWARDS25519`, `KeyUsage: SIGN_VERIFY`, `SigningAlgorithm: ED25519_SHA_512`, `MessageType: RAW` (never `DIGEST` / double-hashing). Dedicated `evidence_checkpoint` key only — never the approval key and never used for storage encryption.
+
+4. **Version-Pinned Immutable Archive (`handrail.checkpoint-archive.v1` / `handrail.checkpoint-archive-ref.v1`):**
+   - Content-addressed unique object key (`checkpoints/<logId>/tree-<paddedSize>-<rootPrefix>-<shaPrefix>.json`) with S3 Versioning, S3 Object Lock **`COMPLIANCE`** mode (GOVERNANCE rejected), SHA-256 checksum, contractual retention `>= 90` days (matching `shadow_pilot_v1`), and a dedicated symmetric SSE-KMS encryption key.
+   - `PutObject` HTTP 200 is **never** equated with verified archival: the service immediately performs pinned `GetObject(Bucket, Key, VersionId)` + `GetObjectRetention(Bucket, Key, VersionId)` to verify byte-exact SHA-256 checksum, `Mode === "COMPLIANCE"`, and `RetainUntilDate >= expectedRetainUntilDate`, persisting the immutable `versionId`.
+
+5. **Independent Witness Receipt (`handrail.witness-receipt.v1`):**
+   - Witness maintains its own durable `(lastTreeSize, lastRootHash)` per `logId`, verifies STH signatures against pinned log public keys, verifies RFC 9162 consistency proofs on growth, rejects rollbacks (`treeSize < lastTreeSize`), rejects forks/equivocation (`treeSize === lastTreeSize && rootHash !== lastRootHash`), and signs `WitnessReceiptV1` with domain prefix `"handrail.witness-receipt.v1\n"`.
+   - `trustDomain` (`independent_external` | `account_b_co_located` | `local_test_double`) is cryptographically bound inside the signed receipt so co-located or test witnesses are never misrepresented as independent external trust domains.
+
+6. **Checkpoint Service Durable Lifecycle State Machine (`apps/checkpoint-service`):**
+   ```text
+   RECEIVED -> DEDUPLICATED -> APPENDED -> SIGNED -> ARCHIVED -> WITNESSED -> ANCHORED
+   ```
+   - Intermediate failure stages (`SIGN_FAILED`, `ARCHIVE_FAILED`, `WITNESS_PENDING`, `FORK_DETECTED`) are persisted explicitly in Account B's separate durable database (`SqliteCheckpointStateStore` / `PostgresCheckpointStateStore`; in-memory state forbidden in production).
+   - A checkpoint is reported `ANCHORED` (`anchored: true`) **only** after both version-pinned S3 Object Lock readback and Witness consistency receipt verification succeed. An archived-but-unwitnessed checkpoint stays `WITNESS_PENDING` / `DEGRADED_UNWITNESSED` and resumes idempotently without re-appending leaves or re-signing conflicting STHs.
+
+7. **D3 / D4 / D5 Forward Alignment:**
+   - **D3:** Customer `EvidenceBundleV2` embeds `EvidenceAnchorProofV2` (`leafOpening`, `signedTreeHead`, `inclusionProof`, `consistencyProof`, `archiveRecord`, `witnessReceipt`) + public key history; `@handrail/verify` verifies offline using public keys only (zero shared secrets, zero network).
+   - **D4:** Console displays five separate truths (`ConsoleEvidenceFiveTruths`: execution receipt, target readback, audit chain, external checkpoint anchor, witness freshness/consistency).
+   - **D5:** Real two-account AWS `ap-south-1` staging with separate IAM boundaries, CloudTrail data events, version-specific Object Lock deletion-denial proof, and independent witness boundary qualification.
 
 ### 2.4 Offline Verifier & Console Truthfulness
 
@@ -127,7 +174,8 @@ Console views distinguish six separate dimensions:
 | Truncation or deletion of anchored history | Detected against a **latest trusted** tree head (`MISSING_ANCHOR` / `CHAIN_MODIFIED`). | Holding only an old checkpoint cannot prove no newer events were truncated after it; verifier always discloses freshness boundary. |
 | Reordered, duplicated, or gapped sequences | Sequence continuity + `UNIQUE (tenant_id, aggregate_id, sequence)` + leaf index binding fail verification. | — |
 | Tampered exported bundle | Manifest SHA-256 + chain + Ed25519 STH + Merkle inclusion detect edits. | — |
-| Cross-tenant checkpoint replay / sibling leakage | Event metadata binding rejects cross-tenant replay; 128-bit `leafSalt` prevents sibling correlation. | — |
+| Cross-tenant checkpoint replay / sibling leakage | Event metadata binding rejects cross-tenant replay; 256-bit random `nonce` inside `handrail.checkpoint-leaf.v1` prevents tenant/sibling correlation in the external log. | — |
+| Log equivocation / split-view history | Witness enforces RFC 9162 consistency proofs across tree growth and rejects rollbacks or forked roots at identical tree sizes. | Full administrative separation requires an independent external witness trust domain qualified in D5 (co-located Account B witness protects only against Account A compromise and is explicitly labeled via `trustDomain`). |
 | Checkpoint object deletion / retention shortening | S3 Object Lock `COMPLIANCE` mode blocks deletion/shortening even by Account B root user. | Must be qualified on live AWS staging (PR-D5), not mocked storage alone. |
 | Signing-key compromise | Purpose separation + `revoked`/`compromised_at` metadata + incident runbook. | Pre-revocation forgeries require external STH comparison / incident review. |
 | Compromised Edge or target adapter | **Not solved by checkpointing.** Requires signed approval artifacts, target receipts, and independent readback. | Checkpointing proves recorded evidence remained intact, not that an external target effect occurred. |

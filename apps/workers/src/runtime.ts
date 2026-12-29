@@ -1,10 +1,12 @@
 import { verifyEventChain } from "@handrail/evidence";
 import type { HandrailTelemetry } from "@handrail/observability";
 import type { ControlPlaneStore } from "@handrail/proposal-domain";
+import type { CheckpointOutboxPublisher, CheckpointPublishReport } from "./checkpoint-publisher.js";
 
 export interface WorkersRuntimeOptions {
   store: ControlPlaneStore;
   telemetry?: HandrailTelemetry;
+  checkpointPublisher?: CheckpointOutboxPublisher;
   now?: () => Date;
   sweepIntervalMs?: number;
   evidenceVerifyIntervalMs?: number;
@@ -22,6 +24,7 @@ export interface WorkerTickReport {
   budgetReconciler: { acquired: boolean; expiredReservations: number };
   evidenceVerifier: { acquired: boolean; verifiedAggregates: number; brokenAggregates: string[] };
   retention: { acquired: boolean; rateLimitBucketsDeleted: number };
+  checkpointPublisher?: CheckpointPublishReport;
 }
 
 /**
@@ -32,6 +35,7 @@ export interface WorkerTickReport {
 export class WorkersRuntime {
   private readonly store: ControlPlaneStore;
   private readonly telemetry?: HandrailTelemetry;
+  private readonly checkpointPublisher?: CheckpointOutboxPublisher;
   private readonly now: () => Date;
   private readonly sweepIntervalMs: number;
   private readonly evidenceVerifyIntervalMs: number;
@@ -50,6 +54,7 @@ export class WorkersRuntime {
   constructor(opts: WorkersRuntimeOptions) {
     this.store = opts.store;
     this.telemetry = opts.telemetry;
+    this.checkpointPublisher = opts.checkpointPublisher;
     this.now = opts.now ?? (() => new Date());
     this.sweepIntervalMs = opts.sweepIntervalMs ?? 5_000;
     this.evidenceVerifyIntervalMs = opts.evidenceVerifyIntervalMs ?? 60_000;
@@ -198,16 +203,25 @@ export class WorkersRuntime {
     if (shouldVerifyEvidence) {
       this.lastEvidenceCheckMs = nowMs;
     }
-    const [sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention] = await Promise.all([
-      this.runSweeperOnce(),
-      this.runCoordinatorOnce(),
-      this.runBudgetReconcilerOnce(),
-      shouldVerifyEvidence
-        ? this.runEvidenceVerifierOnce()
-        : Promise.resolve({ acquired: false, verifiedAggregates: 0, brokenAggregates: [] }),
-      this.runRetentionOnce(),
-    ]);
-    return { sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention };
+    const [sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention, checkpointPublisher] =
+      await Promise.all([
+        this.runSweeperOnce(),
+        this.runCoordinatorOnce(),
+        this.runBudgetReconcilerOnce(),
+        shouldVerifyEvidence
+          ? this.runEvidenceVerifierOnce()
+          : Promise.resolve({ acquired: false, verifiedAggregates: 0, brokenAggregates: [] }),
+        this.runRetentionOnce(),
+        this.checkpointPublisher ? this.checkpointPublisher.publishPendingOnce() : Promise.resolve(undefined),
+      ]);
+    return {
+      sweeper,
+      runCoordinator,
+      budgetReconciler,
+      evidenceVerifier,
+      retention,
+      ...(checkpointPublisher ? { checkpointPublisher } : {}),
+    };
   }
 
   start(): void {

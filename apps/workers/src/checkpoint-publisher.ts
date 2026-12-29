@@ -1,0 +1,269 @@
+import {
+  CHECKPOINT_LEAF_PROTOCOL_V1,
+  type CheckpointAnchorResultV1,
+  type CheckpointSubmissionMessageV1,
+} from "@handrail/contracts";
+import { verifyCheckpointLeafOpening, verifyMerkleInclusionProof } from "@handrail/evidence";
+import type { HandrailTelemetry } from "@handrail/observability";
+import type { CoalescedCheckpointBatchItem, ControlPlaneStore } from "@handrail/proposal-domain";
+
+/**
+ * Account A -> Account B cross-account ingestion queue publisher contract (ADR-015, D2.2).
+ *
+ * Strictly transmits opaque leaf commitments (`submissionId`, `leafHash`, `retentionDays`, `submittedAt`)
+ * — NEVER tenant IDs, customer IDs, aggregate IDs, event digests, nonces, or business payloads.
+ */
+export interface CheckpointQueuePublisher {
+  enqueue(message: CheckpointSubmissionMessageV1): Promise<{ messageId: string }>;
+}
+
+/**
+ * Optional read-only Account B status/receipt client used by Account A's publisher
+ * to reconcile confirmed anchor receipts back into tenant-scoped `checkpoint_anchors`.
+ */
+export interface CheckpointReceiptClient {
+  getReceipt(submissionId: string): Promise<CheckpointAnchorResultV1 | null>;
+}
+
+export interface CheckpointOutboxPublisherOptions {
+  store: ControlPlaneStore;
+  queue: CheckpointQueuePublisher;
+  receiptClient?: CheckpointReceiptClient;
+  telemetry?: HandrailTelemetry;
+  now?: () => Date;
+  leaseDurationMs?: number;
+  retryDelayMs?: number;
+  batchLimitPerTenant?: number;
+  /** Optional crash/fault hook for deterministic failure-injection tests (D2.6). */
+  afterQueueEnqueueHook?: (item: CoalescedCheckpointBatchItem, messageId: string) => Promise<void> | void;
+}
+
+export interface CheckpointPublishReport {
+  acquired: boolean;
+  claimedAggregates: number;
+  enqueuedCount: number;
+  dispatchFailedCount: number;
+  anchoredCount: number;
+  degradedUnwitnessedCount: number;
+  reconciledFailedCount: number;
+}
+
+/**
+ * Account A Control Plane Checkpoint Outbox Publisher (ADR-015, D2.2).
+ *
+ * Reads uncommitted/pending rows from `checkpoint_outbox` (which committed atomically
+ * with `audit_events`), batches and coalesces per aggregate to the highest pending
+ * sequence, sends strictly opaque leaf commitments to Account B's durable queue,
+ * and reconciles returned anchor receipts into `checkpoint_anchors` without ever
+ * holding Account B signing keys or S3 archive write permissions.
+ */
+export class CheckpointOutboxPublisher {
+  private readonly store: ControlPlaneStore;
+  private readonly queue: CheckpointQueuePublisher;
+  private readonly receiptClient?: CheckpointReceiptClient;
+  private readonly telemetry?: HandrailTelemetry;
+  private readonly now: () => Date;
+  private readonly leaseDurationMs: number;
+  private readonly retryDelayMs: number;
+  private readonly batchLimitPerTenant: number;
+  private readonly afterQueueEnqueueHook?: (
+    item: CoalescedCheckpointBatchItem,
+    messageId: string
+  ) => Promise<void> | void;
+
+  constructor(opts: CheckpointOutboxPublisherOptions) {
+    this.store = opts.store;
+    this.queue = opts.queue;
+    this.receiptClient = opts.receiptClient;
+    this.telemetry = opts.telemetry;
+    this.now = opts.now ?? (() => new Date());
+    this.leaseDurationMs = opts.leaseDurationMs ?? 30_000;
+    this.retryDelayMs = opts.retryDelayMs ?? 15_000;
+    this.batchLimitPerTenant = opts.batchLimitPerTenant ?? 200;
+    this.afterQueueEnqueueHook = opts.afterQueueEnqueueHook;
+  }
+
+  /**
+   * Claims coalesced pending outbox entries per tenant and enqueues strictly opaque
+   * commitment messages onto Account B's durable queue.
+   */
+  async publishPendingOnce(): Promise<CheckpointPublishReport> {
+    if (!this.store.claimCoalescedCheckpointBatch || !this.store.recordCheckpointDispatchFailure) {
+      return {
+        acquired: false,
+        claimedAggregates: 0,
+        enqueuedCount: 0,
+        dispatchFailedCount: 0,
+        anchoredCount: 0,
+        degradedUnwitnessedCount: 0,
+        reconciledFailedCount: 0,
+      };
+    }
+
+    const lockRes = await this.store.tryRunWithLeaderLock("handrail:worker:checkpoint_publisher", async () => {
+      const tenants = await this.store.listActiveTenantIds();
+      const nowIso = this.now().toISOString();
+      const retryAtIso = new Date(this.now().getTime() + this.retryDelayMs).toISOString();
+
+      let claimedAggregates = 0;
+      let enqueuedCount = 0;
+      let dispatchFailedCount = 0;
+      let anchoredCount = 0;
+      let degradedUnwitnessedCount = 0;
+      let reconciledFailedCount = 0;
+
+      for (const tenantId of tenants) {
+        const batch = await this.store.claimCoalescedCheckpointBatch!({
+          tenantId,
+          nowIso,
+          leaseDurationMs: this.leaseDurationMs,
+          limit: this.batchLimitPerTenant,
+        });
+        claimedAggregates += batch.length;
+
+        for (const item of batch) {
+          const message: CheckpointSubmissionMessageV1 = {
+            protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+            submissionId: item.headOutboxId,
+            leafHash: item.leafHash,
+            retentionDays: item.retentionDays,
+            submittedAt: nowIso,
+          };
+
+          try {
+            const enqueued = await this.queue.enqueue(message);
+            enqueuedCount += 1;
+            this.telemetry?.inc("handrail_checkpoint_outbox_enqueued_total", 1);
+
+            if (this.afterQueueEnqueueHook) {
+              await this.afterQueueEnqueueHook(item, enqueued.messageId);
+            }
+          } catch (err) {
+            dispatchFailedCount += 1;
+            this.telemetry?.inc("handrail_checkpoint_outbox_dispatch_failed_total", 1);
+            await this.store.recordCheckpointDispatchFailure!({
+              tenantId,
+              outboxIds: item.coveredOutboxIds,
+              error: err instanceof Error ? err.message : String(err),
+              nextAttemptAt: retryAtIso,
+              nowIso,
+            });
+            continue;
+          }
+
+          if (this.receiptClient) {
+            const outcome = await this.reconcileItemReceipt(item, nowIso, retryAtIso);
+            if (outcome === "anchored") anchoredCount += 1;
+            else if (outcome === "degraded_unwitnessed") degradedUnwitnessedCount += 1;
+            else if (outcome === "failed") reconciledFailedCount += 1;
+          }
+        }
+      }
+
+      return {
+        claimedAggregates,
+        enqueuedCount,
+        dispatchFailedCount,
+        anchoredCount,
+        degradedUnwitnessedCount,
+        reconciledFailedCount,
+      };
+    });
+
+    return {
+      acquired: lockRes.acquired,
+      claimedAggregates: lockRes.result?.claimedAggregates ?? 0,
+      enqueuedCount: lockRes.result?.enqueuedCount ?? 0,
+      dispatchFailedCount: lockRes.result?.dispatchFailedCount ?? 0,
+      anchoredCount: lockRes.result?.anchoredCount ?? 0,
+      degradedUnwitnessedCount: lockRes.result?.degradedUnwitnessedCount ?? 0,
+      reconciledFailedCount: lockRes.result?.reconciledFailedCount ?? 0,
+    };
+  }
+
+  /**
+   * Reconciles a specific batch item against Account B's receipt client (or a directly supplied receipt)
+   * with cryptographic verification of leaf opening + Merkle inclusion proof before recording `ANCHORED`.
+   */
+  async reconcileItemReceipt(
+    item: CoalescedCheckpointBatchItem,
+    nowIso: string = this.now().toISOString(),
+    retryAtIso: string = new Date(this.now().getTime() + this.retryDelayMs).toISOString(),
+    directReceipt?: CheckpointAnchorResultV1 | null
+  ): Promise<"pending" | "anchored" | "degraded_unwitnessed" | "failed"> {
+    if (!this.store.recordCheckpointAnchorResult) {
+      return "pending";
+    }
+    const receipt = directReceipt !== undefined ? directReceipt : await this.receiptClient?.getReceipt(item.headOutboxId);
+    if (!receipt) {
+      return "pending";
+    }
+    if (receipt.submissionId !== item.headOutboxId || receipt.leafHash !== item.leafHash) {
+      await this.store.recordCheckpointDispatchFailure?.({
+        tenantId: item.tenantId,
+        outboxIds: item.coveredOutboxIds,
+        error: `Account B receipt mismatch for submission ${item.headOutboxId}`,
+        nextAttemptAt: retryAtIso,
+        nowIso,
+      });
+      return "failed";
+    }
+
+    // Defense-in-depth: Account A independently verifies leaf opening and Merkle inclusion
+    // before ever accepting an ANCHORED claim from Account B.
+    let validatedReceipt = receipt;
+    if (receipt.anchored) {
+      const openingCheck = verifyCheckpointLeafOpening(item.opening, receipt.leafHash);
+      const inclusionCheck = receipt.inclusionProof
+        ? verifyMerkleInclusionProof(receipt.inclusionProof)
+        : { ok: false, reason: "Missing inclusionProof on ANCHORED receipt" };
+      const inclusionMatchesHead =
+        receipt.inclusionProof &&
+        receipt.signedTreeHead &&
+        receipt.inclusionProof.leafHash === item.leafHash &&
+        receipt.inclusionProof.rootHash === receipt.signedTreeHead.rootHash &&
+        receipt.inclusionProof.treeSize === receipt.signedTreeHead.treeSize;
+
+      if (
+        !openingCheck.ok ||
+        !inclusionCheck.ok ||
+        !inclusionMatchesHead ||
+        !receipt.archiveRecord ||
+        !receipt.witnessReceipt
+      ) {
+        validatedReceipt = {
+          ...receipt,
+          state: "FORK_DETECTED",
+          anchored: false,
+          failureReason:
+            openingCheck.reason ??
+            inclusionCheck.reason ??
+            "Receipt failed Account A inclusion/archive/witness completeness check",
+        };
+      }
+    }
+
+    const saved = await this.store.recordCheckpointAnchorResult({
+      tenantId: item.tenantId,
+      headOutboxId: item.headOutboxId,
+      coveredOutboxIds: item.coveredOutboxIds,
+      coveredFromSequence: item.coveredFromSequence,
+      coveredToSequence: item.coveredToSequence,
+      opening: item.opening,
+      result: validatedReceipt,
+      nowIso,
+      retryAtIso,
+    });
+
+    if (saved.anchored) {
+      this.telemetry?.inc("handrail_checkpoint_anchored_total", 1);
+      return "anchored";
+    }
+    if (saved.state === "WITNESS_PENDING") {
+      this.telemetry?.inc("handrail_checkpoint_degraded_unwitnessed_total", 1);
+      return "degraded_unwitnessed";
+    }
+    this.telemetry?.inc("handrail_checkpoint_reconcile_failed_total", 1);
+    return "failed";
+  }
+}

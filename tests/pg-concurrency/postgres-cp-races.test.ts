@@ -108,6 +108,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig009);
     const mig010 = readFileSync(resolve(ROOT, "db/migrations/010_evidence_v2_and_key_lifecycle.sql"), "utf8");
     await adminPool.query(mig010);
+    const mig011 = readFileSync(resolve(ROOT, "db/migrations/011_checkpoint_outbox_and_anchors.sql"), "utf8");
+    await adminPool.query(mig011);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1453,6 +1455,64 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       adminPool.query(
         `UPDATE public.signing_keys SET status = 'active' WHERE kid = $1`,
         [cpKid]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("24. PR-D2 checkpoint_outbox atomic commit, FORCE RLS cross-tenant isolation, and anchored DB invariant", async () => {
+    const aggId = randomUUID();
+    const nowIso = "2026-12-28T18:20:00.000Z";
+
+    await store.appendAuditEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.created",
+      actor_id: "pg-d2-agent",
+      actor_role: "agent",
+      payload: { mode: "shadow", tier: "priority" },
+      occurred_at: nowIso,
+    });
+
+    // Atomic outbox entry exists for Tenant A
+    const tenantAOutbox = (await store.listPendingCheckpointOutbox!(tenantA, nowIso)).filter(
+      (r) => r.aggregate_id === aggId
+    );
+    expect(tenantAOutbox).toHaveLength(1);
+    expect(tenantAOutbox[0].commitment_nonce).toMatch(/^[0-9a-f]{64}$/);
+    expect(tenantAOutbox[0].leaf_hash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Tenant B MUST NOT see Tenant A's checkpoint_outbox under FORCE RLS
+    const tenantBOutbox = await store.listPendingCheckpointOutbox!(tenantB, nowIso);
+    expect(tenantBOutbox.some((r) => r.aggregate_id === aggId)).toBe(false);
+
+    // Direct runtime query under Tenant B app.tenant_id returns 0 rows
+    const rlsClient = await runtimePool.connect();
+    try {
+      await rlsClient.query("BEGIN");
+      await rlsClient.query("SELECT set_config('app.tenant_id', $1, true)", [tenantB]);
+      const leaked = await rlsClient.query(`SELECT id FROM public.checkpoint_outbox WHERE aggregate_id = $1`, [aggId]);
+      expect(leaked.rowCount).toBe(0);
+      await rlsClient.query("COMMIT");
+    } finally {
+      rlsClient.release();
+    }
+
+    // DB CHECK constraint checkpoint_anchors_anchored_invariant MUST reject anchored=true without witness_receipt_json
+    await expect(
+      adminPool.query(
+        `INSERT INTO public.checkpoint_anchors (
+          id, tenant_id, aggregate_id, covered_from_sequence, covered_to_sequence,
+          checkpoint_id, batch_id, log_id, leaf_index, leaf_hash, tree_size, root_hash,
+          state, anchored, leaf_opening_json, sth_json, inclusion_proof_json,
+          archive_record_json, witness_receipt_json, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, 1, 1,
+          $4, $5, 'handrail-log-pg', 0, $6, 1, $6,
+          'ANCHORED', true, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+          '{}'::jsonb, NULL, $7, $7
+        )`,
+        [randomUUID(), tenantA, aggId, tenantAOutbox[0].id, randomUUID(), tenantAOutbox[0].leaf_hash, nowIso]
       )
     ).rejects.toMatchObject({ code: "23514" });
   });

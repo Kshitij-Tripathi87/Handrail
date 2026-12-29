@@ -5,12 +5,23 @@ import { createHmac, generateKeyPairSync, randomBytes, sign as cryptoSign } from
 import {
   canonicalizeJsonOffline,
   computeAuditEventDigestV2Offline,
+  computeCheckpointLeafHashOffline,
   sha256Offline,
+  verifyCheckpointLeafOpeningOffline,
+  verifyMerkleConsistencyProofOffline,
+  verifyMerkleInclusionProofOffline,
   verifyOfflineBundle,
   verifySignedEnvelopeWithKeyHistory,
   verifySignedProbeReceipt,
+  verifySignedTreeHeadOffline,
+  verifyWitnessReceiptOffline,
   type ExportedAuditEvent,
-} from "../src/verifier.js";
+  type OfflineCheckpointLeafOpeningV1,
+  type OfflineMerkleConsistencyProofV1,
+  type OfflineMerkleInclusionProofV1,
+  type OfflineSignedTreeHeadV1,
+  type OfflineWitnessReceiptV1,
+} from "../src/index.js";
 
 function makeChain(aggId: string, count: number): ExportedAuditEvent[] {
   const events: ExportedAuditEvent[] = [];
@@ -295,5 +306,100 @@ describe("@handrail/verify offline verifier (ADR-012)", () => {
     expect(verified.ok).toBe(true);
     expect(verified.aggregates[0].v2_events).toBe(1);
     expect(verified.aggregates[0].last_digest).toBe(vectors.v2_edge_case_event.digest);
+  });
+
+  it("verifies RFC 9162 inclusion/consistency proofs, privacy leaf openings, Ed25519 STHs, and Witness receipts offline using public keys only", () => {
+    const merkleVec = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../fixtures/merkle-rfc9162-vectors.json"), "utf8")
+    ) as {
+      inclusion_proofs: OfflineMerkleInclusionProofV1[];
+      consistency_proofs: OfflineMerkleConsistencyProofV1[];
+      privacy_leaf_commitment: { opening: OfflineCheckpointLeafOpeningV1; leaf_hash: string };
+    };
+
+    for (const p of merkleVec.inclusion_proofs) {
+      expect(verifyMerkleInclusionProofOffline(p)).toEqual({ ok: true });
+    }
+    for (const p of merkleVec.consistency_proofs) {
+      expect(verifyMerkleConsistencyProofOffline(p)).toEqual({ ok: true });
+    }
+    expect(computeCheckpointLeafHashOffline(merkleVec.privacy_leaf_commitment.opening)).toBe(
+      merkleVec.privacy_leaf_commitment.leaf_hash
+    );
+    expect(
+      verifyCheckpointLeafOpeningOffline(
+        merkleVec.privacy_leaf_commitment.opening,
+        merkleVec.privacy_leaf_commitment.leaf_hash
+      )
+    ).toEqual({ ok: true });
+
+    const cpKey = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const witnessKey = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    const unsignedSth = {
+      protocolVersion: "handrail.signed-tree-head.v1" as const,
+      logId: "handrail-log-v1",
+      treeSize: 8,
+      rootHash: merkleVec.inclusion_proofs[merkleVec.inclusion_proofs.length - 1].rootHash,
+      issuedAt: "2026-12-28T18:00:00.000Z",
+      keyId: "evcp-k1",
+      signatureAlgorithm: "ED25519_SHA_512" as const,
+    };
+    const sthMsg = Buffer.from(`handrail.signed-tree-head.v1\n${canonicalizeJsonOffline(unsignedSth)}`, "utf8");
+    const sth: OfflineSignedTreeHeadV1 = {
+      ...unsignedSth,
+      signature: cryptoSign(null, sthMsg, cpKey.privateKey).toString("base64"),
+    };
+
+    // Valid evidence_checkpoint key verifies
+    expect(
+      verifySignedTreeHeadOffline(sth, [
+        { kid: "evcp-k1", public_key_pem: cpKey.publicKey, purpose: "evidence_checkpoint", status: "active" },
+      ])
+    ).toEqual({ ok: true });
+
+    // Approval key CANNOT verify a checkpoint STH
+    expect(
+      verifySignedTreeHeadOffline(sth, [
+        { kid: "evcp-k1", public_key_pem: cpKey.publicKey, purpose: "approval", status: "active" },
+      ]).ok
+    ).toBe(false);
+
+    // Witness receipt verified offline with public key only
+    const unsignedWitness = {
+      protocolVersion: "handrail.witness-receipt.v1" as const,
+      witnessId: "witness-ext-1",
+      trustDomain: "independent_external" as const,
+      logId: "handrail-log-v1",
+      treeSize: 8,
+      rootHash: unsignedSth.rootHash,
+      previousTreeSize: 5,
+      previousRootHash: merkleVec.consistency_proofs[5].firstRootHash,
+      consistencyVerified: true as const,
+      witnessedAt: "2026-12-28T18:00:02.000Z",
+      keyId: "wit-k1",
+      signatureAlgorithm: "ED25519_SHA_512" as const,
+    };
+    const witnessMsg = Buffer.from(`handrail.witness-receipt.v1\n${canonicalizeJsonOffline(unsignedWitness)}`, "utf8");
+    const receipt: OfflineWitnessReceiptV1 = {
+      ...unsignedWitness,
+      signature: cryptoSign(null, witnessMsg, witnessKey.privateKey).toString("base64"),
+    };
+    expect(
+      verifyWitnessReceiptOffline(receipt, [
+        { kid: "wit-k1", public_key_pem: witnessKey.publicKey, status: "active" },
+      ])
+    ).toEqual({ ok: true });
+    expect(
+      verifyWitnessReceiptOffline({ ...receipt, treeSize: 9 }, [
+        { kid: "wit-k1", public_key_pem: witnessKey.publicKey, status: "active" },
+      ]).ok
+    ).toBe(false);
   });
 });

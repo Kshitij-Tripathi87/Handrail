@@ -4,22 +4,34 @@ import {
   assertCanonicalAuditValue,
   assertValidOrganizationTransition,
   canonicalizeJson,
+  CHECKPOINT_LEAF_PROTOCOL_V1,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   HumanRbacRole,
+  MIN_CONTRACTUAL_RETENTION_DAYS,
   normalizeAuditTimestamp,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
   type AuditEventHashVersion,
+  type CheckpointAnchorResultV1,
+  type CheckpointArchiveRecordV1,
+  type CheckpointLeafOpeningV1,
+  type CheckpointLifecycleState,
+  type CheckpointOutboxStatus,
   type EdgeTaskType,
   type InvitationStatus,
   type MembershipStatus,
+  type MerkleConsistencyProofV1,
+  type MerkleInclusionProofV1,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SignedTreeHeadV1,
   type SigningKeyPurpose,
+  type WitnessReceiptV1,
 } from "@handrail/contracts";
+import { createCheckpointLeafCommitment } from "@handrail/evidence";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
@@ -40,6 +52,9 @@ import {
   type BillingPlanRow,
   type BillingWebhookApplyInput,
   type ChangeProposalRow,
+  type CheckpointAnchorRow,
+  type CheckpointOutboxRow,
+  type CoalescedCheckpointBatchItem,
   type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
@@ -201,6 +216,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasEdgeCredentialsSchema: boolean;
   private readonly hasNotificationsSchema: boolean;
   private readonly hasEvidenceV2Schema: boolean;
+  private readonly hasCheckpointOutboxSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -223,6 +239,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasNotificationsSchema = hasTable("notification_envelopes");
     this.hasEvidenceV2Schema =
       hasColumn("audit_events", "hash_version") && hasColumn("signing_keys", "purpose");
+    this.hasCheckpointOutboxSchema = hasTable("checkpoint_outbox") && hasTable("checkpoint_anchors");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -309,6 +326,39 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             `UPDATE evidence_heads SET last_sequence = ?, last_digest = ?, last_hash_version = 'v2', updated_at = ? WHERE tenant_id = ? AND aggregate_id = ?`
           )
           .run(seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id);
+      }
+
+      if (this.hasCheckpointOutboxSchema) {
+        const checkpointId = randomUUID();
+        const { opening, leafHash } = createCheckpointLeafCommitment({
+          tenantId: ev.tenant_id,
+          aggregateId: ev.aggregate_id,
+          sequence: seq,
+          eventDigest: digest,
+          hashVersion: "v2",
+          checkpointId,
+        });
+        this.db
+          .prepare(
+            `INSERT INTO checkpoint_outbox (
+              id, tenant_id, aggregate_id, sequence, event_id, event_digest, hash_version,
+              commitment_nonce, leaf_hash, status, coalesced_into_id, attempts,
+              next_attempt_at, last_error, created_at, updated_at, dispatched_at, acknowledged_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'v2', ?, ?, 'PENDING', NULL, 0, ?, NULL, ?, ?, NULL, NULL)`
+          )
+          .run(
+            checkpointId,
+            ev.tenant_id,
+            ev.aggregate_id,
+            seq,
+            ev.id,
+            digest,
+            opening.nonce,
+            leafHash,
+            occurredAt,
+            occurredAt,
+            occurredAt
+          );
       }
       return;
     }
@@ -5166,5 +5216,378 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .get(params.tenantId) as Record<string, unknown>;
       return this.mapSubscriptionRow(updated);
     });
+  }
+
+  private mapCheckpointOutboxRow(r: Record<string, unknown>): CheckpointOutboxRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      sequence: Number(r.sequence),
+      event_id: String(r.event_id),
+      event_digest: String(r.event_digest),
+      hash_version: String(r.hash_version) as AuditEventHashVersion,
+      commitment_nonce: String(r.commitment_nonce),
+      leaf_hash: String(r.leaf_hash),
+      status: String(r.status) as CheckpointOutboxStatus,
+      coalesced_into_id: r.coalesced_into_id ? String(r.coalesced_into_id) : null,
+      attempts: Number(r.attempts),
+      next_attempt_at: String(r.next_attempt_at),
+      last_error: r.last_error ? String(r.last_error) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      dispatched_at: r.dispatched_at ? String(r.dispatched_at) : null,
+      acknowledged_at: r.acknowledged_at ? String(r.acknowledged_at) : null,
+    };
+  }
+
+  private mapCheckpointAnchorRow(r: Record<string, unknown>): CheckpointAnchorRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      covered_from_sequence: Number(r.covered_from_sequence),
+      covered_to_sequence: Number(r.covered_to_sequence),
+      checkpoint_id: String(r.checkpoint_id),
+      batch_id: String(r.batch_id),
+      log_id: String(r.log_id),
+      leaf_index: Number(r.leaf_index),
+      leaf_hash: String(r.leaf_hash),
+      tree_size: Number(r.tree_size),
+      root_hash: String(r.root_hash),
+      state: String(r.state) as CheckpointLifecycleState,
+      anchored: Number(r.anchored) === 1,
+      leaf_opening: JSON.parse(String(r.leaf_opening_json)) as CheckpointLeafOpeningV1,
+      signed_tree_head: r.sth_json ? (JSON.parse(String(r.sth_json)) as SignedTreeHeadV1) : null,
+      inclusion_proof: r.inclusion_proof_json
+        ? (JSON.parse(String(r.inclusion_proof_json)) as MerkleInclusionProofV1)
+        : null,
+      consistency_proof: r.consistency_proof_json
+        ? (JSON.parse(String(r.consistency_proof_json)) as MerkleConsistencyProofV1)
+        : null,
+      archive_record: r.archive_record_json
+        ? (JSON.parse(String(r.archive_record_json)) as CheckpointArchiveRecordV1)
+        : null,
+      witness_receipt: r.witness_receipt_json
+        ? (JSON.parse(String(r.witness_receipt_json)) as WitnessReceiptV1)
+        : null,
+      failure_reason: r.failure_reason ? String(r.failure_reason) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      anchored_at: r.anchored_at ? String(r.anchored_at) : null,
+    };
+  }
+
+  async listPendingCheckpointOutbox(
+    tenantId: string,
+    nowIso: string,
+    limit = 200
+  ): Promise<CheckpointOutboxRow[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = ?
+           AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+           AND next_attempt_at <= ?
+         ORDER BY aggregate_id ASC, sequence ASC
+         LIMIT ?`
+      )
+      .all(tenantId, nowIso, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointOutboxRow(r));
+  }
+
+  async getCheckpointOutboxById(
+    tenantId: string,
+    checkpointId: string
+  ): Promise<CheckpointOutboxRow | null> {
+    if (!this.hasCheckpointOutboxSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM checkpoint_outbox WHERE tenant_id = ? AND id = ?`)
+      .get(tenantId, checkpointId) as Record<string, unknown> | undefined;
+    return row ? this.mapCheckpointOutboxRow(row) : null;
+  }
+
+  async claimCoalescedCheckpointBatch(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseDurationMs: number;
+    limit?: number;
+  }): Promise<CoalescedCheckpointBatchItem[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    return this.runInTx(() => {
+      const limit = params.limit ?? 200;
+      const rows = (
+        this.db
+          .prepare(
+            `SELECT * FROM checkpoint_outbox
+             WHERE tenant_id = ?
+               AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+               AND next_attempt_at <= ?
+             ORDER BY aggregate_id ASC, sequence ASC
+             LIMIT ?`
+          )
+          .all(params.tenantId, params.nowIso, limit) as Array<Record<string, unknown>>
+      ).map((r) => this.mapCheckpointOutboxRow(r));
+
+      if (rows.length === 0) return [];
+
+      let retentionDays: number = MIN_CONTRACTUAL_RETENTION_DAYS;
+      if (this.hasDurableBillingSchema) {
+        const planRow = this.db
+          .prepare(
+            `SELECT bp.evidence_retention_days
+             FROM tenant_subscriptions ts
+             JOIN billing_plans bp ON bp.plan_code = ts.plan_code AND bp.plan_version = ts.plan_version
+             WHERE ts.tenant_id = ?`
+          )
+          .get(params.tenantId) as { evidence_retention_days?: number } | undefined;
+        if (planRow?.evidence_retention_days) {
+          retentionDays = Math.max(Number(planRow.evidence_retention_days), MIN_CONTRACTUAL_RETENTION_DAYS);
+        }
+      }
+
+      const byAggregate = new Map<string, CheckpointOutboxRow[]>();
+      for (const row of rows) {
+        const list = byAggregate.get(row.aggregate_id) ?? [];
+        list.push(row);
+        byAggregate.set(row.aggregate_id, list);
+      }
+
+      const leaseUntil = new Date(Date.parse(params.nowIso) + params.leaseDurationMs).toISOString();
+      const items: CoalescedCheckpointBatchItem[] = [];
+
+      for (const [aggregateId, group] of byAggregate.entries()) {
+        group.sort((a, b) => a.sequence - b.sequence);
+        const head = group[group.length - 1];
+        const coveredOutboxIds = group.map((g) => g.id);
+        for (const row of group) {
+          this.db
+            .prepare(
+              `UPDATE checkpoint_outbox
+               SET status = 'DISPATCHED',
+                   coalesced_into_id = ?,
+                   attempts = attempts + 1,
+                   next_attempt_at = ?,
+                   dispatched_at = ?,
+                   updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(head.id, leaseUntil, params.nowIso, params.nowIso, params.tenantId, row.id);
+        }
+        items.push({
+          tenantId: params.tenantId,
+          aggregateId,
+          headOutboxId: head.id,
+          coveredOutboxIds,
+          coveredFromSequence: group[0].sequence,
+          coveredToSequence: head.sequence,
+          leafHash: head.leaf_hash,
+          retentionDays,
+          opening: {
+            protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+            tenantId: head.tenant_id,
+            aggregateId: head.aggregate_id,
+            sequence: head.sequence,
+            eventDigest: head.event_digest,
+            hashVersion: head.hash_version,
+            checkpointId: head.id,
+            nonce: head.commitment_nonce,
+          },
+        });
+      }
+
+      return items;
+    });
+  }
+
+  async recordCheckpointDispatchFailure(params: {
+    tenantId: string;
+    outboxIds: string[];
+    error: string;
+    nextAttemptAt: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasCheckpointOutboxSchema || params.outboxIds.length === 0) return;
+    this.runInTx(() => {
+      for (const id of params.outboxIds) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_outbox
+             SET status = CASE WHEN status = 'ACKNOWLEDGED' THEN 'ACKNOWLEDGED' ELSE 'PENDING' END,
+                 last_error = ?,
+                 next_attempt_at = ?,
+                 updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.error, params.nextAttemptAt, params.nowIso, params.tenantId, id);
+      }
+    });
+  }
+
+  async recordCheckpointAnchorResult(params: {
+    tenantId: string;
+    headOutboxId: string;
+    coveredOutboxIds: string[];
+    coveredFromSequence: number;
+    coveredToSequence: number;
+    opening: CheckpointLeafOpeningV1;
+    result: CheckpointAnchorResultV1;
+    nowIso: string;
+    retryAtIso?: string;
+  }): Promise<CheckpointAnchorRow> {
+    if (!this.hasCheckpointOutboxSchema) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Checkpoint outbox tables require migration 009_checkpoint_outbox_and_anchors.sql",
+        500
+      );
+    }
+    return this.runInTx(() => {
+      const r = params.result;
+      const fullyAnchored =
+        r.state === "ANCHORED" &&
+        r.anchored === true &&
+        r.signedTreeHead !== null &&
+        r.inclusionProof !== null &&
+        r.archiveRecord !== null &&
+        r.witnessReceipt !== null;
+
+      const existing = this.db
+        .prepare(`SELECT id, created_at FROM checkpoint_anchors WHERE tenant_id = ? AND checkpoint_id = ?`)
+        .get(params.tenantId, params.headOutboxId) as { id: string; created_at: string } | undefined;
+      const anchorId = existing?.id ?? randomUUID();
+      const createdAt = existing?.created_at ?? params.nowIso;
+      const anchoredAt = fullyAnchored ? params.nowIso : null;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_anchors
+             SET batch_id = ?, log_id = ?, leaf_index = ?, leaf_hash = ?, tree_size = ?, root_hash = ?,
+                 state = ?, anchored = ?, leaf_opening_json = ?, sth_json = ?, inclusion_proof_json = ?,
+                 consistency_proof_json = ?, archive_record_json = ?, witness_receipt_json = ?,
+                 failure_reason = ?, updated_at = ?, anchored_at = COALESCE(anchored_at, ?)
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(
+            r.batchId,
+            r.logId,
+            r.leafIndex,
+            r.leafHash,
+            r.treeSize,
+            r.rootHash,
+            r.state,
+            fullyAnchored ? 1 : 0,
+            canonicalizeJson(params.opening),
+            r.signedTreeHead ? canonicalizeJson(r.signedTreeHead) : null,
+            r.inclusionProof ? canonicalizeJson(r.inclusionProof) : null,
+            r.consistencyProof ? canonicalizeJson(r.consistencyProof) : null,
+            r.archiveRecord ? canonicalizeJson(r.archiveRecord) : null,
+            r.witnessReceipt ? canonicalizeJson(r.witnessReceipt) : null,
+            r.failureReason,
+            params.nowIso,
+            anchoredAt,
+            params.tenantId,
+            anchorId
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO checkpoint_anchors (
+              id, tenant_id, aggregate_id, covered_from_sequence, covered_to_sequence,
+              checkpoint_id, batch_id, log_id, leaf_index, leaf_hash, tree_size, root_hash,
+              state, anchored, leaf_opening_json, sth_json, inclusion_proof_json,
+              consistency_proof_json, archive_record_json, witness_receipt_json,
+              failure_reason, created_at, updated_at, anchored_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            anchorId,
+            params.tenantId,
+            params.opening.aggregateId,
+            params.coveredFromSequence,
+            params.coveredToSequence,
+            params.headOutboxId,
+            r.batchId,
+            r.logId,
+            r.leafIndex,
+            r.leafHash,
+            r.treeSize,
+            r.rootHash,
+            r.state,
+            fullyAnchored ? 1 : 0,
+            canonicalizeJson(params.opening),
+            r.signedTreeHead ? canonicalizeJson(r.signedTreeHead) : null,
+            r.inclusionProof ? canonicalizeJson(r.inclusionProof) : null,
+            r.consistencyProof ? canonicalizeJson(r.consistencyProof) : null,
+            r.archiveRecord ? canonicalizeJson(r.archiveRecord) : null,
+            r.witnessReceipt ? canonicalizeJson(r.witnessReceipt) : null,
+            r.failureReason,
+            createdAt,
+            params.nowIso,
+            anchoredAt
+          );
+      }
+
+      const nextStatus: CheckpointOutboxStatus = fullyAnchored
+        ? "ACKNOWLEDGED"
+        : r.state === "WITNESS_PENDING"
+          ? "DEGRADED_UNWITNESSED"
+          : r.state === "FORK_DETECTED"
+            ? "FAILED"
+            : "PENDING";
+      const nextAttemptAt = params.retryAtIso ?? params.nowIso;
+
+      for (const outboxId of params.coveredOutboxIds) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_outbox
+             SET status = ?,
+                 coalesced_into_id = ?,
+                 last_error = ?,
+                 next_attempt_at = ?,
+                 updated_at = ?,
+                 acknowledged_at = CASE WHEN ? = 'ACKNOWLEDGED' THEN COALESCE(acknowledged_at, ?) ELSE acknowledged_at END
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(
+            nextStatus,
+            params.headOutboxId,
+            fullyAnchored ? null : r.failureReason,
+            nextAttemptAt,
+            params.nowIso,
+            nextStatus,
+            params.nowIso,
+            params.tenantId,
+            outboxId
+          );
+      }
+
+      const saved = this.db
+        .prepare(`SELECT * FROM checkpoint_anchors WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, anchorId) as Record<string, unknown>;
+      return this.mapCheckpointAnchorRow(saved);
+    });
+  }
+
+  async listCheckpointAnchors(tenantId: string, aggregateId?: string): Promise<CheckpointAnchorRow[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    const rows = aggregateId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = ? AND aggregate_id = ?
+             ORDER BY covered_to_sequence DESC`
+          )
+          .all(tenantId, aggregateId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = ?
+             ORDER BY updated_at DESC`
+          )
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapCheckpointAnchorRow(r));
   }
 }

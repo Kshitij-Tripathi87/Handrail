@@ -17,7 +17,7 @@
 | PR #25 — authentication and sign-in | Open, unmerged; head `6cabb774b5efab5993d39d35ca992eec160177e0e0b1bdda80b4643cb04daa6e`; base PR #24 branch. | CI run #258, run ID `52326784773`: **14/14 jobs successful** on this exact head. Its branch compare against PR #24 is diverged (23 commits ahead, 1 behind); the stack still needs an explicit conflict/mergeability reconciliation before integration. [PR #25](https://github.com/Kshitij-Tripathi87/Handrail/pull/25). |
 | PR #26 — Overview data truthfulness | Open, draft, unmerged; head `c0658910147d5fc228d71e8aae50ab450b3832ae04bfc270fd25388e289d1359`; base `main`. | CI run #257, run ID `52325884194`: **14/14 jobs successful** on this exact head. [PR #26](https://github.com/Kshitij-Tripathi87/Handrail/pull/26). |
 | PR #27 — OpenAPI, ADR-014, release index, and UX cleanup | Open, draft, unmerged; head `3c2d66b4fd26ae018a15ed8f97d2566d3150b7bc7d4a15f578aa6b69b057f9fe`; base PR #24 branch. | CI run #259, run ID `52328728068`: **14/14 jobs successful** on this exact head (including the 5-minute load benchmark). [PR #27](https://github.com/Kshitij-Tripathi87/Handrail/pull/27). |
-| Local `DPRC-1` integrated candidate (`feat/dprc-1-integrated-candidate`) | Local-only worktree combining `main` (`1f83128`) + PRs #24–#27 + Track 1 hardened evidence-v2 protocol (`ADR-015`, PG16 `010_` / SQLite `008_`, corrupt-chain fail-closed exports, `GET /v1/evidence/keys`, 90-day `shadow_pilot_v1` retention, fail-closed `HANDRAIL_REQUIRE_PG_READONLY=1`). No remote branch pushed. | **Local verification only; not yet CI-qualified on GitHub.** Track 2–5 (D2–D5) and live AWS staging remain outstanding before DPRC-1 qualification. |
+| Local `DPRC-1` integrated candidate (`feat/dprc-1-integrated-candidate`) | Local-only worktree combining `main` (`1f83128`) + PRs #24–#27 + Track 1 hardened evidence-v2 (`cb9dd65`) + Track 2 independent checkpoint anchoring (`ADR-015`, RFC 9162 Merkle engine, 256-bit privacy leaf commitments, PG16 `011_` / SQLite `009_` transactional outbox, Account B `apps/checkpoint-service`, AWS KMS `ED25519_SHA_512` `RAW`, version-pinned S3 Object Lock `COMPLIANCE`, SQS FIFO, Witness interface + SQLite durable Witness, operational runbooks). No remote branch pushed. | **Local verification only; not yet CI-qualified on GitHub or qualified on real AWS Account A / Account B staging.** Tracks 3–5 (D3 customer bundle v2 & verifier CLI upgrade, D4 5-truths console UI, D5 live AWS staging), `developer` role, and G6 partner acceptance remain outstanding before DPRC-1 qualification. |
 
 ## 2. CI qualification evidence
 
@@ -83,15 +83,14 @@ The existence of checkout and reconciliation routes is not evidence that those d
 
 ### Evidence integrity and independent verification
 
-The current portable browser bundle contains proposal/approval data, execution receipts, verification attempts, audit events, and a SHA-256 manifest. The event chain can be checked offline. The browser report explicitly states that no checkpoint was supplied and that events remain unanchored.
+Track 1 (`handrail.audit-event.v2`, key lifecycle, corrupt-chain fail-closed exports, `GET /v1/evidence/keys`) and Track 2 (RFC 9162 Merkle engine, privacy-preserving leaf commitments, transactional outbox `011_`/`009_`, Account B `apps/checkpoint-service`, AWS KMS Ed25519 `RAW` adapter, version-pinned S3 Object Lock `COMPLIANCE` adapter, SQS FIFO adapter, Witness interface + SQLite durable Witness, and runbooks under `docs/runbooks/`) are implemented and verified locally with deterministic test doubles.
 
-Still deferred:
-- Independent external checkpoint anchoring with separately controlled key custody and immutable/WORM retention.
-- Server-side signed evidence exports.
-- Checkpoint inclusion, retrieval, and verification in the portable bundle/offline verification workflow.
-- Operational key rotation, recovery, access-control, and retention procedures for the checkpoint service.
+Still deferred before independent anchoring can be claimed in production:
+- **D3:** Server-side signed `EvidenceBundleV2` export API embedding leaf opening, STH, inclusion/consistency proofs, archive record, witness receipt, and public key history; upgrading `@handrail/verify` CLI to verify full anchored bundles offline using public keys only.
+- **D4:** Operator console 5-truths evidence UI (execution receipt, target readback, audit chain, external checkpoint anchor, witness freshness/consistency) with honest degraded/unwitnessed states.
+- **D5:** Real two-account AWS `ap-south-1` staging qualification proving live KMS `ED25519_SHA_512` offline verification, live S3 Object Lock `COMPLIANCE` version-specific deletion denial, CloudTrail data events, IaC, and an independently administered Witness trust domain.
 
-A SHA-256 manifest or locally controlled hash chain alone does not prove that a privileged database operator could not rewrite or truncate the unanchored tail.
+A local test-double pass does not establish live AWS KMS/S3/Witness security boundary enforcement.
 
 ### Authentication and branch integration
 

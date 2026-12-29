@@ -4,23 +4,35 @@ import {
   assertCanonicalAuditValue,
   assertValidOrganizationTransition,
   canonicalizeJson,
+  CHECKPOINT_LEAF_PROTOCOL_V1,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   HumanRbacRole,
+  MIN_CONTRACTUAL_RETENTION_DAYS,
   normalizeAuditTimestamp,
   RbacRole,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
   type AuditEventHashVersion,
+  type CheckpointAnchorResultV1,
+  type CheckpointArchiveRecordV1,
+  type CheckpointLeafOpeningV1,
+  type CheckpointLifecycleState,
+  type CheckpointOutboxStatus,
   type EdgeTaskType,
   type InvitationStatus,
   type MembershipStatus,
+  type MerkleConsistencyProofV1,
+  type MerkleInclusionProofV1,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SignedTreeHeadV1,
   type SigningKeyPurpose,
+  type WitnessReceiptV1,
 } from "@handrail/contracts";
+import { createCheckpointLeafCommitment } from "@handrail/evidence";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
@@ -41,6 +53,9 @@ import {
   type BillingPlanRow,
   type BillingWebhookApplyInput,
   type ChangeProposalRow,
+  type CheckpointAnchorRow,
+  type CheckpointOutboxRow,
+  type CoalescedCheckpointBatchItem,
   type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
@@ -176,6 +191,7 @@ function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private evidenceV2SchemaPromise: Promise<boolean> | null = null;
+  private checkpointOutboxSchemaPromise: Promise<boolean> | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -196,6 +212,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.evidenceV2SchemaPromise;
+  }
+
+  private hasCheckpointOutboxSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.checkpointOutboxSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.checkpointOutboxSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name IN ('checkpoint_outbox', 'checkpoint_anchors')`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 2)
+        .catch(() => false);
+    }
+    return this.checkpointOutboxSchemaPromise;
   }
 
   /**
@@ -287,6 +319,36 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          WHERE tenant_id = $4 AND aggregate_id = $5`,
         [seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id]
       );
+
+      if (await this.hasCheckpointOutboxSchema(client)) {
+        const checkpointId = randomUUID();
+        const { opening, leafHash } = createCheckpointLeafCommitment({
+          tenantId: ev.tenant_id,
+          aggregateId: ev.aggregate_id,
+          sequence: seq,
+          eventDigest: digest,
+          hashVersion: "v2",
+          checkpointId,
+        });
+        await client.query(
+          `INSERT INTO checkpoint_outbox (
+            id, tenant_id, aggregate_id, sequence, event_id, event_digest, hash_version,
+            commitment_nonce, leaf_hash, status, coalesced_into_id, attempts,
+            next_attempt_at, last_error, created_at, updated_at, dispatched_at, acknowledged_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,'v2',$7,$8,'PENDING',NULL,0,$9,NULL,$9,$9,NULL,NULL)`,
+          [
+            checkpointId,
+            ev.tenant_id,
+            ev.aggregate_id,
+            seq,
+            ev.id,
+            digest,
+            opening.nonce,
+            leafHash,
+            occurredAt,
+          ]
+        );
+      }
       return;
     }
 
@@ -4958,6 +5020,347 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         occurred_at: params.nowIso,
       });
       return this.mapSubscriptionRow(res.rows[0]);
+    });
+  }
+
+  private mapCheckpointOutboxRow(r: Record<string, unknown>): CheckpointOutboxRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      sequence: Number(r.sequence),
+      event_id: String(r.event_id),
+      event_digest: String(r.event_digest),
+      hash_version: String(r.hash_version) as AuditEventHashVersion,
+      commitment_nonce: String(r.commitment_nonce),
+      leaf_hash: String(r.leaf_hash),
+      status: String(r.status) as CheckpointOutboxStatus,
+      coalesced_into_id: r.coalesced_into_id ? String(r.coalesced_into_id) : null,
+      attempts: Number(r.attempts),
+      next_attempt_at: new Date(String(r.next_attempt_at)).toISOString(),
+      last_error: r.last_error ? String(r.last_error) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+      dispatched_at: r.dispatched_at ? new Date(String(r.dispatched_at)).toISOString() : null,
+      acknowledged_at: r.acknowledged_at ? new Date(String(r.acknowledged_at)).toISOString() : null,
+    };
+  }
+
+  private mapCheckpointAnchorRow(r: Record<string, unknown>): CheckpointAnchorRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      covered_from_sequence: Number(r.covered_from_sequence),
+      covered_to_sequence: Number(r.covered_to_sequence),
+      checkpoint_id: String(r.checkpoint_id),
+      batch_id: String(r.batch_id),
+      log_id: String(r.log_id),
+      leaf_index: Number(r.leaf_index),
+      leaf_hash: String(r.leaf_hash),
+      tree_size: Number(r.tree_size),
+      root_hash: String(r.root_hash),
+      state: String(r.state) as CheckpointLifecycleState,
+      anchored: Boolean(r.anchored),
+      leaf_opening: parseJsonField<CheckpointLeafOpeningV1>(r.leaf_opening_json),
+      signed_tree_head: r.sth_json ? parseJsonField<SignedTreeHeadV1>(r.sth_json) : null,
+      inclusion_proof: r.inclusion_proof_json
+        ? parseJsonField<MerkleInclusionProofV1>(r.inclusion_proof_json)
+        : null,
+      consistency_proof: r.consistency_proof_json
+        ? parseJsonField<MerkleConsistencyProofV1>(r.consistency_proof_json)
+        : null,
+      archive_record: r.archive_record_json
+        ? parseJsonField<CheckpointArchiveRecordV1>(r.archive_record_json)
+        : null,
+      witness_receipt: r.witness_receipt_json
+        ? parseJsonField<WitnessReceiptV1>(r.witness_receipt_json)
+        : null,
+      failure_reason: r.failure_reason ? String(r.failure_reason) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+      anchored_at: r.anchored_at ? new Date(String(r.anchored_at)).toISOString() : null,
+    };
+  }
+
+  async listPendingCheckpointOutbox(
+    tenantId: string,
+    nowIso: string,
+    limit = 200
+  ): Promise<CheckpointOutboxRow[]> {
+    if (!(await this.hasCheckpointOutboxSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = $1
+           AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+           AND next_attempt_at <= $2
+         ORDER BY aggregate_id ASC, sequence ASC
+         LIMIT $3`,
+        [tenantId, nowIso, limit]
+      );
+      return res.rows.map((r) => this.mapCheckpointOutboxRow(r));
+    });
+  }
+
+  async getCheckpointOutboxById(
+    tenantId: string,
+    checkpointId: string
+  ): Promise<CheckpointOutboxRow | null> {
+    if (!(await this.hasCheckpointOutboxSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM checkpoint_outbox WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, checkpointId]
+      );
+      return res.rows[0] ? this.mapCheckpointOutboxRow(res.rows[0]) : null;
+    });
+  }
+
+  async claimCoalescedCheckpointBatch(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseDurationMs: number;
+    limit?: number;
+  }): Promise<CoalescedCheckpointBatchItem[]> {
+    if (!(await this.hasCheckpointOutboxSchema())) return [];
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const limit = params.limit ?? 200;
+      const res = await client.query(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = $1
+           AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+           AND next_attempt_at <= $2
+         ORDER BY aggregate_id ASC, sequence ASC
+         LIMIT $3
+         FOR UPDATE SKIP LOCKED`,
+        [params.tenantId, params.nowIso, limit]
+      );
+      const rows = res.rows.map((r) => this.mapCheckpointOutboxRow(r));
+      if (rows.length === 0) return [];
+
+      let retentionDays: number = MIN_CONTRACTUAL_RETENTION_DAYS;
+      const planRes = await client
+        .query<{ evidence_retention_days: number }>(
+          `SELECT bp.evidence_retention_days
+           FROM tenant_subscriptions ts
+           JOIN billing_plans bp ON bp.plan_code = ts.plan_code AND bp.plan_version = ts.plan_version
+           WHERE ts.tenant_id = $1`,
+          [params.tenantId]
+        )
+        .catch(() => ({ rows: [] as Array<{ evidence_retention_days: number }> }));
+      if (planRes.rows[0]?.evidence_retention_days) {
+        retentionDays = Math.max(Number(planRes.rows[0].evidence_retention_days), MIN_CONTRACTUAL_RETENTION_DAYS);
+      }
+
+      const byAggregate = new Map<string, CheckpointOutboxRow[]>();
+      for (const row of rows) {
+        const list = byAggregate.get(row.aggregate_id) ?? [];
+        list.push(row);
+        byAggregate.set(row.aggregate_id, list);
+      }
+
+      const leaseUntil = new Date(Date.parse(params.nowIso) + params.leaseDurationMs).toISOString();
+      const items: CoalescedCheckpointBatchItem[] = [];
+
+      for (const [aggregateId, group] of byAggregate.entries()) {
+        group.sort((a, b) => a.sequence - b.sequence);
+        const head = group[group.length - 1];
+        const coveredOutboxIds = group.map((g) => g.id);
+        await client.query(
+          `UPDATE checkpoint_outbox
+           SET status = 'DISPATCHED',
+               coalesced_into_id = $1,
+               attempts = attempts + 1,
+               next_attempt_at = $2,
+               dispatched_at = $3,
+               updated_at = $3
+           WHERE tenant_id = $4 AND id = ANY($5::uuid[])`,
+          [head.id, leaseUntil, params.nowIso, params.tenantId, coveredOutboxIds]
+        );
+        items.push({
+          tenantId: params.tenantId,
+          aggregateId,
+          headOutboxId: head.id,
+          coveredOutboxIds,
+          coveredFromSequence: group[0].sequence,
+          coveredToSequence: head.sequence,
+          leafHash: head.leaf_hash,
+          retentionDays,
+          opening: {
+            protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+            tenantId: head.tenant_id,
+            aggregateId: head.aggregate_id,
+            sequence: head.sequence,
+            eventDigest: head.event_digest,
+            hashVersion: head.hash_version,
+            checkpointId: head.id,
+            nonce: head.commitment_nonce,
+          },
+        });
+      }
+
+      return items;
+    });
+  }
+
+  async recordCheckpointDispatchFailure(params: {
+    tenantId: string;
+    outboxIds: string[];
+    error: string;
+    nextAttemptAt: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!(await this.hasCheckpointOutboxSchema()) || params.outboxIds.length === 0) return;
+    await this.runInTenantTx(params.tenantId, async (client) => {
+      await client.query(
+        `UPDATE checkpoint_outbox
+         SET status = CASE WHEN status = 'ACKNOWLEDGED' THEN 'ACKNOWLEDGED' ELSE 'PENDING' END,
+             last_error = $1,
+             next_attempt_at = $2,
+             updated_at = $3
+         WHERE tenant_id = $4 AND id = ANY($5::uuid[])`,
+        [params.error, params.nextAttemptAt, params.nowIso, params.tenantId, params.outboxIds]
+      );
+    });
+  }
+
+  async recordCheckpointAnchorResult(params: {
+    tenantId: string;
+    headOutboxId: string;
+    coveredOutboxIds: string[];
+    coveredFromSequence: number;
+    coveredToSequence: number;
+    opening: CheckpointLeafOpeningV1;
+    result: CheckpointAnchorResultV1;
+    nowIso: string;
+    retryAtIso?: string;
+  }): Promise<CheckpointAnchorRow> {
+    if (!(await this.hasCheckpointOutboxSchema())) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Checkpoint outbox tables require migration 011_checkpoint_outbox_and_anchors.sql",
+        500
+      );
+    }
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const r = params.result;
+      const fullyAnchored =
+        r.state === "ANCHORED" &&
+        r.anchored === true &&
+        r.signedTreeHead !== null &&
+        r.inclusionProof !== null &&
+        r.archiveRecord !== null &&
+        r.witnessReceipt !== null;
+      const anchorId = randomUUID();
+      const anchoredAt = fullyAnchored ? params.nowIso : null;
+
+      const upsertRes = await client.query(
+        `INSERT INTO checkpoint_anchors (
+          id, tenant_id, aggregate_id, covered_from_sequence, covered_to_sequence,
+          checkpoint_id, batch_id, log_id, leaf_index, leaf_hash, tree_size, root_hash,
+          state, anchored, leaf_opening_json, sth_json, inclusion_proof_json,
+          consistency_proof_json, archive_record_json, witness_receipt_json,
+          failure_reason, created_at, updated_at, anchored_at
+        ) VALUES (
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,$20::jsonb,$21,$22,$22,$23
+        )
+        ON CONFLICT (tenant_id, checkpoint_id) DO UPDATE SET
+          batch_id = EXCLUDED.batch_id,
+          log_id = EXCLUDED.log_id,
+          leaf_index = EXCLUDED.leaf_index,
+          leaf_hash = EXCLUDED.leaf_hash,
+          tree_size = EXCLUDED.tree_size,
+          root_hash = EXCLUDED.root_hash,
+          state = EXCLUDED.state,
+          anchored = EXCLUDED.anchored,
+          leaf_opening_json = EXCLUDED.leaf_opening_json,
+          sth_json = EXCLUDED.sth_json,
+          inclusion_proof_json = EXCLUDED.inclusion_proof_json,
+          consistency_proof_json = EXCLUDED.consistency_proof_json,
+          archive_record_json = EXCLUDED.archive_record_json,
+          witness_receipt_json = EXCLUDED.witness_receipt_json,
+          failure_reason = EXCLUDED.failure_reason,
+          updated_at = EXCLUDED.updated_at,
+          anchored_at = COALESCE(checkpoint_anchors.anchored_at, EXCLUDED.anchored_at)
+        RETURNING *`,
+        [
+          anchorId,
+          params.tenantId,
+          params.opening.aggregateId,
+          params.coveredFromSequence,
+          params.coveredToSequence,
+          params.headOutboxId,
+          r.batchId,
+          r.logId,
+          r.leafIndex,
+          r.leafHash,
+          r.treeSize,
+          r.rootHash,
+          r.state,
+          fullyAnchored,
+          canonicalizeJson(params.opening),
+          r.signedTreeHead ? canonicalizeJson(r.signedTreeHead) : null,
+          r.inclusionProof ? canonicalizeJson(r.inclusionProof) : null,
+          r.consistencyProof ? canonicalizeJson(r.consistencyProof) : null,
+          r.archiveRecord ? canonicalizeJson(r.archiveRecord) : null,
+          r.witnessReceipt ? canonicalizeJson(r.witnessReceipt) : null,
+          r.failureReason,
+          params.nowIso,
+          anchoredAt,
+        ]
+      );
+
+      const nextStatus: CheckpointOutboxStatus = fullyAnchored
+        ? "ACKNOWLEDGED"
+        : r.state === "WITNESS_PENDING"
+          ? "DEGRADED_UNWITNESSED"
+          : r.state === "FORK_DETECTED"
+            ? "FAILED"
+            : "PENDING";
+      const nextAttemptAt = params.retryAtIso ?? params.nowIso;
+
+      await client.query(
+        `UPDATE checkpoint_outbox
+         SET status = $1,
+             coalesced_into_id = $2,
+             last_error = $3,
+             next_attempt_at = $4,
+             updated_at = $5,
+             acknowledged_at = CASE WHEN $1 = 'ACKNOWLEDGED' THEN COALESCE(acknowledged_at, $5) ELSE acknowledged_at END
+         WHERE tenant_id = $6 AND id = ANY($7::uuid[])`,
+        [
+          nextStatus,
+          params.headOutboxId,
+          fullyAnchored ? null : r.failureReason,
+          nextAttemptAt,
+          params.nowIso,
+          params.tenantId,
+          params.coveredOutboxIds,
+        ]
+      );
+
+      return this.mapCheckpointAnchorRow(upsertRes.rows[0]);
+    });
+  }
+
+  async listCheckpointAnchors(tenantId: string, aggregateId?: string): Promise<CheckpointAnchorRow[]> {
+    if (!(await this.hasCheckpointOutboxSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = aggregateId
+        ? await client.query(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = $1 AND aggregate_id = $2
+             ORDER BY covered_to_sequence DESC`,
+            [tenantId, aggregateId]
+          )
+        : await client.query(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = $1
+             ORDER BY updated_at DESC`,
+            [tenantId]
+          );
+      return res.rows.map((r) => this.mapCheckpointAnchorRow(r));
     });
   }
 }

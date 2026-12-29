@@ -29,6 +29,7 @@
     "@handrail/action-contracts": "workspace:*",
     "@handrail/billing": "workspace:*",
     "@handrail/billing-contracts": "workspace:*",
+    "@handrail/checkpoint-service": "workspace:*",
     "@handrail/contracts": "workspace:*",
     "@handrail/control-plane-api": "workspace:*",
     "@handrail/db-adapters": "workspace:*",
