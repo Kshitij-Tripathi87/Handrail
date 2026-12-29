@@ -3,7 +3,7 @@ import { HandrailError } from "@handrail/contracts";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
-  const { opts, telemetry, wakeupHub, requireHuman } = ctx;
+  const { opts, telemetry, wakeupHub, clockNow, requireHuman } = ctx;
 
   // ---------------------------------------------------------------------------
   // Dead-Letter Outbox Inspection & Replay
@@ -157,9 +157,89 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     return reply.type(exported.contentType).send(exported.body);
   });
 
-  app.get("/v1/evidence/keys", async (req) => {
+  app.get("/v1/evidence/keys", async (req, reply) => {
     const human = await requireHuman(req);
+    reply.header("cache-control", "private, no-store");
     return opts.service.listEvidenceKeyHistory(human);
+  });
+
+  app.get("/v1/evidence/status", async (req, reply) => {
+    const human = await requireHuman(req);
+    const q = req.query as { proposal_ids?: string };
+    if (typeof q.proposal_ids !== "string" || q.proposal_ids.trim().length === 0) {
+      throw new HandrailError("INVALID_REQUEST", "proposal_ids query parameter is required (comma-separated, max 50)");
+    }
+    if (q.proposal_ids.length > 2000) {
+      throw new HandrailError("INVALID_REQUEST", "proposal_ids query parameter exceeds maximum length (2000 chars)");
+    }
+    const ids = q.proposal_ids.split(",").map((s) => s.trim()).filter(Boolean);
+    reply.header("cache-control", "private, no-store");
+    return opts.service.getEvidenceStatusBatch(human, ids);
+  });
+
+  app.get("/v1/change-proposals/:id/evidence-bundle", async (req, reply) => {
+    const startedMs = clockNow();
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    if (!id || id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid proposal identifier");
+    }
+
+    const q = req.query as { forensic?: string };
+    const forensicRequested = q.forensic === "true" || q.forensic === "1";
+
+    // Bounded per-human export rate limit (60-request burst, 1 req/s refill = 60/60s)
+    const rl = await opts.store.consumeRateLimit({
+      tenantId: human.tenantId,
+      bucketKey: `evidence_export:${human.id}`,
+      capacity: 60,
+      refillPerSecond: 1,
+      cost: 1,
+      nowMs: startedMs,
+    });
+    if (!rl.allowed) {
+      telemetry.incLabeled("handrail_evidence_bundle_export_total", { result_class: "rate_limited" }, 1);
+      throw new HandrailError("RATE_LIMITED", "Evidence bundle export rate limit exceeded; retry shortly");
+    }
+
+    try {
+      const exported = await opts.service.exportProposalEvidenceBundle(human, id, {
+        forensic: forensicRequested,
+      });
+      const resultClass = exported.forensic
+        ? "forensic_invalid"
+        : exported.bundle.anchor_status === "ANCHORED"
+          ? "anchored"
+          : "valid_unanchored";
+      telemetry.incLabeled("handrail_evidence_bundle_export_total", { result_class: resultClass }, 1);
+      if (!exported.chain_verified) {
+        telemetry.inc("handrail_evidence_chain_invalid_total", 1);
+      }
+      telemetry.observeHistogram(
+        "handrail_evidence_bundle_export_duration_ms",
+        Math.max(0, clockNow() - startedMs)
+      );
+
+      reply
+        .header("cache-control", "private, no-store")
+        .header("content-disposition", `attachment; filename="handrail-evidence-${id}.json"`)
+        .header("x-handrail-bundle-schema", "2")
+        .header("x-handrail-chain-verified", String(exported.chain_verified))
+        .header("x-handrail-anchor-status", exported.bundle.anchor_status)
+        .header("x-handrail-export-sha256", exported.bundle.manifest.digest);
+      if (exported.forensic) {
+        reply.header("x-handrail-forensic-export", "true");
+      }
+      return reply.type("application/json").send(exported.bundle);
+    } catch (err) {
+      if (err instanceof HandrailError && err.code === "STATE_CONFLICT") {
+        telemetry.inc("handrail_evidence_chain_invalid_total", 1);
+        telemetry.incLabeled("handrail_evidence_bundle_export_total", { result_class: "blocked_corrupt_chain" }, 1);
+      } else {
+        telemetry.incLabeled("handrail_evidence_bundle_export_total", { result_class: "error" }, 1);
+      }
+      throw err;
+    }
   });
 
   app.get("/v1/agents", async (req) => {

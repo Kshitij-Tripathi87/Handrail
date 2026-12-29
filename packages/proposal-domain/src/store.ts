@@ -1417,6 +1417,9 @@ export interface ControlPlaneStore {
     retryAtIso?: string;
   }): Promise<CheckpointAnchorRow>;
   listCheckpointAnchors?(tenantId: string, aggregateId?: string): Promise<CheckpointAnchorRow[]>;
+  listCheckpointAnchorsForAggregates?(tenantId: string, aggregateIds: string[]): Promise<CheckpointAnchorRow[]>;
+  listCheckpointOutboxForAggregates?(tenantId: string, aggregateIds: string[]): Promise<CheckpointOutboxRow[]>;
+  getMaxAnchoredTreeSize?(tenantId: string): Promise<number | null>;
 }
 
 export interface CheckpointOutboxRow {

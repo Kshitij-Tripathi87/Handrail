@@ -321,6 +321,7 @@ export function ActionsPage({
             detail={selectedDetail}
             eventsData={eventsData}
             session={session}
+            onRefreshEvidence={() => void loadSelected(selectedDetail.proposal.id)}
             onRequestUndo={
               allowUndo && selectedDetail.proposal.status === "APPLIED" && selectedDetail.proposal.mode !== "shadow"
                 ? () => setUndoTarget(selectedDetail.proposal)

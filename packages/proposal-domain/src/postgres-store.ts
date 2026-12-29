@@ -5363,4 +5363,44 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       return res.rows.map((r) => this.mapCheckpointAnchorRow(r));
     });
   }
+
+  async listCheckpointAnchorsForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointAnchorRow[]> {
+    if (!(await this.hasCheckpointOutboxSchema()) || aggregateIds.length === 0) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM checkpoint_anchors
+         WHERE tenant_id = $1 AND aggregate_id = ANY($2::uuid[])
+         ORDER BY aggregate_id ASC, covered_to_sequence DESC`,
+        [tenantId, aggregateIds]
+      );
+      return res.rows.map((r) => this.mapCheckpointAnchorRow(r));
+    });
+  }
+
+  async listCheckpointOutboxForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointOutboxRow[]> {
+    if (!(await this.hasCheckpointOutboxSchema()) || aggregateIds.length === 0) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = $1 AND aggregate_id = ANY($2::uuid[])
+         ORDER BY aggregate_id ASC, sequence ASC`,
+        [tenantId, aggregateIds]
+      );
+      return res.rows.map((r) => this.mapCheckpointOutboxRow(r));
+    });
+  }
+
+  async getMaxAnchoredTreeSize(tenantId: string): Promise<number | null> {
+    if (!(await this.hasCheckpointOutboxSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query<{ max_tree_size: string | null }>(
+        `SELECT MAX(tree_size)::text AS max_tree_size
+         FROM checkpoint_anchors
+         WHERE tenant_id = $1 AND anchored = true`,
+        [tenantId]
+      );
+      const raw = res.rows[0]?.max_tree_size;
+      return raw !== null && raw !== undefined ? Number(raw) : null;
+    });
+  }
 }

@@ -14,10 +14,11 @@ import {
   Undo2,
   XCircle,
 } from "lucide-react";
-import type { ProposalDetailResponse, ProposalEventRow, SessionInfo } from "../api";
+import { consoleApi, ConsoleApiError, type ProposalDetailResponse, type ProposalEventRow, type SessionInfo } from "../api";
 import { CopyExample } from "./CopyExample";
-import { buildPortableEvidenceBundle, triggerJsonDownload } from "../lib/evidenceBundle";
-import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "../lib/rbac";
+import { EvidenceAssurancePanel } from "./evidence/EvidenceAssurancePanel";
+import { triggerJsonDownload } from "../lib/evidenceBundle";
+import { canReconcileProposals, canReviewProposals, hasAnyRole, isReadOnlyObserver } from "../lib/rbac";
 
 type StageState = "done" | "active" | "blocked" | "skipped" | "pending";
 
@@ -210,6 +211,7 @@ export interface ExecutionInspectorProps {
   onRequestUndo?: () => void;
   onReconcile?: () => void;
   onDemoDispatchApply?: () => void;
+  onRefreshEvidence?: () => void;
 }
 
 export function ExecutionInspector({
@@ -221,13 +223,17 @@ export function ExecutionInspector({
   onRequestUndo,
   onReconcile,
   onDemoDispatchApply,
+  onRefreshEvidence,
 }: ExecutionInspectorProps) {
   const [showRawDiff, setShowRawDiff] = useState(false);
   const [showReceiptJson, setShowReceiptJson] = useState(false);
   const [showVerifyCli, setShowVerifyCli] = useState(false);
-  const [downloadError, setDownloadError] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
 
-  const { proposal, snapshot, approval, executions = [], attempts = [], compensations = [], environment } = detail;
+  const { proposal, snapshot, approval, executions = [], attempts = [], compensations = [], environment, evidence_assurance } =
+    detail;
   const chainValid = typeof eventsData?.chain_valid?.valid === "boolean" ? eventsData.chain_valid.valid : null;
   const eventList = Array.isArray(eventsData?.events) ? eventsData.events : [];
   const policyEvent = eventList.find((event) => typeof event.payload?.policy_decision === "string");
@@ -238,11 +244,14 @@ export function ExecutionInspector({
   const isObserver = isReadOnlyObserver(session);
   const allowReview = canReviewProposals(session);
   const allowReconcile = canReconcileProposals(session);
+  const allowExportBundle = hasAnyRole(session, "auditor", "security_admin", "org_owner");
   const isShadow = proposal.mode === "shadow" || environment?.write_enabled === false;
   const latestExec = executions[executions.length - 1];
   const latestAttempt = attempts[attempts.length - 1];
   const latestComp = compensations[compensations.length - 1];
   const hadReconciliationEvent = eventList.some((e) => e.event_type === "proposal.reconciliation_required");
+  const checkpointState = evidence_assurance?.external_checkpoint.state ?? "UNKNOWN";
+  const witnessState = evidence_assurance?.witness_freshness.state ?? "UNKNOWN";
 
   const receiptSummary = {
     proposal_id: proposal.id,
@@ -269,22 +278,37 @@ export function ExecutionInspector({
           status: latestExec.status,
           affected_row_count: latestExec.affected_row_count,
           effect_digest: latestExec.effect_digest,
-          verification_status: latestAttempt?.verification_status ?? "executed",
+          verification_status: latestAttempt?.verification_status ?? "not_run",
         }
       : null,
     compensation: latestComp ?? null,
     audit_chain_verified: chainValid,
     audit_event_count: eventList.length,
-    checkpoint_status: "not_provided",
+    checkpoint_status: checkpointState,
+    witness_freshness: witnessState,
   };
 
   const downloadEvidence = async () => {
-    setDownloadError(false);
+    setDownloadBusy(true);
+    setDownloadError(null);
+    setDownloadNotice(null);
     try {
-      const bundle = await buildPortableEvidenceBundle(detail, eventsData);
-      triggerJsonDownload(`handrail-evidence-${proposal.id}.json`, bundle);
-    } catch {
-      setDownloadError(true);
+      const bundle = await consoleApi.getEvidenceBundle(proposal.id);
+      const filename = `handrail-evidence-${proposal.id}.json`;
+      triggerJsonDownload(filename, bundle);
+      setDownloadNotice(
+        bundle.anchor_status === "ANCHORED"
+          ? `Downloaded server-built EvidenceBundleV2 (${filename}) — anchored through seq #${bundle.anchored_through_sequence}.`
+          : `Downloaded server-built EvidenceBundleV2 (${filename}) — ${bundle.anchor_status} (${bundle.unanchored_tail_events} unanchored event(s)).`
+      );
+    } catch (e: unknown) {
+      setDownloadError(
+        e instanceof ConsoleApiError
+          ? `[${e.code}] ${e.message}`
+          : "Evidence bundle download failed. Refresh and try again."
+      );
+    } finally {
+      setDownloadBusy(false);
     }
   };
 
@@ -314,20 +338,32 @@ export function ExecutionInspector({
         body: "The target record version changed between preview and execution. Optimistic concurrency aborted the write cleanly; submit a fresh proposal if the change is still needed.",
       };
     }
-    if (proposal.status === "APPLIED" && hadReconciliationEvent) {
+    if (
+      proposal.status === "APPLIED" &&
+      hadReconciliationEvent &&
+      latestExec?.receipt_id &&
+      latestAttempt?.verification_status === "verified"
+    ) {
       return {
         tone: "border-emerald-300 bg-emerald-50 text-emerald-950",
         title: "Reconciled and Verified — exactly one committed effect",
         body: "After an uncertain acknowledgement, Edge queried the target receipt ledger and independent readback confirmed the expected postcondition without duplicate writes.",
       };
     }
-    if (proposal.status === "APPLIED") {
+    if (proposal.status === "APPLIED" && latestAttempt?.verification_status === "verified") {
       return {
         tone: "border-emerald-200 bg-emerald-50/70 text-emerald-950",
         title: "Applied and verified via independent readback",
         body: `Target receipt ${latestExec?.receipt_id ?? "recorded"} confirmed ${
           latestExec?.affected_row_count ?? 1
         } affected row(s).`,
+      };
+    }
+    if (proposal.status === "APPLIED") {
+      return {
+        tone: "border-amber-200 bg-amber-50/70 text-amber-950",
+        title: "Applied receipt recorded — independent readback not confirmed",
+        body: "Target execution receipt was recorded, but independent postcondition readback is not confirmed as verified. Inspect the five evidence truths below.",
       };
     }
     if (proposal.status === "REJECTED" && proposal.terminal_reason === "policy_denied") {
@@ -407,6 +443,12 @@ export function ExecutionInspector({
           );
         })}
       </ol>
+
+      {/* Five Independent Evidence Assurance Truths (D4 — distinct from lifecycle stages above) */}
+      <EvidenceAssurancePanel
+        truths={evidence_assurance ?? null}
+        onRefresh={onRefreshEvidence}
+      />
 
       {/* Untrusted agent rationale vs authoritative parameters */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -684,12 +726,17 @@ export function ExecutionInspector({
               </span>
               <button
                 type="button"
-                disabled={!chainValid}
+                disabled={downloadBusy || !allowExportBundle}
+                title={
+                  allowExportBundle
+                    ? "Download server-built EvidenceBundleV2"
+                    : "Requires auditor, security_admin, or org_owner role"
+                }
                 onClick={() => void downloadEvidence()}
                 className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 <Download className="w-3 h-3" />
-                Download evidence
+                {downloadBusy ? "Downloading..." : "Download evidence"}
               </button>
               <button
                 type="button"
@@ -708,23 +755,30 @@ export function ExecutionInspector({
             </div>
           </div>
 
+          {downloadNotice && (
+            <p role="status" className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+              {downloadNotice}
+            </p>
+          )}
+
           {downloadError && (
-            <p role="alert" className="text-xs text-rose-700">
-              Evidence download failed. Refresh the proposal and try again.
+            <p role="alert" className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+              {downloadError}
             </p>
           )}
 
           {showVerifyCli && (
             <div className="rounded border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
               <CopyExample
-                label="Offline verifier command"
-                value={`node packages/verify/dist/cli.js --bundle handrail-evidence-${proposal.id}.json`}
+                label="Offline verifier command (public keys only — no shared secret)"
+                value={`node packages/verify/dist/cli.js --bundle handrail-evidence-${proposal.id}.json --trust-store handrail-evidence-trust.json`}
                 compact
               />
               <p className="text-[11px] text-slate-600">
-                <strong>Trust boundary disclosure:</strong> The SHA-256 manifest detects tampering with the downloaded
-                file. No external checkpoint is attached by default — supply an independent WORM/HMAC checkpoint via{" "}
-                <code>--checkpoint</code> to detect privileged database tail rewrites.
+                <strong>Trust boundary disclosure:</strong> Public keys embedded in a bundle are informational only.
+                Supply an independently pinned <code>--trust-store</code> (and optional{" "}
+                <code>--latest-tree-head</code> for freshness verification). Zero network calls or shared HMAC secrets
+                are required for v2 bundles.
               </p>
             </div>
           )}
@@ -732,8 +786,13 @@ export function ExecutionInspector({
           {showReceiptJson && (
             <div className="space-y-1.5">
               <div className="text-[11px] text-slate-500">
-                Run <code>node packages/verify/dist/cli.js --bundle handrail-evidence-{proposal.id}.json</code> to
-                verify offline. Checkpoint status: <strong>Not provided (unanchored tail)</strong>.
+                Run{" "}
+                <code>
+                  node packages/verify/dist/cli.js --bundle handrail-evidence-{proposal.id}.json --trust-store
+                  handrail-evidence-trust.json
+                </code>{" "}
+                to verify offline. Checkpoint status: <strong>{checkpointState}</strong> · Witness:{" "}
+                <strong>{witnessState}</strong>.
               </div>
               <pre className="max-h-64 overflow-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
                 {JSON.stringify(receiptSummary, null, 2)}

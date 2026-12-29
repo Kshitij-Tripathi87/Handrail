@@ -1388,17 +1388,29 @@ describe("@handrail/web Review Console", () => {
           { status: 200 }
         );
       }
+      if (url.startsWith("/v1/evidence/status?")) {
+        return new Response(
+          JSON.stringify({
+            statuses: [],
+            requested_count: 1,
+            returned_count: 0,
+            generated_at: "2026-12-28T00:00:00Z",
+          }),
+          { status: 200 }
+        );
+      }
       return new Response("{}", { status: 200 });
     });
 
     render(<App initialEntries={["/evidence"]} />);
     await waitFor(() => {
-      expect(screen.getByText(/Verification Boundary Disclosure/i)).toBeTruthy();
+      expect(screen.getByText(/Verification Boundary & Public-Key Trust Bootstrap/i)).toBeTruthy();
       expect(screen.getByRole("button", { name: /Download bundle/i })).toBeTruthy();
-      expect(screen.getByLabelText("Offline verifier command").textContent).toContain(
-        "node packages/verify/dist/cli.js --bundle handrail-evidence-prop-ev-100.json"
+      expect(screen.getByLabelText("Offline v2 verifier command (public keys only)").textContent).toContain(
+        "node packages/verify/dist/cli.js --bundle handrail-evidence-prop-ev-100.json --trust-store handrail-evidence-trust.json"
       );
     });
+    expect(screen.queryByText(/--hmac-secret-file/i)).toBeNull();
   });
 
   it("shows honest read-only labels and role hints on ActivationChecklist for a non-admin auditor", async () => {

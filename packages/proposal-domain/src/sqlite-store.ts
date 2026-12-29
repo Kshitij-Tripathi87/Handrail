@@ -5590,4 +5590,42 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           .all(tenantId) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapCheckpointAnchorRow(r));
   }
+
+  async listCheckpointAnchorsForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointAnchorRow[]> {
+    if (!this.hasCheckpointOutboxSchema || aggregateIds.length === 0) return [];
+    const placeholders = aggregateIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_anchors
+         WHERE tenant_id = ? AND aggregate_id IN (${placeholders})
+         ORDER BY aggregate_id ASC, covered_to_sequence DESC`
+      )
+      .all(tenantId, ...aggregateIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointAnchorRow(r));
+  }
+
+  async listCheckpointOutboxForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointOutboxRow[]> {
+    if (!this.hasCheckpointOutboxSchema || aggregateIds.length === 0) return [];
+    const placeholders = aggregateIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = ? AND aggregate_id IN (${placeholders})
+         ORDER BY aggregate_id ASC, sequence ASC`
+      )
+      .all(tenantId, ...aggregateIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointOutboxRow(r));
+  }
+
+  async getMaxAnchoredTreeSize(tenantId: string): Promise<number | null> {
+    if (!this.hasCheckpointOutboxSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT MAX(tree_size) AS max_tree_size
+         FROM checkpoint_anchors
+         WHERE tenant_id = ? AND anchored = 1`
+      )
+      .get(tenantId) as { max_tree_size?: number | null } | undefined;
+    return row?.max_tree_size !== null && row?.max_tree_size !== undefined ? Number(row.max_tree_size) : null;
+  }
 }

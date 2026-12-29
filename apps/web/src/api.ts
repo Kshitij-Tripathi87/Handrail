@@ -1,4 +1,9 @@
-import type { ProposalState } from "@handrail/contracts";
+import type {
+  ConsoleEvidenceFiveTruths,
+  EvidenceBundleV2,
+  ProposalEvidenceStatusSummary,
+  ProposalState,
+} from "@handrail/contracts";
 
 export interface ApiErrorBody {
   error: { code: string; message: string; request_id: string };
@@ -332,6 +337,7 @@ export interface ProposalDetailResponse {
     write_enabled: boolean;
     kill_switch_state: boolean;
   } | null;
+  evidence_assurance?: ConsoleEvidenceFiveTruths;
 }
 
 export interface ProposalEventRow {
@@ -734,6 +740,18 @@ export const consoleApi = {
       return null;
     }
   },
+  getEvidenceBundle: (proposalId: string, opts: { forensic?: boolean } = {}) =>
+    requestJson<EvidenceBundleV2>(
+      "GET",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/evidence-bundle${
+        opts.forensic ? "?forensic=true" : ""
+      }`
+    ),
+  getEvidenceStatusBatch: (proposalIds: string[]) =>
+    requestJson<{ statuses: Record<string, ProposalEvidenceStatusSummary> }>(
+      "GET",
+      `/v1/evidence/status?proposal_ids=${encodeURIComponent(proposalIds.join(","))}`
+    ),
   triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply" | "stale_version" | "lost_ack", proposalId?: string) =>
     requestJson<{ proposal_id: string; status: string; summary: string }>(
       "POST",

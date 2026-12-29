@@ -676,8 +676,44 @@ paths:
       summary: List historical Ed25519 signing public keys with purpose and lifecycle metadata for offline evidence verification (auditor/security_admin/org_owner)
       security: [{ HumanSessionCookie: [] }]
       responses:
-        "200": { description: Public key history and unsigned-metadata limitations }
+        "200": { description: Public key history and out-of-band trust bootstrap disclosure }
+        "401": { description: Unauthenticated }
         "403": { description: Auditor, security_admin, or org_owner role required }
+  /v1/evidence/status:
+    get:
+      summary: Bounded batched five-truths evidence assurance status lookup for up to 50 tenant-scoped proposals (avoids N+1 queries)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: proposal_ids
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2000 }
+          description: Comma-separated list of 1 to 50 proposal IDs. Cross-tenant or unknown IDs are omitted without disclosing existence.
+      responses:
+        "200": { description: Map of proposal_id to ProposalEvidenceStatusSummary containing all five separate evidence truths }
+        "400": { description: Missing, malformed, or oversized proposal_ids list }
+        "401": { description: Unauthenticated }
+  /v1/change-proposals/{id}/evidence-bundle:
+    get:
+      summary: Server-side deterministic redacted EvidenceBundleV2 export with stored D2 checkpoint/Merkle/witness proofs and five-truths summary
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: forensic
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Elevated security_admin/org_owner-only opt-in to export a corrupted chain marked INVALID_FORENSIC_ONLY instead of HTTP 409.
+      responses:
+        "200": { description: EvidenceBundleV2 JSON payload with private/no-store cache control and attachment filename }
+        "401": { description: Unauthenticated }
+        "403": { description: Auditor, security_admin, or org_owner role required (security_admin/org_owner for forensic=true) }
+        "404": { description: Proposal not found within authenticated tenant scope }
+        "409": { description: Standard export blocked because persisted audit event chain failed integrity verification }
+        "429": { description: Per-principal evidence export rate limit exceeded }
   /edge/v1/keys:
     get:
       summary: Fetch Ed25519 verification public keys by kid

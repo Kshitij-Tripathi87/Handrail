@@ -729,6 +729,8 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       "/v1/webhooks/subscriptions",
       "/v1/audit/exports",
       "/v1/evidence/keys",
+      "/v1/evidence/status",
+      "/v1/change-proposals/{id}/evidence-bundle",
       "/edge/v1/work/claim",
       "/edge/v1/work/complete",
     ]) {
@@ -745,6 +747,8 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       ["/v1/policies/{id}/publish", "post"],
       ["/v1/webhooks/subscriptions", "post"],
       ["/v1/evidence/keys", "get"],
+      ["/v1/evidence/status", "get"],
+      ["/v1/change-proposals/{id}/evidence-bundle", "get"],
     ];
     for (const [path, method] of requiredOperations) {
       const pathItem = spec.paths[path] as Record<string, unknown>;

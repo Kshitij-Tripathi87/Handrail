@@ -8,25 +8,36 @@
  * protocol conformance.
  */
 
-import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from "node:crypto";
 import {
   canonicalizeJson,
   CHECKPOINT_LEAF_PROTOCOL_V1,
   CheckpointLeafOpeningV1Schema,
+  EVIDENCE_TRUST_STORE_DOMAIN_PREFIX,
   KMS_ED25519_MAX_RAW_MESSAGE_BYTES,
   MERKLE_CONSISTENCY_PROOF_PROTOCOL_V1,
   MERKLE_INCLUSION_PROOF_PROTOCOL_V1,
   normalizeAuditTimestamp,
   SHA256_HEX_REGEX,
   SIGNED_TREE_HEAD_DOMAIN_PREFIX,
+  UnsignedEvidenceTrustStoreV1Schema,
   UnsignedSignedTreeHeadV1Schema,
   UnsignedWitnessReceiptV1Schema,
   WITNESS_RECEIPT_DOMAIN_PREFIX,
   type AuditEventHashVersion,
   type CheckpointLeafOpeningV1,
+  type EvidenceTrustStoreV1,
   type MerkleConsistencyProofV1,
   type MerkleInclusionProofV1,
   type SignedTreeHeadV1,
+  type UnsignedEvidenceTrustStoreV1,
   type UnsignedSignedTreeHeadV1,
   type UnsignedWitnessReceiptV1,
   type WitnessReceiptV1,
@@ -570,5 +581,76 @@ export function verifyWitnessReceiptSignature(
     return valid ? { ok: true } : { ok: false, reason: "WitnessReceiptV1 Ed25519 signature verification failed" };
   } catch (err) {
     return { ok: false, reason: `WitnessReceiptV1 verification error: ${(err as Error).message}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Independently Bootstrapped Evidence Trust Store Signing & Verification (D3.4)
+// ---------------------------------------------------------------------------
+
+/** Computes the canonical SHA-256 hex fingerprint of an SPKI public key PEM (for out-of-band pinning). */
+export function computePublicKeyFingerprintSha256(publicKeyPem: string): string {
+  const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("hex");
+}
+
+export function encodeEvidenceTrustStoreSigningBytes(store: UnsignedEvidenceTrustStoreV1): Buffer {
+  const parsed = UnsignedEvidenceTrustStoreV1Schema.parse({
+    ...store,
+    issued_at: normalizeAuditTimestamp(store.issued_at),
+  });
+  return Buffer.from(`${EVIDENCE_TRUST_STORE_DOMAIN_PREFIX}${canonicalizeJson(parsed)}`, "utf8");
+}
+
+/** Signs an EvidenceTrustStoreV1 with the customer/offline root Ed25519 private key. */
+export function signEvidenceTrustStore(
+  unsigned: UnsignedEvidenceTrustStoreV1,
+  rootPrivateKeyPem: string
+): EvidenceTrustStoreV1 {
+  const parsed = UnsignedEvidenceTrustStoreV1Schema.parse({
+    ...unsigned,
+    issued_at: normalizeAuditTimestamp(unsigned.issued_at),
+  });
+  const msg = encodeEvidenceTrustStoreSigningBytes(parsed);
+  const sig = cryptoSign(null, msg, rootPrivateKeyPem).toString("base64");
+  return { ...parsed, signature: sig };
+}
+
+/** Verifies an EvidenceTrustStoreV1 root signature and optional out-of-band pinned root fingerprint. */
+export function verifyEvidenceTrustStore(
+  store: EvidenceTrustStoreV1,
+  expectedRootFingerprintSha256?: string
+): { ok: boolean; rootFingerprintSha256?: string; reason?: string } {
+  try {
+    const { signature, ...unsigned } = store;
+    if (typeof signature !== "string" || signature.length === 0) {
+      return { ok: false, reason: "Missing EvidenceTrustStoreV1 root signature" };
+    }
+    const fingerprint = computePublicKeyFingerprintSha256(unsigned.root_public_key_pem);
+    if (expectedRootFingerprintSha256) {
+      const normalizedExpected = expectedRootFingerprintSha256.trim().toLowerCase();
+      if (!SHA256_HEX_REGEX.test(normalizedExpected)) {
+        return { ok: false, reason: "Expected root fingerprint must be a 64-char lowercase SHA-256 hex digest" };
+      }
+      if (!timingSafeEqual(Buffer.from(fingerprint, "hex"), Buffer.from(normalizedExpected, "hex"))) {
+        return {
+          ok: false,
+          rootFingerprintSha256: fingerprint,
+          reason: `Trust store root fingerprint mismatch: expected ${normalizedExpected}, got ${fingerprint}`,
+        };
+      }
+    }
+    const msg = encodeEvidenceTrustStoreSigningBytes(unsigned);
+    const sigBytes = Buffer.from(signature, "base64");
+    if (sigBytes.byteLength !== 64) {
+      return { ok: false, reason: `Invalid trust store Ed25519 signature byte length (${sigBytes.byteLength})` };
+    }
+    const valid = cryptoVerify(null, msg, createPublicKey(unsigned.root_public_key_pem), sigBytes);
+    if (!valid) {
+      return { ok: false, rootFingerprintSha256: fingerprint, reason: "Trust store root signature verification failed" };
+    }
+    return { ok: true, rootFingerprintSha256: fingerprint };
+  } catch (err) {
+    return { ok: false, reason: `Trust store verification error: ${(err as Error).message}` };
   }
 }

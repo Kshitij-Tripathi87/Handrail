@@ -18,10 +18,13 @@ export const WITNESS_RECEIPT_PROTOCOL_V1 = "handrail.witness-receipt.v1" as cons
 export const MERKLE_INCLUSION_PROOF_PROTOCOL_V1 = "handrail.merkle-inclusion-proof.v1" as const;
 export const MERKLE_CONSISTENCY_PROOF_PROTOCOL_V1 = "handrail.merkle-consistency-proof.v1" as const;
 export const EVIDENCE_BUNDLE_PROTOCOL_V2 = "handrail.evidence-bundle.v2" as const;
+export const EVIDENCE_TRUST_STORE_PROTOCOL_V1 = "handrail.evidence-trust-store.v1" as const;
+export const EVIDENCE_CANONICALIZATION_V1 = "handrail.canonical-json.v1" as const;
 
 /** Domain separation prefixes prepended to canonical JSON before Ed25519 RAW signing. */
 export const SIGNED_TREE_HEAD_DOMAIN_PREFIX = "handrail.signed-tree-head.v1\n" as const;
 export const WITNESS_RECEIPT_DOMAIN_PREFIX = "handrail.witness-receipt.v1\n" as const;
+export const EVIDENCE_TRUST_STORE_DOMAIN_PREFIX = "handrail.evidence-trust-store.v1\n" as const;
 
 /** AWS KMS Ed25519 raw message signing byte limit (ED25519_SHA_512 + MessageType: RAW). */
 export const KMS_ED25519_MAX_RAW_MESSAGE_BYTES = 4096 as const;
@@ -257,49 +260,322 @@ export const CheckpointAnchorResultV1Schema = z.object({
 });
 export type CheckpointAnchorResultV1 = z.infer<typeof CheckpointAnchorResultV1Schema>;
 
-/**
- * Forward-compatible D3 customer anchor proof attachment inside EvidenceBundleV2.
- * Allows air-gapped public-key-only verification with zero shared secrets or Control Plane access.
- */
-export interface EvidenceAnchorProofV2 {
-  leafOpening: CheckpointLeafOpeningV1;
-  signedTreeHead: SignedTreeHeadV1;
-  inclusionProof: MerkleInclusionProofV1;
-  consistencyProof: MerkleConsistencyProofV1 | null;
-  archiveRecord: CheckpointArchiveRecordV1;
-  witnessReceipt: WitnessReceiptV1 | null;
-}
+// ---------------------------------------------------------------------------
+// 7. Independently Bootstrapped Public-Key Trust Store (ADR-015, D3.4)
+// ---------------------------------------------------------------------------
 
-/**
- * Forward-compatible D4 operator evidence console model separating five distinct truths.
- * Missing anchor or witness must never render as successful verification.
- */
-export interface ConsoleEvidenceFiveTruths {
-  executionReceipt: {
-    status: "present" | "missing" | "shadow_simulated";
-    effectDigest: string | null;
-  };
-  targetReadback: {
-    status: "verified" | "mismatch" | "pending_reconciliation" | "not_applicable_shadow";
-    observedVersion: number | null;
-  };
-  auditChain: {
-    status: "valid_v2" | "valid_mixed_v1_v2" | "valid_legacy_v1" | "corrupted";
-    v2Events: number;
-    legacyV1Events: number;
-    brokenAtSequence: number | null;
-  };
-  externalCheckpoint: {
-    status: "anchored" | "archived_unwitnessed" | "pending" | "failed" | "not_anchored";
-    anchoredThroughSequence: number;
-    unanchoredTailEvents: number;
-    archiveVersionId: string | null;
-    retainUntilDate: string | null;
-  };
-  witnessFreshness: {
-    status: "witnessed_consistent" | "latest_head_confirmed" | "witness_pending" | "fork_or_rollback_detected" | "not_witnessed";
-    trustDomain: WitnessTrustDomain | null;
-    witnessedTreeSize: number | null;
-    witnessedAt: string | null;
-  };
-}
+export const TrustedPublicKeyEntryV1Schema = z.object({
+  kid: z.string().min(1),
+  key_arn: z.string().min(1).nullable().optional(),
+  public_key_pem: z.string().min(1),
+  purpose: z.enum(["approval", "policy", "evidence_checkpoint"]),
+  algorithm: z.literal(CHECKPOINT_SIGNATURE_ALGORITHM),
+  status: z.enum(["active", "grace", "retired", "revoked"]),
+  not_before: z.string().datetime().nullable(),
+  not_after: z.string().datetime().nullable(),
+  retired_at: z.string().datetime().nullable().optional(),
+  revoked_at: z.string().datetime().nullable(),
+  compromised_at: z.string().datetime().nullable(),
+  revocation_reason: z.string().nullable().optional(),
+});
+export type TrustedPublicKeyEntryV1 = z.infer<typeof TrustedPublicKeyEntryV1Schema>;
+
+export const TrustedWitnessKeyEntryV1Schema = z.object({
+  kid: z.string().min(1),
+  witness_id: z.string().min(1),
+  trust_domain: z.enum(WITNESS_TRUST_DOMAINS),
+  public_key_pem: z.string().min(1),
+  algorithm: z.literal(CHECKPOINT_SIGNATURE_ALGORITHM),
+  status: z.enum(["active", "grace", "retired", "revoked"]),
+  not_before: z.string().datetime().nullable(),
+  not_after: z.string().datetime().nullable(),
+  revoked_at: z.string().datetime().nullable(),
+  compromised_at: z.string().datetime().nullable(),
+});
+export type TrustedWitnessKeyEntryV1 = z.infer<typeof TrustedWitnessKeyEntryV1Schema>;
+
+export const UnsignedEvidenceTrustStoreV1Schema = z.object({
+  schema_version: z.literal(1),
+  protocol_version: z.literal(EVIDENCE_TRUST_STORE_PROTOCOL_V1),
+  store_version: z.number().int().positive(),
+  issued_at: z.string().datetime(),
+  root_key_id: z.string().min(1),
+  root_public_key_pem: z.string().min(1),
+  checkpoint_keys: z.array(TrustedPublicKeyEntryV1Schema),
+  witness_keys: z.array(TrustedWitnessKeyEntryV1Schema),
+  approval_keys: z.array(TrustedPublicKeyEntryV1Schema).optional(),
+  signature_algorithm: z.literal(CHECKPOINT_SIGNATURE_ALGORITHM),
+});
+export type UnsignedEvidenceTrustStoreV1 = z.infer<typeof UnsignedEvidenceTrustStoreV1Schema>;
+
+export const EvidenceTrustStoreV1Schema = UnsignedEvidenceTrustStoreV1Schema.extend({
+  signature: z.string().min(1),
+});
+export type EvidenceTrustStoreV1 = z.infer<typeof EvidenceTrustStoreV1Schema>;
+
+// ---------------------------------------------------------------------------
+// 8. Five Separate Evidence Truths (D4 Product Contract)
+// ---------------------------------------------------------------------------
+
+export const EXECUTION_OUTCOME_TRUTH_STATES = [
+  "NOT_ATTEMPTED",
+  "DISPATCHED",
+  "EXECUTED_RECEIPT_RECORDED",
+  "EXECUTION_UNCERTAIN",
+  "EXECUTION_FAILED",
+  "COMPENSATED",
+  "COMPENSATION_BLOCKED",
+] as const;
+export type ExecutionOutcomeTruthState = (typeof EXECUTION_OUTCOME_TRUTH_STATES)[number];
+
+export const TARGET_READBACK_TRUTH_STATES = [
+  "NOT_REQUIRED",
+  "PENDING",
+  "VERIFIED",
+  "MISMATCH",
+  "UNAVAILABLE",
+  "NOT_RUN",
+] as const;
+export type TargetReadbackTruthState = (typeof TARGET_READBACK_TRUTH_STATES)[number];
+
+export const EVENT_CHAIN_TRUTH_STATES = [
+  "V1_VALID_LEGACY",
+  "V2_VALID",
+  "V1_TO_V2_VALID",
+  "INVALID",
+  "INCOMPLETE",
+  "NOT_AVAILABLE",
+] as const;
+export type EventChainTruthState = (typeof EVENT_CHAIN_TRUTH_STATES)[number];
+
+export const EXTERNAL_CHECKPOINT_TRUTH_STATES = [
+  "NOT_SUBMITTED",
+  "ANCHOR_PENDING",
+  "SIGNED",
+  "ARCHIVED",
+  "ANCHORED",
+  "SIGN_FAILED",
+  "ARCHIVE_FAILED",
+  "INVALID",
+] as const;
+export type ExternalCheckpointTruthState = (typeof EXTERNAL_CHECKPOINT_TRUTH_STATES)[number];
+
+export const WITNESS_FRESHNESS_TRUTH_STATES = [
+  "CONSISTENT_CURRENT",
+  "CONSISTENT_BUT_OLDER",
+  "WITNESS_PENDING",
+  "WITNESS_UNAVAILABLE",
+  "ROLLBACK_DETECTED",
+  "FORK_DETECTED",
+  "TRUST_DOMAIN_UNVERIFIED",
+] as const;
+export type WitnessFreshnessTruthState = (typeof WITNESS_FRESHNESS_TRUTH_STATES)[number];
+
+export const TruthDimensionBaseSchema = z.object({
+  label: z.string().min(1),
+  proves: z.string().min(1),
+  does_not_prove: z.string().min(1),
+  updated_at: z.string().datetime().nullable(),
+  reference_id: z.string().nullable(),
+  warning: z.string().nullable(),
+});
+
+export const ConsoleEvidenceFiveTruthsSchema = z.object({
+  execution_outcome: TruthDimensionBaseSchema.extend({
+    state: z.enum(EXECUTION_OUTCOME_TRUTH_STATES),
+    effect_digest: z.string().nullable(),
+    affected_row_count: z.number().int().nonnegative().nullable(),
+  }),
+  target_readback: TruthDimensionBaseSchema.extend({
+    state: z.enum(TARGET_READBACK_TRUTH_STATES),
+    verification_status: z.string().nullable(),
+  }),
+  event_chain: TruthDimensionBaseSchema.extend({
+    state: z.enum(EVENT_CHAIN_TRUTH_STATES),
+    event_count: z.number().int().nonnegative(),
+    v2_events: z.number().int().nonnegative(),
+    legacy_v1_events: z.number().int().nonnegative(),
+    broken_at_sequence: z.number().int().positive().nullable(),
+  }),
+  external_checkpoint: TruthDimensionBaseSchema.extend({
+    state: z.enum(EXTERNAL_CHECKPOINT_TRUTH_STATES),
+    anchored_through_sequence: z.number().int().nonnegative(),
+    unanchored_tail_events: z.number().int().nonnegative(),
+    archive_version_id: z.string().nullable(),
+    retain_until_date: z.string().datetime().nullable(),
+  }),
+  witness_freshness: TruthDimensionBaseSchema.extend({
+    state: z.enum(WITNESS_FRESHNESS_TRUTH_STATES),
+    trust_domain: z.enum(WITNESS_TRUST_DOMAINS).nullable(),
+    witnessed_tree_size: z.number().int().positive().nullable(),
+    latest_known_tree_size: z.number().int().positive().nullable(),
+  }),
+});
+export type ConsoleEvidenceFiveTruths = z.infer<typeof ConsoleEvidenceFiveTruthsSchema>;
+
+// ---------------------------------------------------------------------------
+// 9. Server-Built EvidenceBundleV2 & Freshness Reference Contracts (D3)
+// ---------------------------------------------------------------------------
+
+export const EvidenceAnchorProofV2Schema = z.object({
+  leafOpening: CheckpointLeafOpeningV1Schema,
+  signedTreeHead: SignedTreeHeadV1Schema,
+  inclusionProof: MerkleInclusionProofV1Schema,
+  consistencyProof: MerkleConsistencyProofV1Schema.nullable(),
+  archiveRecord: CheckpointArchiveRecordV1Schema,
+  witnessReceipt: WitnessReceiptV1Schema.nullable(),
+});
+export type EvidenceAnchorProofV2 = z.infer<typeof EvidenceAnchorProofV2Schema>;
+
+export const EvidenceBundleEventV2Schema = z.object({
+  id: z.string().min(1),
+  tenant_id: z.string().min(1),
+  aggregate_id: z.string().min(1),
+  sequence: z.number().int().positive(),
+  hash_version: z.enum(["v1", "v2"]),
+  event_type: z.string().min(1),
+  actor_id: z.string().min(1),
+  actor_role: z.string().min(1),
+  payload: z.record(z.unknown()),
+  prev_hash: z.string().nullable(),
+  digest: z.string().min(1),
+  occurred_at: z.string().datetime(),
+});
+export type EvidenceBundleEventV2 = z.infer<typeof EvidenceBundleEventV2Schema>;
+
+export const EvidenceBundleV2Schema = z.object({
+  schema_version: z.literal(2),
+  export: z.object({
+    export_id: z.string().uuid(),
+    exported_at: z.string().datetime(),
+    protocol_version: z.literal(EVIDENCE_BUNDLE_PROTOCOL_V2),
+    producer: z.literal("Handrail"),
+    integrity_mode: z.enum(["STANDARD", "INVALID_FORENSIC_ONLY"]),
+  }),
+  proposal: z.object({
+    id: z.string().min(1),
+    tenant_id: z.string().min(1),
+    action: z.string().min(1),
+    action_name: z.string().min(1),
+    action_version: z.number().int().positive(),
+    environment_id: z.string().min(1),
+    environment: z.string().min(1),
+    mode: z.enum(["shadow", "live"]),
+    status: z.string().min(1),
+    terminal_reason: z.string().nullable(),
+    decision_source: z.string().nullable(),
+    reconciliation_required: z.boolean(),
+    parameters: z.record(z.unknown()),
+    request_digest: z.string().min(1),
+    preview_digest: z.string().nullable(),
+    target_set_digest: z.string().nullable(),
+    policy_version: z.number().int().nonnegative(),
+    policy_digest: z.string(),
+    expires_at: z.string().datetime(),
+    created_at: z.string().datetime(),
+    updated_at: z.string().datetime(),
+  }),
+  approval: z
+    .object({
+      id: z.string().min(1),
+      decision: z.enum(["approved", "rejected"]),
+      reviewer_id: z.string().min(1),
+      exact_preview_digest: z.string().nullable(),
+      policy_version: z.number().int().nonnegative().nullable(),
+      reason: z.string(),
+      approved_at: z.string().datetime(),
+      artifact: z.record(z.unknown()).nullable(),
+    })
+    .nullable(),
+  execution: z.object({
+    source_authenticity: z.literal("control_plane_recorded_source_record"),
+    receipts: z.array(
+      z.object({
+        id: z.string().min(1),
+        lease_id: z.string().min(1),
+        epoch: z.number().int().nonnegative(),
+        status: z.string().min(1),
+        receipt_id: z.string().nullable(),
+        affected_row_count: z.number().int().nonnegative(),
+        effect_digest: z.string().nullable(),
+        error_code: z.string().nullable(),
+        created_at: z.string().datetime(),
+      })
+    ),
+  }),
+  readback: z.object({
+    attempts: z.array(
+      z.object({
+        id: z.string().min(1),
+        edge_id: z.string().min(1),
+        lease_id: z.string().min(1),
+        lease_epoch: z.number().int().nonnegative(),
+        status: z.string().min(1),
+        verification_status: z.string().min(1),
+        target_receipt_digest: z.string().nullable(),
+        error_code: z.string().nullable(),
+        started_at: z.string().datetime(),
+        finished_at: z.string().datetime().nullable(),
+      })
+    ),
+    compensations: z.array(
+      z.object({
+        id: z.string().min(1),
+        status: z.string().min(1),
+        changed_columns: z.array(z.string()),
+        undo_digest: z.string().nullable(),
+        blocked_reason: z.string().nullable(),
+        actor_id: z.string().min(1),
+        created_at: z.string().datetime(),
+      })
+    ),
+  }),
+  events: z.array(EvidenceBundleEventV2Schema),
+  event_chain: z.object({
+    protocols: z.array(z.enum(["v1", "v2"])),
+    event_count: z.number().int().nonnegative(),
+    v2_events: z.number().int().nonnegative(),
+    legacy_v1_events: z.number().int().nonnegative(),
+    last_sequence: z.number().int().nonnegative(),
+    last_digest: z.string().nullable(),
+    chain_valid: z.boolean(),
+    broken_at_sequence: z.number().int().positive().nullable(),
+    failure_reason: z.string().nullable(),
+  }),
+  anchor_status: z.enum(EXTERNAL_CHECKPOINT_TRUTH_STATES),
+  anchored_through_sequence: z.number().int().nonnegative(),
+  unanchored_tail_events: z.number().int().nonnegative(),
+  anchor: EvidenceAnchorProofV2Schema.nullable(),
+  five_truths: ConsoleEvidenceFiveTruthsSchema,
+  checkpoint_key_history: z.array(TrustedPublicKeyEntryV1Schema),
+  witness_key_history: z.array(TrustedWitnessKeyEntryV1Schema),
+  trust: z.object({
+    bootstrap_required: z.literal(true),
+    root_fingerprint_sha256: z.string().regex(SHA256_HEX_REGEX).nullable(),
+    trust_store_version: z.number().int().positive().nullable(),
+    note: z.string().min(1),
+  }),
+  limitations: z.array(z.string()),
+  manifest: z.object({
+    algorithm: z.literal("SHA-256"),
+    canonicalization: z.literal(EVIDENCE_CANONICALIZATION_V1),
+    digest: z.string().regex(SHA256_HEX_REGEX),
+  }),
+});
+export type EvidenceBundleV2 = z.infer<typeof EvidenceBundleV2Schema>;
+
+export const LatestWitnessedTreeHeadFileV1Schema = z.object({
+  signed_tree_head: SignedTreeHeadV1Schema,
+  witness_receipt: WitnessReceiptV1Schema,
+  consistency_proof: MerkleConsistencyProofV1Schema.nullable().optional(),
+});
+export type LatestWitnessedTreeHeadFileV1 = z.infer<typeof LatestWitnessedTreeHeadFileV1Schema>;
+
+export const ProposalEvidenceStatusSummarySchema = z.object({
+  proposal_id: z.string().min(1),
+  anchor_status: z.enum(EXTERNAL_CHECKPOINT_TRUTH_STATES),
+  anchored_through_sequence: z.number().int().nonnegative(),
+  unanchored_tail_events: z.number().int().nonnegative(),
+  five_truths: ConsoleEvidenceFiveTruthsSchema,
+});
+export type ProposalEvidenceStatusSummary = z.infer<typeof ProposalEvidenceStatusSummarySchema>;

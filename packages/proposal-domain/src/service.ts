@@ -33,10 +33,14 @@ import {
   type AgentRunTrigger,
   type AgentRunUsage,
   type EdgeTaskAssignment,
+  type EvidenceBundleV2,
+  type ProposalEvidenceStatusSummary,
   type ProposalState,
   type RbacRole,
   type SignedApprovalArtifact,
+  type TrustedWitnessKeyEntryV1,
 } from "@handrail/contracts";
+import { buildServerEvidenceBundleV2, deriveConsoleEvidenceFiveTruths } from "./evidence-bundle.js";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
@@ -88,6 +92,11 @@ export interface ControlPlaneConfig {
   rateLimitWindowMs?: number;
   maxDelegationDepth?: number;
   onOutboxEnqueued?: (tenantId: string, environmentId: string) => void;
+  /** Optional read-only provider for locally persisted witness public keys (D3; never calls remote AWS on GET). */
+  witnessKeysProvider?: () => Promise<TrustedWitnessKeyEntryV1[]> | TrustedWitnessKeyEntryV1[];
+  /** Optional out-of-band pinned trust store root fingerprint & version metadata. */
+  trustRootFingerprintSha256?: string | null;
+  trustStoreVersion?: number | null;
 }
 
 export interface AuthenticatedAgent {
@@ -535,14 +544,31 @@ export class ControlPlaneService {
     ) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
-    const [snapshot, approval, executions, attempts, compensations, environment] = await Promise.all([
-      this.store.getSnapshot(tenantId, proposalId),
-      this.store.getLatestApproval(tenantId, proposalId),
-      this.store.listExecutionRecords ? this.store.listExecutionRecords(tenantId, proposalId) : Promise.resolve([]),
-      this.store.listExecutionAttempts ? this.store.listExecutionAttempts(tenantId, proposalId) : Promise.resolve([]),
-      this.store.listCompensationRecords ? this.store.listCompensationRecords(tenantId, proposalId) : Promise.resolve([]),
-      this.store.getEnvironmentById(tenantId, proposal.environment_id),
-    ]);
+    const [snapshot, approval, executions, attempts, compensations, environment, events, anchors, outboxRows, maxTreeSize] =
+      await Promise.all([
+        this.store.getSnapshot(tenantId, proposalId),
+        this.store.getLatestApproval(tenantId, proposalId),
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(tenantId, proposalId) : Promise.resolve([]),
+        this.store.getEnvironmentById(tenantId, proposal.environment_id),
+        this.store.getAuditEvents(tenantId, proposalId),
+        this.store.listCheckpointAnchors ? this.store.listCheckpointAnchors(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCheckpointOutboxForAggregates
+          ? this.store.listCheckpointOutboxForAggregates(tenantId, [proposalId])
+          : Promise.resolve([]),
+        this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(tenantId) : Promise.resolve(null),
+      ]);
+    const derived = deriveConsoleEvidenceFiveTruths({
+      proposal,
+      executions,
+      attempts,
+      compensations,
+      events,
+      anchors,
+      outboxRows,
+      latestKnownTreeSize: maxTreeSize,
+    });
     return {
       proposal,
       snapshot,
@@ -558,6 +584,7 @@ export class ControlPlaneService {
             kill_switch_state: environment.kill_switch_state,
           }
         : null,
+      evidence_assurance: derived.fiveTruths,
     };
   }
 
@@ -1875,9 +1902,173 @@ export class ControlPlaneService {
         created_at: k.created_at,
       })),
       limitations: [
-        "Key history reflects Control Plane database state and is not yet externally signed or anchored (Track 2/3, ADR-015). Auditors must pin trusted public keys out-of-band before offline verification.",
+        "Key history reflects Control Plane database state and is not an independent trust root (ADR-015, D3.4). Auditors must pin an independently signed EvidenceTrustStoreV1 and root fingerprint out-of-band before offline verification.",
       ],
     };
+  }
+
+  /**
+   * Server-side deterministic EvidenceBundleV2 export (ADR-015, D3.1/D3.2).
+   * - Tenant-scoped from authenticated human session; non-disclosing 404 on cross-tenant IDs.
+   * - Standard export requires auditor, security_admin, or org_owner; fails closed (409) if stored chain is corrupt.
+   * - Forensic export (?forensic=true) requires elevated security_admin or org_owner and marks bundle INVALID_FORENSIC_ONLY.
+   * - Uses persisted D1/D2 records only; performs ZERO remote AWS KMS/S3 calls.
+   */
+  async exportProposalEvidenceBundle(
+    human: AuthenticatedHuman,
+    proposalId: string,
+    options: { forensic?: boolean } = {}
+  ): Promise<{ bundle: EvidenceBundleV2; forensic: boolean; chain_verified: boolean }> {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Evidence bundle export requires auditor, security_admin, or org_owner");
+    }
+    const forensic = Boolean(options.forensic);
+    if (forensic && !hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        "Forensic evidence export requires security_admin or org_owner"
+      );
+    }
+
+    const proposal = await this.store.getProposal(human.tenantId, proposalId);
+    if (!proposal) {
+      throw new HandrailError("NOT_FOUND", "Proposal not found");
+    }
+
+    const [environment, approval, executions, attempts, compensations, events, anchors, outboxRows, signingKeys, maxTreeSize, witnessKeys] =
+      await Promise.all([
+        this.store.getEnvironmentById(human.tenantId, proposal.environment_id),
+        this.store.getLatestApproval(human.tenantId, proposalId),
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.getAuditEvents(human.tenantId, proposalId),
+        this.store.listCheckpointAnchors ? this.store.listCheckpointAnchors(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCheckpointOutboxForAggregates
+          ? this.store.listCheckpointOutboxForAggregates(human.tenantId, [proposalId])
+          : Promise.resolve([]),
+        this.store.getSigningKeys(true),
+        this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(human.tenantId) : Promise.resolve(null),
+        this.config.witnessKeysProvider ? Promise.resolve(this.config.witnessKeysProvider()) : Promise.resolve([]),
+      ]);
+
+    const built = buildServerEvidenceBundleV2({
+      proposal,
+      environment,
+      approval,
+      executions,
+      attempts,
+      compensations,
+      events,
+      anchors,
+      outboxRows,
+      signingKeys,
+      witnessKeys,
+      latestKnownTreeSize: maxTreeSize,
+      trustRootFingerprintSha256: this.config.trustRootFingerprintSha256 ?? null,
+      trustStoreVersion: this.config.trustStoreVersion ?? null,
+      forensic,
+      exportedAtIso: this.now().toISOString(),
+    });
+
+    if (!built.chainVerified && !forensic) {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        `Evidence bundle export blocked: stored audit event chain failed verification at sequence #${
+          built.bundle.event_chain.broken_at_sequence ?? "?"
+        }. Use ?forensic=true as security_admin/org_owner to download an explicitly marked INVALID_FORENSIC_ONLY export.`
+      );
+    }
+
+    return {
+      bundle: built.bundle,
+      forensic: forensic && !built.chainVerified,
+      chain_verified: built.chainVerified,
+    };
+  }
+
+  /**
+   * Bounded batched five-truths evidence assurance status lookup (D4.6).
+   * Avoids N+1 queries and omits non-tenant IDs without disclosing cross-tenant existence.
+   */
+  async getEvidenceStatusBatch(
+    human: AuthenticatedHuman,
+    proposalIds: string[]
+  ): Promise<{ statuses: Record<string, ProposalEvidenceStatusSummary> }> {
+    const uniqueIds = Array.from(new Set(proposalIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0 || uniqueIds.length > 50) {
+      throw new HandrailError("INVALID_REQUEST", "proposal_ids must contain between 1 and 50 identifiers");
+    }
+    for (const id of uniqueIds) {
+      if (id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+        throw new HandrailError("INVALID_REQUEST", `Invalid proposal identifier '${id}'`);
+      }
+    }
+
+    const [allTenantProposals, allTenantEvents, anchors, outboxRows, maxTreeSize] = await Promise.all([
+      this.store.listProposals(human.tenantId),
+      this.store.getAllTenantAuditEvents(human.tenantId),
+      this.store.listCheckpointAnchorsForAggregates
+        ? this.store.listCheckpointAnchorsForAggregates(human.tenantId, uniqueIds)
+        : Promise.resolve([]),
+      this.store.listCheckpointOutboxForAggregates
+        ? this.store.listCheckpointOutboxForAggregates(human.tenantId, uniqueIds)
+        : Promise.resolve([]),
+      this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(human.tenantId) : Promise.resolve(null),
+    ]);
+
+    const wantedSet = new Set(uniqueIds);
+    const matchingProposals = allTenantProposals.filter((p) => wantedSet.has(p.id));
+
+    const eventsByAgg = new Map<string, typeof allTenantEvents>();
+    for (const ev of allTenantEvents) {
+      if (!wantedSet.has(ev.aggregate_id)) continue;
+      const list = eventsByAgg.get(ev.aggregate_id) ?? [];
+      list.push(ev);
+      eventsByAgg.set(ev.aggregate_id, list);
+    }
+
+    const anchorsByAgg = new Map<string, typeof anchors>();
+    for (const a of anchors) {
+      const list = anchorsByAgg.get(a.aggregate_id) ?? [];
+      list.push(a);
+      anchorsByAgg.set(a.aggregate_id, list);
+    }
+
+    const outboxByAgg = new Map<string, typeof outboxRows>();
+    for (const o of outboxRows) {
+      const list = outboxByAgg.get(o.aggregate_id) ?? [];
+      list.push(o);
+      outboxByAgg.set(o.aggregate_id, list);
+    }
+
+    const statuses: Record<string, ProposalEvidenceStatusSummary> = {};
+    for (const proposal of matchingProposals) {
+      const [executions, attempts, compensations] = await Promise.all([
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(human.tenantId, proposal.id) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(human.tenantId, proposal.id) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(human.tenantId, proposal.id) : Promise.resolve([]),
+      ]);
+      const derived = deriveConsoleEvidenceFiveTruths({
+        proposal,
+        executions,
+        attempts,
+        compensations,
+        events: eventsByAgg.get(proposal.id) ?? [],
+        anchors: anchorsByAgg.get(proposal.id) ?? [],
+        outboxRows: outboxByAgg.get(proposal.id) ?? [],
+        latestKnownTreeSize: maxTreeSize,
+      });
+      statuses[proposal.id] = {
+        proposal_id: proposal.id,
+        anchor_status: derived.anchorStatus,
+        anchored_through_sequence: derived.anchoredThroughSequence,
+        unanchored_tail_events: derived.unanchoredTailEvents,
+        five_truths: derived.fiveTruths,
+      };
+    }
+
+    return { statuses };
   }
 
   async registerWebhook(human: AuthenticatedHuman, url: string, secret: string) {

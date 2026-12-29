@@ -1,7 +1,7 @@
 # ADR-015 — Independent Evidence Anchoring and Verifiable Checkpoints
 
-**Status:** Accepted — D1 + D2 Protocol & Architecture Baseline (D1 and D2 local implementation in `DPRC-1`; production qualification requires D3–D5 and real two-account AWS staging verification)  
-**Date:** 2026-12-28  
+**Status:** Accepted — D1 + D2 + D3 + D4 Local Baseline in `DPRC-1` (production qualification requires D5 real two-account AWS staging verification and full remote CI)  
+**Date:** 2026-12-29  
 **Decision owners:** Handrail architecture owner, Control Plane owner, Security owner  
 **Applies to:** Audit event hashing (`handrail.audit-event.v2`), signing-key lifecycle, independent checkpoint anchoring (`handrail.checkpoint-leaf.v1`, `handrail.signed-tree-head.v1`, `handrail.checkpoint-archive.v1`, `handrail.witness-receipt.v1`), portable evidence exports (`handrail.evidence-bundle.v2`), and offline verification (`@handrail/verify`)  
 **Companion ADR:** ADR-014 (Target Outcome Reconciliation) remains a separate, unratified draft and is not merged into this decision.  
@@ -184,8 +184,8 @@ Console views distinguish six separate dimensions:
 
 ## 4. Phased Delivery Roadmap
 
-- **PR-D1 (Current):** `handrail.audit-event.v2` canonical hashing, golden vectors, PG16 (`010_`) + SQLite (`008_`) migrations for `hash_version` and `signing_keys` lifecycle, store/worker/export/verifier/web v2 verification, and `exportAudit` stored-digest verification fix.
-- **PR-D2:** RFC 9162 Merkle engine, independent Checkpoint Service (`apps/checkpoint-service`), transactional checkpoint outbox + coalescing worker, AWS KMS Ed25519 signer adapter, and S3 Object Lock storage adapter.
-- **PR-D3:** `@handrail/verify` public-key-only checkpoint/inclusion/consistency verification, server-side signed bundle v2 export endpoint, and key-history distribution endpoint.
-- **PR-D4:** Console 5-dimension truthfulness UI, degraded-anchor disclosure, browser WebCrypto bundle v2 verification, and key rotation/compromise/recovery runbooks.
-- **PR-D5:** Live AWS Account A + Account B (`ap-south-1`) staging qualification proving KMS `ED25519_SHA_512` offline verification, S3 Object Lock `COMPLIANCE` deletion denial, and anchor latency SLO measurement.
+- **PR-D1 (Local baseline `cb9dd65`):** `handrail.audit-event.v2` canonical hashing, golden vectors, PG16 (`010_`) + SQLite (`008_`) migrations for `hash_version` and `signing_keys` lifecycle, store/worker/export/verifier/web v2 verification, and `exportAudit` stored-digest verification fix.
+- **PR-D2 (Local baseline `5f384b9`):** RFC 9162 Merkle engine, independent Checkpoint Service (`apps/checkpoint-service`), transactional checkpoint outbox + coalescing worker, AWS KMS Ed25519 signer adapter, S3 Object Lock storage adapter, SQS FIFO adapter, durable Witness interface, and operational runbooks.
+- **PR-D3 (Local in `DPRC-1`):** Server-side `EvidenceBundleV2` export (`GET /v1/change-proposals/:id/evidence-bundle`), bounded batched `GET /v1/evidence/status`, signed `EvidenceTrustStoreV1` public-key bootstrap, and zero-dependency `@handrail/verify` CLI v2 public-key-only verification with freshness checks and exit codes `0/1/2/3/64`.
+- **PR-D4 (Local in `DPRC-1`):** Operator console five-truths `EvidenceAssurancePanel`, degraded/unwitnessed/corrupt/fork/forensic states, `ExecutionInspector` & `EvidencePage` server export integration, and local browser Web Crypto v2 offline verifier.
+- **PR-D5 (Pending):** Live AWS Account A + Account B (`ap-south-1`) staging qualification proving KMS `ED25519_SHA_512` offline verification, S3 Object Lock `COMPLIANCE` deletion denial, independent external witness trust domain, and anchor latency SLO measurement.

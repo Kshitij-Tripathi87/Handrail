@@ -35,6 +35,10 @@ export const HANDRAIL_CORE_METRICS = [
   "handrail_checkpoint_anchored_total",
   "handrail_checkpoint_degraded_unwitnessed_total",
   "handrail_checkpoint_reconcile_failed_total",
+  "handrail_evidence_bundle_export_total",
+  "handrail_evidence_chain_invalid_total",
+  "handrail_evidence_proof_verification_failures_total",
+  "handrail_evidence_key_trust_failures_total",
 ] as const;
 
 export type HandrailCounterName = (typeof HANDRAIL_CORE_METRICS)[number];
@@ -43,7 +47,8 @@ export type HandrailHistogramName =
   | "handrail_proposal_execution_duration_ms"
   | "handrail_edge_heartbeat_age_ms"
   | "handrail_api_request_duration_ms"
-  | "handrail_model_call_duration_ms";
+  | "handrail_model_call_duration_ms"
+  | "handrail_evidence_bundle_export_duration_ms";
 
 export const DEFAULT_HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
 
