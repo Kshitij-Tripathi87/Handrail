@@ -534,7 +534,10 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
       treeSize: Number(row.tree_size),
       rootHash: String(row.root_hash),
       lastBatchId: row.last_batch_id ? String(row.last_batch_id) : null,
-      updatedAt: new Date(String(row.updated_at)).toISOString(),
+      updatedAt:
+        row.updated_at instanceof Date
+          ? row.updated_at.toISOString()
+          : new Date(String(row.updated_at)).toISOString(),
     };
   }
 

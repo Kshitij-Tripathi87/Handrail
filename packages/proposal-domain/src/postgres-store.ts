@@ -94,6 +94,23 @@ function parseJsonField<T>(val: unknown): T {
   return typeof val === "string" ? (JSON.parse(val) as T) : (val as T);
 }
 
+/**
+ * Converts a PostgreSQL `timestamptz` value returned by `pg` (usually a JS Date)
+ * or an ISO string into a Date without going through `Date.prototype.toString()`,
+ * which truncates sub-second milliseconds.
+ */
+export function toPgDate(val: unknown): Date {
+  return val instanceof Date ? val : new Date(String(val));
+}
+
+/**
+ * Converts a PostgreSQL `timestamptz` value into exact UTC RFC 3339 millisecond
+ * precision (`YYYY-MM-DDTHH:mm:ss.sssZ`), preserving milliseconds for v2 audit hashing.
+ */
+export function toPgIso(val: unknown): string {
+  return toPgDate(val).toISOString();
+}
+
 function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
   return {
     id: String(r.id),
@@ -121,10 +138,10 @@ function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
     idempotency_key_hash: String(r.idempotency_key_hash),
     reason: String(r.reason),
     revision: Number(r.revision),
-    expires_at: new Date(String(r.expires_at)).toISOString(),
-    undo_expires_at: r.undo_expires_at ? new Date(String(r.undo_expires_at)).toISOString() : null,
-    created_at: new Date(String(r.created_at)).toISOString(),
-    updated_at: new Date(String(r.updated_at)).toISOString(),
+    expires_at: toPgIso(r.expires_at),
+    undo_expires_at: r.undo_expires_at ? toPgIso(r.undo_expires_at) : null,
+    created_at: toPgIso(r.created_at),
+    updated_at: toPgIso(r.updated_at),
   };
 }
 
@@ -139,9 +156,9 @@ function mapPgOutbox(r: Record<string, unknown>): OutboxEventRow {
     lease_id: r.lease_id ? String(r.lease_id) : null,
     lease_token: r.lease_token ? String(r.lease_token) : null,
     epoch: Number(r.epoch),
-    lease_expires_at: r.lease_expires_at ? new Date(String(r.lease_expires_at)).toISOString() : null,
+    lease_expires_at: r.lease_expires_at ? toPgIso(r.lease_expires_at) : null,
     attempts: Number(r.attempts),
-    next_attempt_at: new Date(String(r.next_attempt_at)).toISOString(),
+    next_attempt_at: toPgIso(r.next_attempt_at),
     priority: r.priority !== undefined ? Number(r.priority) : 0,
     dead_letter_reason: r.dead_letter_reason ? String(r.dead_letter_reason) : null,
     last_error_code: r.last_error_code ? String(r.last_error_code) : null,
@@ -153,9 +170,9 @@ function mapPgOutbox(r: Record<string, unknown>): OutboxEventRow {
       ? { reconciliation_generation: Number(r.reconciliation_generation) }
       : {}),
     ...(r.last_recovery_at !== undefined
-      ? { last_recovery_at: r.last_recovery_at ? new Date(String(r.last_recovery_at)).toISOString() : null }
+      ? { last_recovery_at: r.last_recovery_at ? toPgIso(r.last_recovery_at) : null }
       : {}),
-    created_at: new Date(String(r.created_at)).toISOString(),
+    created_at: toPgIso(r.created_at),
   };
 }
 
@@ -174,9 +191,9 @@ function mapPgAgentRun(r: Record<string, unknown>): AgentRunRow {
     current_step: Number(r.current_step),
     cancel_requested: Boolean(r.cancel_requested),
     last_error: r.last_error ? String(r.last_error) : null,
-    created_at: new Date(String(r.created_at)).toISOString(),
-    updated_at: new Date(String(r.updated_at)).toISOString(),
-    expires_at: new Date(String(r.expires_at)).toISOString(),
+    created_at: toPgIso(r.created_at),
+    updated_at: toPgIso(r.updated_at),
+    expires_at: toPgIso(r.expires_at),
   };
 }
 
@@ -196,9 +213,9 @@ function mapPgDelegation(r: Record<string, unknown>): DelegationChainRow {
     allowed_actions: parseJsonField<string[]>(r.allowed_actions_json),
     max_calls: Number(r.max_calls),
     used_calls: Number(r.used_calls),
-    expires_at: new Date(String(r.expires_at)).toISOString(),
-    revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-    created_at: new Date(String(r.created_at)).toISOString(),
+    expires_at: toPgIso(r.expires_at),
+    revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+    created_at: toPgIso(r.created_at),
   };
 }
 
@@ -440,12 +457,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         public_key_pem: String(r.public_key_pem),
         purpose: (r.purpose ? String(r.purpose) : "approval") as SigningKeyPurpose,
         status: r.status as SigningKeyRow["status"],
-        not_before: r.not_before ? new Date(String(r.not_before)).toISOString() : null,
-        not_after: r.not_after ? new Date(String(r.not_after)).toISOString() : null,
-        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-        compromised_at: r.compromised_at ? new Date(String(r.compromised_at)).toISOString() : null,
+        not_before: r.not_before ? toPgIso(r.not_before) : null,
+        not_after: r.not_after ? toPgIso(r.not_after) : null,
+        revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+        compromised_at: r.compromised_at ? toPgIso(r.compromised_at) : null,
         revocation_reason: r.revocation_reason ? String(r.revocation_reason) : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     }
 
@@ -460,11 +477,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       purpose: "approval",
       status: r.status as SigningKeyRow["status"],
       not_before: null,
-      not_after: r.not_after ? new Date(String(r.not_after)).toISOString() : null,
+      not_after: r.not_after ? toPgIso(r.not_after) : null,
       revoked_at: null,
       compromised_at: null,
       revocation_reason: null,
-      created_at: new Date(String(r.created_at)).toISOString(),
+      created_at: toPgIso(r.created_at),
     }));
     return purpose ? mapped.filter((k) => k.purpose === purpose) : mapped;
   }
@@ -553,7 +570,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         write_enabled: Boolean(r.write_enabled),
         kill_switch_state: Boolean(r.kill_switch_state),
         kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
-        updated_at: new Date(String(r.updated_at)).toISOString(),
+        updated_at: toPgIso(r.updated_at),
       };
     });
   }
@@ -573,7 +590,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         write_enabled: Boolean(r.write_enabled),
         kill_switch_state: Boolean(r.kill_switch_state),
         kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
-        updated_at: new Date(String(r.updated_at)).toISOString(),
+        updated_at: toPgIso(r.updated_at),
       };
     });
   }
@@ -661,7 +678,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         status: r.status as "active" | "disabled",
         mfa_verified: Boolean(r.mfa_verified),
         password_hash: r.password_hash ? String(r.password_hash) : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -679,7 +696,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         status: r.status as "active" | "disabled",
         mfa_verified: Boolean(r.mfa_verified),
         password_hash: r.password_hash ? String(r.password_hash) : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -781,7 +798,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           status: row.status as "active" | "disabled",
           mfa_verified: Boolean(row.mfa_verified),
           password_hash: row.password_hash ? String(row.password_hash) : null,
-          created_at: new Date(String(row.created_at)).toISOString(),
+          created_at: toPgIso(row.created_at),
         },
         roles: activeRoles,
       };
@@ -801,9 +818,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       token_hash: String(r.token_hash),
       audience: String(r.audience),
       scopes: parseJsonField<string[]>(r.scopes_json),
-      expires_at: new Date(String(r.expires_at)).toISOString(),
-      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
+      expires_at: toPgIso(r.expires_at),
+      revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+      created_at: toPgIso(r.created_at),
     };
   }
 
@@ -824,9 +841,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         token_hash: String(r.token_hash),
         audience: String(r.audience),
         scopes: parseJsonField<string[]>(r.scopes_json),
-        expires_at: new Date(String(r.expires_at)).toISOString(),
-        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        expires_at: toPgIso(r.expires_at),
+        revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -845,9 +862,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         token_hash: String(r.token_hash),
         audience: String(r.audience),
         scopes: parseJsonField<string[]>(r.scopes_json),
-        expires_at: new Date(String(r.expires_at)).toISOString(),
-        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        expires_at: toPgIso(r.expires_at),
+        revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -881,7 +898,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         definition: parseJsonField<ActionDefinition>(r.definition_json),
         max_rows: Number(r.max_rows),
         enabled: Boolean(r.enabled),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -908,7 +925,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         definition: parseJsonField<ActionDefinition>(r.definition_json),
         max_rows: Number(r.max_rows),
         enabled: Boolean(r.enabled),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -950,9 +967,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         rules: parseJsonField<PolicyRuleSetV2>(r.rules_json),
         signature: String(r.signature),
         kid: String(r.kid),
-        valid_until: new Date(String(r.valid_until)).toISOString(),
+        valid_until: toPgIso(r.valid_until),
         published_by: String(r.published_by),
-        published_at: new Date(String(r.published_at)).toISOString(),
+        published_at: toPgIso(r.published_at),
       };
     });
   }
@@ -972,9 +989,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         rules: parseJsonField<PolicyRuleSetV2>(r.rules_json),
         signature: String(r.signature),
         kid: String(r.kid),
-        valid_until: new Date(String(r.valid_until)).toISOString(),
+        valid_until: toPgIso(r.valid_until),
         published_by: String(r.published_by),
-        published_at: new Date(String(r.published_at)).toISOString(),
+        published_at: toPgIso(r.published_at),
       }));
     });
   }
@@ -1214,7 +1231,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         row_count: Number(r.row_count),
         pk_set_digest: String(r.pk_set_digest),
         redacted_diff: parseJsonField<ProposalSnapshotRow["redacted_diff"]>(r.redacted_diff_json),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -1237,9 +1254,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         policy_version: Number(r.policy_version),
         artifact_json: r.artifact_json ? parseJsonField<Record<string, unknown>>(r.artifact_json) : null,
         reason: String(r.reason),
-        consumed_at: r.consumed_at ? new Date(String(r.consumed_at)).toISOString() : null,
-        expires_at: new Date(String(r.expires_at)).toISOString(),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        consumed_at: r.consumed_at ? toPgIso(r.consumed_at) : null,
+        expires_at: toPgIso(r.expires_at),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -1526,7 +1543,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         payload: parseJsonField<Record<string, unknown>>(r.payload_json),
         prev_hash: r.prev_hash ? String(r.prev_hash) : null,
         digest: String(r.digest),
-        occurred_at: new Date(String(r.occurred_at)).toISOString(),
+        occurred_at: toPgIso(r.occurred_at),
       }));
     });
   }
@@ -1560,7 +1577,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         payload: parseJsonField<Record<string, unknown>>(r.payload_json),
         prev_hash: r.prev_hash ? String(r.prev_hash) : null,
         digest: String(r.digest),
-        occurred_at: new Date(String(r.occurred_at)).toISOString(),
+        occurred_at: toPgIso(r.occurred_at),
       }));
       const nextCursor = hasMore && events.length > 0 ? events[events.length - 1].sequence : null;
       return { events, nextCursor };
@@ -1628,7 +1645,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         max_rpm: Number(r.max_rpm),
         max_burst: Number(r.max_burst),
         max_daily_ai_cost_micros: Number(r.max_daily_ai_cost_micros),
-        updated_at: new Date(String(r.updated_at)).toISOString(),
+        updated_at: toPgIso(r.updated_at),
       };
     });
   }
@@ -1756,9 +1773,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             policy_version: Number(appRow.policy_version),
             artifact_json: appRow.artifact_json ? parseJsonField<Record<string, unknown>>(appRow.artifact_json) : null,
             reason: String(appRow.reason),
-            consumed_at: appRow.consumed_at ? new Date(String(appRow.consumed_at)).toISOString() : null,
-            expires_at: new Date(String(appRow.expires_at)).toISOString(),
-            created_at: new Date(String(appRow.created_at)).toISOString(),
+            consumed_at: appRow.consumed_at ? toPgIso(appRow.consumed_at) : null,
+            expires_at: toPgIso(appRow.expires_at),
+            created_at: toPgIso(appRow.created_at),
           }
         : null;
 
@@ -1818,10 +1835,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         error_code: r.error_code ? String(r.error_code) : null,
         ...(r.stage !== undefined ? { stage: r.stage ? String(r.stage) : null } : {}),
         ...(r.last_heartbeat_at !== undefined
-          ? { last_heartbeat_at: r.last_heartbeat_at ? new Date(String(r.last_heartbeat_at)).toISOString() : null }
+          ? { last_heartbeat_at: r.last_heartbeat_at ? toPgIso(r.last_heartbeat_at) : null }
           : {}),
-        started_at: new Date(String(r.started_at)).toISOString(),
-        finished_at: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
+        started_at: toPgIso(r.started_at),
+        finished_at: r.finished_at ? toPgIso(r.finished_at) : null,
       };
     });
   }
@@ -1849,7 +1866,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         task_type: r.task_type as EdgeTaskType,
         completion_digest: String(r.completion_digest),
         response: parseJsonField<Record<string, unknown>>(r.response_json),
-        accepted_at: new Date(String(r.accepted_at)).toISOString(),
+        accepted_at: toPgIso(r.accepted_at),
       };
     });
   }
@@ -1898,7 +1915,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
                 task_type: r.task_type as EdgeTaskType,
                 completion_digest: String(r.completion_digest),
                 response: parseJsonField<Record<string, unknown>>(r.response_json),
-                accepted_at: new Date(String(r.accepted_at)).toISOString(),
+                accepted_at: toPgIso(r.accepted_at),
               },
             }
           : {}),
@@ -1932,7 +1949,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       if (Number(row.epoch) !== params.epoch) {
         return { ok: false, reason: "stale_epoch" };
       }
-      if (row.lease_expires_at && new Date(String(row.lease_expires_at)) <= new Date(params.nowIso)) {
+      if (row.lease_expires_at && toPgDate(row.lease_expires_at) <= new Date(params.nowIso)) {
         return { ok: false, reason: "lease_expired" };
       }
 
@@ -2175,7 +2192,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         if (
           sl.task_type === "PREVIEW" &&
           sl.status === "PROPOSED" &&
-          new Date(String(sl.expires_at)) > new Date(params.nowIso) &&
+          toPgDate(sl.expires_at) > new Date(params.nowIso) &&
           Number(sl.attempts) < 3
         ) {
           const existingPreview = await client.query<{ id: string }>(
@@ -2510,7 +2527,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         proposal_id: r.proposal_id ? String(r.proposal_id) : null,
         error_code: r.error_code ? String(r.error_code) : null,
         duration_ms: Number(r.duration_ms),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -2550,7 +2567,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         step_index: Number(r.step_index),
         state_digest: String(r.state_digest),
         snapshot_redacted: parseJsonField<Record<string, unknown>>(r.snapshot_redacted_json),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       };
     });
   }
@@ -2588,7 +2605,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         record_type: String(r.record_type),
         payload_redacted: parseJsonField<Record<string, unknown>>(r.payload_redacted_json),
         digest: String(r.digest),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -2947,9 +2964,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       lifecycle_status: String(r.lifecycle_status) as OrganizationLifecycleState,
       idp_issuer: r.idp_issuer ? String(r.idp_issuer) : null,
       legal_hold: Boolean(r.legal_hold),
-      closed_at: r.closed_at ? new Date(String(r.closed_at)).toISOString() : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-      updated_at: new Date(String(r.updated_at)).toISOString(),
+      closed_at: r.closed_at ? toPgIso(r.closed_at) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
     };
   }
 
@@ -3150,7 +3167,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   private mapPgInvitation(r: Record<string, unknown>, nowIso: string): OrganizationInvitationRow {
-    const expiresIso = new Date(String(r.expires_at)).toISOString();
+    const expiresIso = toPgIso(r.expires_at);
     let status = String(r.status) as InvitationStatus;
     if (status === "pending" && expiresIso <= nowIso) status = "expired";
     return {
@@ -3163,11 +3180,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       invited_by_user_id: String(r.invited_by_user_id),
       accepted_by_user_id: r.accepted_by_user_id ? String(r.accepted_by_user_id) : null,
       expires_at: expiresIso,
-      accepted_at: r.accepted_at ? new Date(String(r.accepted_at)).toISOString() : null,
+      accepted_at: r.accepted_at ? toPgIso(r.accepted_at) : null,
       revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
-      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-      updated_at: new Date(String(r.updated_at)).toISOString(),
+      revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
     };
   }
 
@@ -3298,7 +3315,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       if (status !== "pending") {
         throw new HandrailError("STATE_CONFLICT", `Invitation is no longer pending (status: ${status})`);
       }
-      const expiresIso = new Date(String(inv.expires_at)).toISOString();
+      const expiresIso = toPgIso(inv.expires_at);
       if (expiresIso <= params.nowIso) {
         await client.query(`UPDATE organization_invitations SET status = 'expired', updated_at = $1 WHERE id = $2`, [
           params.nowIso,
@@ -3562,8 +3579,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       membership_status: String(r.membership_status) as MembershipStatus,
       user_status: String(r.user_status) as "active" | "disabled",
       roles,
-      created_at: new Date(String(r.created_at)).toISOString(),
-      updated_at: new Date(String(r.updated_at)).toISOString(),
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
     };
   }
 
@@ -3621,8 +3638,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           membership_status: String(r.membership_status) as MembershipStatus,
           user_status: String(r.user_status) as "active" | "disabled",
           roles,
-          created_at: new Date(String(r.created_at)).toISOString(),
-          updated_at: new Date(String(r.updated_at)).toISOString(),
+          created_at: toPgIso(r.created_at),
+          updated_at: toPgIso(r.updated_at),
         };
       });
       return { members, nextCursor: hasMore ? members[members.length - 1].user_id : null };
@@ -3701,10 +3718,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
         grant_source: String(r.grant_source) as RoleGrantSource,
         grant_reason: r.grant_reason ? String(r.grant_reason) : null,
-        granted_at: new Date(String(r.granted_at)).toISOString(),
-        expires_at: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
+        granted_at: toPgIso(r.granted_at),
+        expires_at: r.expires_at ? toPgIso(r.expires_at) : null,
         revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
-        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+        revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
       }));
     });
   }
@@ -3776,10 +3793,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         granted_by_user_id: r.granted_by_user_id ? String(r.granted_by_user_id) : null,
         grant_source: String(r.grant_source) as RoleGrantSource,
         grant_reason: r.grant_reason ? String(r.grant_reason) : null,
-        granted_at: new Date(String(r.granted_at)).toISOString(),
-        expires_at: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
+        granted_at: toPgIso(r.granted_at),
+        expires_at: r.expires_at ? toPgIso(r.expires_at) : null,
         revoked_by_user_id: r.revoked_by_user_id ? String(r.revoked_by_user_id) : null,
-        revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+        revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
       }));
       return { member: updated, bindings };
     });
@@ -3861,7 +3878,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         write_enabled: Boolean(r.write_enabled),
         kill_switch_state: Boolean(r.kill_switch_state),
         kill_switch_reason: r.kill_switch_reason ? String(r.kill_switch_reason) : null,
-        updated_at: new Date(String(r.updated_at)).toISOString(),
+        updated_at: toPgIso(r.updated_at),
       }));
     });
   }
@@ -3948,7 +3965,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         environment_id: String(r.environment_id),
         edge_name: String(r.edge_name),
         bundle_version: Number(r.bundle_version),
-        last_heartbeat_at: r.last_heartbeat_at ? new Date(String(r.last_heartbeat_at)).toISOString() : null,
+        last_heartbeat_at: r.last_heartbeat_at ? toPgIso(r.last_heartbeat_at) : null,
         status: String(r.status),
       }));
     });
@@ -4027,7 +4044,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         affected_row_count: Number(r.affected_row_count),
         effect_digest: r.effect_digest ? String(r.effect_digest) : null,
         error_code: r.error_code ? String(r.error_code) : null,
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -4051,8 +4068,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         verification_status: String(r.verification_status) as ExecutionAttemptRow["verification_status"],
         target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
         error_code: r.error_code ? String(r.error_code) : null,
-        started_at: new Date(String(r.started_at)).toISOString(),
-        finished_at: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
+        started_at: toPgIso(r.started_at),
+        finished_at: r.finished_at ? toPgIso(r.finished_at) : null,
       }));
     });
   }
@@ -4072,7 +4089,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         undo_digest: r.undo_digest ? String(r.undo_digest) : null,
         blocked_reason: r.blocked_reason ? String(r.blocked_reason) : null,
         actor_id: String(r.actor_id),
-        created_at: new Date(String(r.created_at)).toISOString(),
+        created_at: toPgIso(r.created_at),
       }));
     });
   }
@@ -4251,10 +4268,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       key_id: String(r.key_id),
       token_hash: String(r.token_hash),
       shadow_only: Boolean(r.shadow_only),
-      expires_at: new Date(String(r.expires_at)).toISOString(),
-      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      expires_at: toPgIso(r.expires_at),
+      revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
       created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
+      created_at: toPgIso(r.created_at),
     };
   }
 
@@ -4469,11 +4486,11 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       attempts: Number(r.attempts),
       maxAttempts: Number(r.max_attempts),
       leaseId: r.lease_id ? String(r.lease_id) : null,
-      leaseExpiresAt: r.lease_expires_at ? new Date(String(r.lease_expires_at)).toISOString() : null,
-      nextAttemptAt: new Date(String(r.next_attempt_at)).toISOString(),
-      createdAt: new Date(String(r.created_at)).toISOString(),
-      expiresAt: new Date(String(r.expires_at)).toISOString(),
-      deliveredAt: r.delivered_at ? new Date(String(r.delivered_at)).toISOString() : null,
+      leaseExpiresAt: r.lease_expires_at ? toPgIso(r.lease_expires_at) : null,
+      nextAttemptAt: toPgIso(r.next_attempt_at),
+      createdAt: toPgIso(r.created_at),
+      expiresAt: toPgIso(r.expires_at),
+      deliveredAt: r.delivered_at ? toPgIso(r.delivered_at) : null,
       lastError: r.last_error ? String(r.last_error) : null,
     };
   }
@@ -4689,18 +4706,18 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       state: r.state as DurableTenantSubscriptionRow["state"],
       provider: String(r.provider),
       provider_subscription_id: r.provider_subscription_id ? String(r.provider_subscription_id) : null,
-      grace_until: r.grace_until ? new Date(String(r.grace_until)).toISOString() : null,
-      current_period_start: new Date(String(r.current_period_start)).toISOString(),
-      current_period_end: new Date(String(r.current_period_end)).toISOString(),
+      grace_until: r.grace_until ? toPgIso(r.grace_until) : null,
+      current_period_start: toPgIso(r.current_period_start),
+      current_period_end: toPgIso(r.current_period_end),
       disputed: Boolean(r.disputed),
       cancel_at_period_end: Boolean(r.cancel_at_period_end),
-      cancelled_at: r.cancelled_at ? new Date(String(r.cancelled_at)).toISOString() : null,
-      last_provider_event_at: r.last_provider_event_at ? new Date(String(r.last_provider_event_at)).toISOString() : null,
-      last_reconciled_at: r.last_reconciled_at ? new Date(String(r.last_reconciled_at)).toISOString() : null,
+      cancelled_at: r.cancelled_at ? toPgIso(r.cancelled_at) : null,
+      last_provider_event_at: r.last_provider_event_at ? toPgIso(r.last_provider_event_at) : null,
+      last_reconciled_at: r.last_reconciled_at ? toPgIso(r.last_reconciled_at) : null,
       reconciliation_status: (String(r.reconciliation_status ?? "ok") as DurableTenantSubscriptionRow["reconciliation_status"]),
       read_only_enforced: Boolean(r.read_only_enforced),
       target_writes_authorized: false,
-      updated_at: new Date(String(r.updated_at)).toISOString(),
+      updated_at: toPgIso(r.updated_at),
     };
   }
 
@@ -4713,9 +4730,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       amount_minor: Number(r.amount_minor),
       currency: String(r.currency).trim().toUpperCase(),
       status: r.status as BillingInvoiceRow["status"],
-      period_start: new Date(String(r.period_start)).toISOString(),
-      period_end: new Date(String(r.period_end)).toISOString(),
-      created_at: new Date(String(r.created_at)).toISOString(),
+      period_start: toPgIso(r.period_start),
+      period_end: toPgIso(r.period_end),
+      created_at: toPgIso(r.created_at),
     };
   }
 
@@ -4731,8 +4748,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       plan_code: String(r.plan_code),
       plan_version: Number(r.plan_version),
       details: parseJsonField<Record<string, unknown>>(r.details_json ?? {}),
-      occurred_at: new Date(String(r.occurred_at)).toISOString(),
-      recorded_at: new Date(String(r.recorded_at)).toISOString(),
+      occurred_at: toPgIso(r.occurred_at),
+      recorded_at: toPgIso(r.recorded_at),
     };
   }
 
@@ -4827,8 +4844,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         kind: (r.kind === "adjustment" ? "adjustment" : "usage"),
         quantity: Number(r.quantity),
         unit: String(r.unit),
-        event_time: new Date(String(r.event_time)).toISOString(),
-        recorded_at: new Date(String(r.recorded_at)).toISOString(),
+        event_time: toPgIso(r.event_time),
+        recorded_at: toPgIso(r.recorded_at),
         source: String(r.source),
         dimensions: parseJsonField<Record<string, string | number | boolean>>(r.dimensions_json ?? {}),
         schema_version: Number(r.schema_version ?? 1),
@@ -5101,8 +5118,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
           reserved_quantity: Number(r.reserved_quantity),
           settled_quantity: Number(r.settled_quantity),
           status: r.status as DurableQuotaReservationRow["status"],
-          created_at: new Date(String(r.created_at)).toISOString(),
-          settled_at: r.settled_at ? new Date(String(r.settled_at)).toISOString() : null,
+          created_at: toPgIso(r.created_at),
+          settled_at: r.settled_at ? toPgIso(r.settled_at) : null,
         },
       };
     });
@@ -5146,8 +5163,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         reserved_quantity: Number(u.reserved_quantity),
         settled_quantity: Number(u.settled_quantity),
         status: u.status as DurableQuotaReservationRow["status"],
-        created_at: new Date(String(u.created_at)).toISOString(),
-        settled_at: u.settled_at ? new Date(String(u.settled_at)).toISOString() : null,
+        created_at: toPgIso(u.created_at),
+        settled_at: u.settled_at ? toPgIso(u.settled_at) : null,
       };
     });
   }
@@ -5177,8 +5194,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         reserved_quantity: Number(u.reserved_quantity),
         settled_quantity: Number(u.settled_quantity),
         status: u.status as DurableQuotaReservationRow["status"],
-        created_at: new Date(String(u.created_at)).toISOString(),
-        settled_at: u.settled_at ? new Date(String(u.settled_at)).toISOString() : null,
+        created_at: toPgIso(u.created_at),
+        settled_at: u.settled_at ? toPgIso(u.settled_at) : null,
       };
     });
   }
@@ -5439,12 +5456,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       status: String(r.status) as CheckpointOutboxStatus,
       coalesced_into_id: r.coalesced_into_id ? String(r.coalesced_into_id) : null,
       attempts: Number(r.attempts),
-      next_attempt_at: new Date(String(r.next_attempt_at)).toISOString(),
+      next_attempt_at: toPgIso(r.next_attempt_at),
       last_error: r.last_error ? String(r.last_error) : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-      updated_at: new Date(String(r.updated_at)).toISOString(),
-      dispatched_at: r.dispatched_at ? new Date(String(r.dispatched_at)).toISOString() : null,
-      acknowledged_at: r.acknowledged_at ? new Date(String(r.acknowledged_at)).toISOString() : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+      dispatched_at: r.dispatched_at ? toPgIso(r.dispatched_at) : null,
+      acknowledged_at: r.acknowledged_at ? toPgIso(r.acknowledged_at) : null,
     };
   }
 
@@ -5479,9 +5496,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         ? parseJsonField<WitnessReceiptV1>(r.witness_receipt_json)
         : null,
       failure_reason: r.failure_reason ? String(r.failure_reason) : null,
-      created_at: new Date(String(r.created_at)).toISOString(),
-      updated_at: new Date(String(r.updated_at)).toISOString(),
-      anchored_at: r.anchored_at ? new Date(String(r.anchored_at)).toISOString() : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+      anchored_at: r.anchored_at ? toPgIso(r.anchored_at) : null,
     };
   }
 

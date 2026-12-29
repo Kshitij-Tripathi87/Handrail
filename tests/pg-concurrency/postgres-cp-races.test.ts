@@ -9,11 +9,12 @@ import {
   signEnvelope,
 } from "@handrail/action-contracts";
 import { canonicalizeJson, HandrailError } from "@handrail/contracts";
-import { verifyEventChain } from "@handrail/evidence";
+import { verifyEventChain, verifyEventChainDetailed } from "@handrail/evidence";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
   ControlPlaneService,
   generateAgentToken,
+  hashAuditEventV2,
   PostgresControlPlaneStore,
 } from "@handrail/proposal-domain";
 import { MutableTestClock } from "../support/clock.js";
@@ -1384,24 +1385,48 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     const events = await store.getAuditEvents(tenantA, aggId);
     expect(events).toHaveLength(2);
     expect(events.every((e) => e.hash_version === "v2")).toBe(true);
+    // Exact millisecond timestamp round-trip through PostgreSQL timestamptz must be preserved
+    expect(events[0].occurred_at).toBe("2026-12-28T16:10:00.250Z");
+    expect(events[1].occurred_at).toBe("2026-12-28T16:10:01.500Z");
+    // Independently recompute and compare stored PostgreSQL v2 digests
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      const recomputed = hashAuditEventV2({
+        tenantId: ev.tenant_id,
+        aggregateId: ev.aggregate_id,
+        eventId: ev.id,
+        sequence: ev.sequence,
+        eventType: ev.event_type,
+        actorId: ev.actor_id,
+        actorRole: ev.actor_role,
+        payload: ev.payload,
+        previousDigest: i === 0 ? null : events[i - 1].digest,
+        occurredAt: ev.occurred_at,
+      });
+      expect(ev.digest, `stored PG digest mismatch at sequence ${ev.sequence}`).toBe(recomputed);
+    }
+    const chainCheck = verifyEventChainDetailed(
+      events.map((r) => ({
+        organizationId: r.tenant_id,
+        actionId: r.aggregate_id,
+        eventId: r.id,
+        actorId: r.actor_id,
+        actorRole: r.actor_role,
+        hashVersion: r.hash_version,
+        seq: r.sequence,
+        eventType: r.event_type,
+        payload: r.payload,
+        prevDigest: r.prev_hash,
+        eventDigest: r.digest,
+        createdAt: r.occurred_at,
+      }))
+    );
     expect(
-      verifyEventChain(
-        events.map((r) => ({
-          organizationId: r.tenant_id,
-          actionId: r.aggregate_id,
-          eventId: r.id,
-          actorId: r.actor_id,
-          actorRole: r.actor_role,
-          hashVersion: r.hash_version,
-          seq: r.sequence,
-          eventType: r.event_type,
-          payload: r.payload,
-          prevDigest: r.prev_hash ?? undefined,
-          eventDigest: r.digest,
-          createdAt: r.occurred_at,
-        }))
-      ).valid
+      chainCheck.valid,
+      `verifyEventChainDetailed failed: brokenAt=${String(chainCheck.brokenAt)} reason=${String(chainCheck.reason)}`
     ).toBe(true);
+    expect(chainCheck.v2Count).toBe(2);
+    expect(chainCheck.legacyV1Count).toBe(0);
 
     // Append-only trigger remains enforced on audit_events after migration 010
     await expect(
