@@ -1,9 +1,26 @@
 import type {
+  ConsoleActivityBucket,
+  ConsoleActivityEvent,
+  ConsoleActivityResponse,
+  ConsoleAttentionItem,
+  ConsoleAttentionResponse,
   ConsoleEvidenceFiveTruths,
+  ConsoleOverviewResponse,
+  ConsoleTimeRange,
   EvidenceBundleV2,
   ProposalEvidenceStatusSummary,
   ProposalState,
 } from "@handrail/contracts";
+
+export type {
+  ConsoleActivityBucket,
+  ConsoleActivityEvent,
+  ConsoleActivityResponse,
+  ConsoleAttentionItem,
+  ConsoleAttentionResponse,
+  ConsoleOverviewResponse,
+  ConsoleTimeRange,
+};
 
 export interface ApiErrorBody {
   error: { code: string; message: string; request_id: string };
@@ -260,6 +277,7 @@ export interface ProposalSummary {
   terminal_reason: string | null;
   decision_source: string | null;
   reconciliation_required: boolean;
+  operator_intervention_required?: boolean;
   parameters: Record<string, unknown>;
   request_digest: string;
   preview_digest: string | null;
@@ -470,11 +488,55 @@ export const consoleApi = {
   login: (tenantId: string, username: string, password: string) =>
     requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }, true),
   logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
-  listProposals: (status?: ProposalState) =>
-    requestJson<{ proposals: ProposalSummary[] }>(
+  listProposals: (status?: ProposalState, environmentId?: string) => {
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (environmentId) params.set("environment_id", environmentId);
+    const qs = params.toString();
+    return requestJson<{ proposals: ProposalSummary[] }>(
       "GET",
-      status ? `/v1/change-proposals?status=${encodeURIComponent(status)}` : "/v1/change-proposals"
+      qs ? `/v1/change-proposals?${qs}` : "/v1/change-proposals"
+    );
+  },
+  getConsoleOverview: (opts: { range?: ConsoleTimeRange; environmentId?: string; from?: string; to?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.range) params.set("range", opts.range);
+    if (opts.environmentId) params.set("environment_id", opts.environmentId);
+    if (opts.from) params.set("from", opts.from);
+    if (opts.to) params.set("to", opts.to);
+    const qs = params.toString();
+    return requestJson<ConsoleOverviewResponse>(
+      "GET",
+      qs ? `/v1/console/overview?${qs}` : "/v1/console/overview"
+    );
+  },
+  getConsoleAttention: (environmentId?: string) =>
+    requestJson<ConsoleAttentionResponse>(
+      "GET",
+      environmentId
+        ? `/v1/console/attention?environment_id=${encodeURIComponent(environmentId)}`
+        : "/v1/console/attention"
     ),
+  listActivity: (opts: {
+    environmentId?: string;
+    eventType?: string;
+    q?: string;
+    cursor?: number;
+    limit?: number;
+    from?: string;
+    to?: string;
+  } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.environmentId) params.set("environment_id", opts.environmentId);
+    if (opts.eventType) params.set("event_type", opts.eventType);
+    if (opts.q) params.set("q", opts.q);
+    if (opts.cursor !== undefined) params.set("cursor", String(opts.cursor));
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.from) params.set("from", opts.from);
+    if (opts.to) params.set("to", opts.to);
+    const qs = params.toString();
+    return requestJson<ConsoleActivityResponse>("GET", qs ? `/v1/activity?${qs}` : "/v1/activity");
+  },
   getProposal: (id: string) => requestJson<ProposalDetailResponse>("GET", `/v1/change-proposals/${encodeURIComponent(id)}`),
   getProposalEvents: (id: string) =>
     requestJson<{ proposal_id: string; events: ProposalEventRow[]; chain_valid: { valid: boolean; brokenAt?: number } }>(

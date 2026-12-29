@@ -107,7 +107,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
 
   app.get("/v1/change-proposals", async (req) => {
     const human = await requireHuman(req);
-    const q = req.query as { status?: string };
+    const q = req.query as { status?: string; environment_id?: string };
     let status: ProposalState | undefined;
     if (q.status) {
       const parsedStatus = ProposalState.safeParse(q.status);
@@ -116,7 +116,15 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
       }
       status = parsedStatus.data;
     }
-    const proposals = await opts.service.listProposals(human.tenantId, status);
+    let proposals = await opts.service.listProposals(human.tenantId, status);
+    if (q.environment_id && q.environment_id.trim()) {
+      const envId = q.environment_id.trim();
+      const env = await opts.store.getEnvironmentById(human.tenantId, envId);
+      if (!env) {
+        throw new HandrailError("NOT_FOUND", `Environment '${envId}' not found`);
+      }
+      proposals = proposals.filter((p) => p.environment_id === envId);
+    }
     return { proposals };
   });
 

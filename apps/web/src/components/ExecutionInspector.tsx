@@ -46,6 +46,7 @@ const EVENT_LABELS: Record<string, string> = {
   "proposal.applied": "Committed on target and verified by independent readback",
   "proposal.stale": "Aborted as stale (target version changed after preview; 0 target receipts)",
   "proposal.reconciliation_required": "Uncertain outcome flagged — target receipt reconciliation required",
+  "proposal.operator_intervention_required": "Reconciliation attempts exhausted — operator intervention required",
   "proposal.reconciled_applied": "Reconciled against target receipt ledger and verified as applied",
   "proposal.reconciled_by_operator": "Resolved by security administrator after receipt check",
   "proposal.failed": "Execution failed without verified commit",
@@ -322,6 +323,13 @@ export function ExecutionInspector({
               policyDecision ? ` returned ${policyDecision}` : " evaluated the proposal"
             }. Customer target records were not modified.`
           : "Proposal received in shadow-only mode and queued for read-only Edge preview. No writes will be attempted.",
+      };
+    }
+    if (proposal.operator_intervention_required) {
+      return {
+        tone: "border-rose-300 bg-rose-50 text-rose-950",
+        title: "Operator intervention required — reconciliation retry budget exhausted",
+        body: "Automated Edge reconciliation exhausted its retry ceiling without confirming target state. Verify the target receipt ledger manually before resolving; Handrail will never blindly re-execute this mutation.",
       };
     }
     if (proposal.reconciliation_required) {
@@ -602,24 +610,32 @@ export function ExecutionInspector({
       )}
 
       {/* Execution & independent readback verification */}
-      {(latestExec || latestAttempt || latestComp) && (
+      {(latestExec || latestAttempt || latestComp) && (() => {
+        const isPreviewOnlyAttempt = isShadow || !latestExec;
+        return (
         <div className="rounded-md border border-slate-200 bg-white p-4 space-y-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold text-slate-900 flex items-center gap-1.5">
               <FileCheck2 className="w-4 h-4 text-[#0b5cad]" />
-              Edge execution and independent readback
+              {isPreviewOnlyAttempt
+                ? "Edge read-only preview attempts (zero writes)"
+                : "Edge execution and independent readback"}
             </h3>
             {latestAttempt && (
               <span
                 className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                  latestAttempt.verification_status === "verified"
+                  isPreviewOnlyAttempt
+                    ? "bg-sky-100 text-sky-900"
+                    : latestAttempt.verification_status === "verified"
                     ? "bg-emerald-100 text-emerald-900"
                     : latestAttempt.verification_status === "reconciliation_required"
                     ? "bg-amber-100 text-amber-900"
                     : "bg-rose-100 text-rose-900"
                 }`}
               >
-                Readback: {latestAttempt.verification_status}
+                {isPreviewOnlyAttempt
+                  ? "Preview read observed (no write)"
+                  : `Readback: ${latestAttempt.verification_status}`}
               </span>
             )}
           </div>
@@ -641,6 +657,43 @@ export function ExecutionInspector({
               </div>
             </dl>
           )}
+          {attempts.length > 0 && (
+            <div className="pt-2 border-t border-slate-100">
+              <div className="text-[11px] font-medium text-slate-700 mb-1.5">
+                {isPreviewOnlyAttempt ? `Preview attempts (${attempts.length})` : `Execution attempts (${attempts.length})`}
+              </div>
+              <div className="overflow-x-auto rounded border border-slate-200">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="px-2.5 py-1.5">Attempt / Epoch</th>
+                      <th className="px-2.5 py-1.5">Edge</th>
+                      <th className="px-2.5 py-1.5">Status</th>
+                      <th className="px-2.5 py-1.5">{isPreviewOnlyAttempt ? "Check" : "Readback"}</th>
+                      <th className="px-2.5 py-1.5">Started (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {attempts.map((a) => (
+                      <tr key={a.id}>
+                        <td className="px-2.5 py-1.5 font-mono text-slate-900">
+                          {a.lease_id.slice(0, 8)} (e{a.lease_epoch})
+                        </td>
+                        <td className="px-2.5 py-1.5 font-mono text-slate-700">{a.edge_id.slice(0, 10)}</td>
+                        <td className="px-2.5 py-1.5 font-medium text-slate-900">{a.status}</td>
+                        <td className="px-2.5 py-1.5 font-mono text-slate-700">
+                          {isPreviewOnlyAttempt ? "preview_observed" : a.verification_status}
+                        </td>
+                        <td className="px-2.5 py-1.5 font-mono text-slate-500 tabular-nums">
+                          {a.started_at.replace("T", " ").slice(0, 19)}Z
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
           {latestComp && (
             <div className="mt-2 rounded border border-slate-200 bg-slate-50 p-2.5 text-[11px]">
               <strong>Compensation ({latestComp.status}):</strong>{" "}
@@ -652,7 +705,8 @@ export function ExecutionInspector({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* Action buttons (strictly hidden for read-only observer or shadow-only proposals) */}
       {isObserver || isShadow ? (

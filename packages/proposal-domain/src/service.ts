@@ -41,6 +41,7 @@ import {
   type TrustedWitnessKeyEntryV1,
 } from "@handrail/contracts";
 import { buildServerEvidenceBundleV2, deriveConsoleEvidenceFiveTruths } from "./evidence-bundle.js";
+import { computeConsoleActivity, computeConsoleAttention, computeConsoleOverview } from "./console-overview.js";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
@@ -4114,5 +4115,49 @@ export class ControlPlaneService {
       credential_id: revoked.id,
       revoked_at: revoked.revoked_at,
     };
+  }
+
+  async getConsoleOverview(
+    human: AuthenticatedHuman,
+    query: { range?: string; from?: string; to?: string; environmentId?: string }
+  ) {
+    return computeConsoleOverview({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  async getConsoleAttention(
+    human: AuthenticatedHuman,
+    query: { environmentId?: string }
+  ) {
+    return computeConsoleAttention({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  async listActivity(
+    human: AuthenticatedHuman,
+    query: {
+      environmentId?: string;
+      from?: string;
+      to?: string;
+      eventType?: string;
+      q?: string;
+      cursor?: number;
+      limit?: number;
+    }
+  ) {
+    return computeConsoleActivity({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
   }
 }

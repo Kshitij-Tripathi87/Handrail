@@ -1170,3 +1170,80 @@ paths:
       responses:
         "200": { description: Verified webhook processed }
         "401": { description: Invalid signature or stale timestamp }
+  /v1/console/overview:
+    get:
+      summary: Tenant-scoped operational command center overview (KPIs, activity buckets, attention items, health, Five-Truths evidence aggregate)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: range
+          in: query
+          required: false
+          schema: { type: string, enum: [24h, 7d, 30d, all], default: 24h }
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Reconciled tenant-scoped overview metrics and operational signals }
+        "400": { description: Invalid window or query parameter }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/console/attention:
+    get:
+      summary: Prioritized deterministic operational attention items and pending approval count for the active tenant
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Prioritized attention items }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/activity:
+    get:
+      summary: Paginated tenant-scoped operational activity feed mapped from immutable audit events
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: event_type
+          in: query
+          required: false
+          schema: { type: string }
+        - name: q
+          in: query
+          required: false
+          schema: { type: string }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200": { description: Tenant-scoped operational activity page }
+        "400": { description: Invalid pagination or filter parameter }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }

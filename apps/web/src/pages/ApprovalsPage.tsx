@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { Lock, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { Clock, Lock, RefreshCw, ShieldAlert } from "lucide-react";
 import {
   consoleApi,
   ConsoleApiError,
   type DemoStatusInfo,
+  type EnvironmentInfo,
   type ProposalDetailResponse,
   type ProposalEventRow,
   type ProposalSummary,
@@ -14,19 +15,37 @@ import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { ExecutionInspector } from "../components/ExecutionInspector";
+import { EmptyState, ErrorState, PageHeader } from "../components/ui/ConsolePrimitives";
 import { canReviewProposals, isReadOnlyObserver } from "../lib/rbac";
+
+function formatExpiryCountdown(expiresAt: string): { label: string; urgent: boolean; expired: boolean } {
+  const ms = Date.parse(expiresAt) - Date.now();
+  if (!Number.isFinite(ms)) return { label: expiresAt.slice(11, 19) + "Z", urgent: false, expired: false };
+  if (ms <= 0) return { label: "Expired", urgent: true, expired: true };
+  const mins = Math.ceil(ms / 60_000);
+  if (mins <= 15) return { label: `Expires in ${mins}m`, urgent: true, expired: false };
+  if (mins < 120) return { label: `${mins}m left`, urgent: false, expired: false };
+  const hours = Math.floor(mins / 60);
+  return { label: `${hours}h left`, urgent: false, expired: false };
+}
 
 export function ApprovalsPage({
   session,
   demoStatus,
+  activeEnvironmentId = "ALL",
   onRefreshDemo,
 }: {
   session: SessionInfo | null;
   demoStatus: DemoStatusInfo | null;
+  activeEnvironmentId?: string;
   onRefreshDemo: () => Promise<void>;
 }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedProposalId = searchParams.get("proposal");
+
   const [queue, setQueue] = useState<ProposalSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(requestedProposalId);
   const [detail, setDetail] = useState<ProposalDetailResponse | null>(null);
   const [eventsData, setEventsData] = useState<{
     events: ProposalEventRow[];
@@ -46,11 +65,17 @@ export function ApprovalsPage({
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await consoleApi.listProposals("PENDING_REVIEW");
+      const envArg = activeEnvironmentId && activeEnvironmentId !== "ALL" ? activeEnvironmentId : undefined;
+      const [res, envRes] = await Promise.all([
+        consoleApi.listProposals("PENDING_REVIEW", envArg),
+        consoleApi.listEnvironments().catch(() => ({ environments: [] as EnvironmentInfo[] })),
+      ]);
       const items = Array.isArray(res?.proposals) ? res.proposals : [];
       setQueue(items);
+      setEnvs(Array.isArray(envRes?.environments) ? envRes.environments : []);
       setSelectedId((prev) => {
         if (items.length === 0) return null;
+        if (requestedProposalId && items.some((p) => p.id === requestedProposalId)) return requestedProposalId;
         if (prev && items.some((p) => p.id === prev)) return prev;
         return items[0].id;
       });
@@ -65,7 +90,7 @@ export function ApprovalsPage({
     } finally {
       setLoading(false);
     }
-  }, [session]);
+  }, [session, activeEnvironmentId, requestedProposalId]);
 
   useEffect(() => {
     void loadQueue();
@@ -161,7 +186,7 @@ export function ApprovalsPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <h1 className="text-xl font-semibold text-slate-900">Approvals</h1>
+        <PageHeader title="Approvals" subtitle="Exact-action human authorization queue." />
         <UnauthenticatedBanner />
       </div>
     );
@@ -169,47 +194,47 @@ export function ApprovalsPage({
 
   const isObserver = isReadOnlyObserver(session);
   const canReview = canReviewProposals(session);
+  const envNameById = new Map(envs.map((e) => [e.id, e.name]));
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-[#0b5cad]" />
-            Approvals Queue
-          </h1>
-          <p className="text-xs text-slate-600 mt-0.5 max-w-prose">
-            Human approvals cryptographically bind to the exact redacted diff digest, policy version, requester
-            separation of duties, and fresh reviewer MFA. Shadow-only environments never enter the write approval queue.
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void loadQueue()}
-          className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh
-        </button>
-      </div>
+      <PageHeader
+        title="Approvals"
+        subtitle="Human approvals cryptographically bind to the exact redacted diff digest, policy version, separation of duties, and fresh reviewer MFA. There is no bulk approve-all."
+        meta={
+          <span className="tabular-nums">
+            {queue.length} proposal{queue.length === 1 ? "" : "s"} awaiting human review
+          </span>
+        }
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadQueue()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
+        }
+      />
 
       {/* Role / MFA / Demo boundary banner */}
       {demoStatus?.enabled ? (
-        <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+        <div className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708] flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 text-[#dc6803] shrink-0" />
           <span>
             <strong>Synthetic local demo queue:</strong> Proposals here target disposable local SQLite rows only.
             Customer production writes remain disabled by Gate G7.
           </span>
         </div>
       ) : (
-        <div className="rounded-md border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 text-xs text-sky-950 flex items-center gap-2">
-          <Lock className="w-4 h-4 text-sky-700 shrink-0" />
+        <div className="rounded-xl border border-[#b2ddff] bg-[#eff8ff] px-4 py-2.5 text-[12.5px] text-[#175cd3] flex items-center gap-2">
+          <Lock className="w-4 h-4 text-[#175cd3] shrink-0" />
           <span>
             <strong>Shadow-only customer mode:</strong> Customer shadow proposals are evaluated in{" "}
             <Link to="/actions" className="underline font-medium">
-              Actions
+              Proposals &amp; Executions
             </Link>{" "}
             with zero target mutations. Write approvals require a separately authorized Gate G7 deployment.
           </span>
@@ -217,7 +242,7 @@ export function ApprovalsPage({
       )}
 
       {!canReview && (
-        <div className="rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
+        <div className="rounded-xl border border-[#e4e7ec] bg-[#f9fafb] px-4 py-2.5 text-[12.5px] text-[#475467]">
           You are signed in with role <code>{(session.roles ?? [session.role]).join(", ")}</code>.{" "}
           {isObserver
             ? "Auditors can inspect pending items in read-only mode; approving or rejecting requires the reviewer role and fresh MFA."
@@ -226,77 +251,104 @@ export function ApprovalsPage({
       )}
 
       {canReview && !session.mfa_verified && (
-        <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+        <div className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708]">
           Your current session does not carry verified MFA assurance. Server-side approval requires fresh MFA step-up.
         </div>
       )}
 
-      {loadError && (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-          {loadError}
-        </div>
-      )}
+      {loadError && <ErrorState title="Approval queue unavailable." message={loadError} onRetry={() => void loadQueue()} />}
       {detailError && (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+        <div role="alert" className="rounded-xl border border-[#fecdca] bg-[#fef3f2] px-4 py-2.5 text-[12.5px] text-[#b42318]">
           Proposal details unavailable: {detailError}
         </div>
       )}
       {eventsError && (
-        <div role="alert" className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        <div role="alert" className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708]">
           Proposal audit events unavailable: {eventsError}
         </div>
       )}
       {notice && (
-        <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-4 py-2.5 text-[12.5px] text-[#067647]">
           {notice}
         </div>
       )}
 
       {loading ? (
-        <p role="status" className="text-sm text-slate-500">
+        <p role="status" className="text-[13px] text-[#667085]">
           Loading pending proposals...
         </p>
       ) : queue.length === 0 ? (
-        <div className="rounded-lg border border-[#dce3ec] bg-white p-8 text-center space-y-2">
-          <div className="text-sm font-medium text-slate-900">No pending proposals await human review</div>
-          <p className="text-xs text-slate-600 max-w-md mx-auto">
-            Shadow-only proposals record their policy decision directly without requiring write approval. Inspect all
-            observed and completed proposals in{" "}
-            <Link to="/actions" className="text-[#0b5cad] underline font-medium">
-              Actions
+        <EmptyState
+          title="No pending proposals await human review"
+          description="Shadow-only proposals record their policy decision directly without requiring write approval. Inspect all observed and completed proposals in Proposals & Executions."
+          action={
+            <Link
+              to="/actions"
+              className="inline-flex items-center rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
+            >
+              Open Proposals &amp; Executions
             </Link>
-            .
-          </p>
-        </div>
+          }
+        />
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <div className="rounded-lg border border-[#dce3ec] bg-white divide-y divide-slate-100">
-            {queue.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setSelectedId(p.id)}
-                className={`w-full text-left p-3.5 hover:bg-slate-50 space-y-1.5 ${
-                  selectedId === p.id ? "bg-sky-50/80 ring-1 ring-inset ring-sky-200" : ""
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-semibold text-slate-900">{p.action_name}</span>
-                  <StatusBadge status={p.status} />
-                </div>
-                <div className="font-mono text-[11px] text-slate-700 truncate">
-                  {JSON.stringify(p.parameters)}
-                </div>
-                <div className="text-xs text-slate-600 truncate">{p.reason || "No requester rationale"}</div>
-                <div className="text-[11px] font-mono text-slate-500 flex flex-wrap justify-between gap-1">
-                  <span>agent:{p.agent_id.slice(0, 8)}</span>
-                  <span>exp:{p.expires_at.slice(11, 19)}Z</span>
-                </div>
-              </button>
-            ))}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div className="lg:col-span-4 console-card divide-y divide-[#f2f4f7] overflow-hidden self-start">
+            <div className="px-4 py-3 border-b border-[#eaecf0] bg-[#f9fafb] flex items-center justify-between text-[12px] font-medium text-[#667085]">
+              <span>Pending queue ({queue.length})</span>
+              <span>Exact-action binding</span>
+            </div>
+            {queue.map((p) => {
+              const expiry = formatExpiryCountdown(p.expires_at);
+              const envName = envNameById.get(p.environment_id) ?? p.environment_id.slice(0, 8);
+              const active = selectedId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedId(p.id);
+                    const next = new URLSearchParams(searchParams);
+                    next.set("proposal", p.id);
+                    setSearchParams(next, { replace: true });
+                  }}
+                  className={`w-full text-left p-3.5 transition-colors space-y-1.5 ${
+                    active ? "bg-[#eff4ff]/70 ring-1 ring-inset ring-[#b2ddff]" : "hover:bg-[#f9fafb]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[12.5px] font-semibold text-[#101828] truncate">
+                      {p.action_name}
+                    </span>
+                    <StatusBadge status={p.status} />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#475467]">
+                    <span className="font-mono rounded bg-[#f2f4f7] px-1.5 py-0.5">{envName}</span>
+                    <span>Policy v{p.policy_version}</span>
+                    <span className="font-mono">agent:{p.agent_id.slice(0, 8)}</span>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#475467] truncate">
+                    {JSON.stringify(p.parameters)}
+                  </div>
+                  <div className="text-[12px] text-[#667085] truncate">
+                    {p.reason || "No requester rationale"}
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
+                    <span className="text-[#667085]">{p.created_at.replace("T", " ").slice(0, 16)}Z</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-sans font-medium ${
+                        expiry.urgent ? "text-[#b42318]" : "text-[#667085]"
+                      }`}
+                    >
+                      <Clock className="w-3 h-3" aria-hidden="true" />
+                      {expiry.label}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
-          <div className="lg:col-span-2 rounded-lg border border-[#dce3ec] bg-white p-5">
+          <div className="lg:col-span-8 console-card p-5">
             {detail ? (
               <ExecutionInspector
                 detail={detail}
@@ -312,7 +364,9 @@ export function ApprovalsPage({
                 }}
               />
             ) : (
-              <div className="text-sm text-slate-500">Select a proposal to inspect its preview diff.</div>
+              <div className="text-[13px] text-[#667085]">
+                Select a proposal from the queue to inspect its exact preview diff, bound digest, and evidence.
+              </div>
             )}
           </div>
         </div>

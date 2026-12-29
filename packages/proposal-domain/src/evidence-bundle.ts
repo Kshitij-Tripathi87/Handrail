@@ -189,6 +189,12 @@ export function deriveConsoleEvidenceFiveTruths(input: FiveTruthsInput): FiveTru
   // -------------------------------------------------------------------------
   // Truth 2 — Independent target readback
   // -------------------------------------------------------------------------
+  const hasExecutedWrite =
+    Boolean(latestExec) ||
+    proposal.status === "APPLIED" ||
+    proposal.status === "UNDONE" ||
+    proposal.status === "UNDO_PENDING" ||
+    proposal.status === "UNDO_BLOCKED";
   let targetReadback: ConsoleEvidenceFiveTruths["target_readback"];
   if (isShadow || isNoOp || isDenied || isHumanRejected || proposal.status === "STALE") {
     targetReadback = {
@@ -205,7 +211,7 @@ export function deriveConsoleEvidenceFiveTruths(input: FiveTruthsInput): FiveTru
       verification_status: null,
       warning: null,
     };
-  } else if (latestAttempt?.verification_status === "verified") {
+  } else if (hasExecutedWrite && latestAttempt?.verification_status === "verified") {
     targetReadback = {
       state: "VERIFIED",
       label: "Independent readback verified",

@@ -223,4 +223,114 @@ describe("OverviewPage data truthfulness", () => {
     expect(screen.getByText("customer.set_support_tier")).toBeTruthy();
     expect(proposalRequestCount).toBe(2);
   });
+
+  it("renders authoritative server overview KPIs, execution activity chart, attention items, and five-truths evidence summary", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse({ status: "ok", plane: "control-plane" });
+      if (url.startsWith("/v1/change-proposals")) return jsonResponse({ proposals: [proposal] });
+      if (url === "/v1/environments") return jsonResponse({ environments: [environment] });
+      if (url === "/v1/edges") return jsonResponse({ gateways: [], credentials: [] });
+      if (url.startsWith("/v1/console/overview")) {
+        return jsonResponse({
+          schema_version: 1,
+          generated_at: "2026-12-29T12:00:00.000Z",
+          window: { range: "24h", from: "2026-12-28T12:00:00.000Z", to: "2026-12-29T12:00:00.000Z" },
+          environment_id: null,
+          shadow_only_boundary: { g7_customer_writes_enabled: false, shadow_environments: 1, write_enabled_environments: 0 },
+          kpis: {
+            proposals_observed: 4,
+            shadow_evaluated: 2,
+            awaiting_approval: 1,
+            dispatched_executing: 1,
+            reconciliation_required: 1,
+            operator_intervention_required: 0,
+            independently_verified: 0,
+            executed_unverified: 1,
+          },
+          failures: { total: 1, failed: 0, stale: 0, policy_denied: 1, human_rejected: 0, expired: 0, undo_blocked: 0 },
+          activity_series: [
+            {
+              bucket_start: "2026-12-29T11:00:00.000Z",
+              bucket_end: "2026-12-29T12:00:00.000Z",
+              label: "11:00",
+              proposed: 3,
+              verified: 0,
+              failed: 1,
+            },
+          ],
+          attention_items: [
+            {
+              id: "reconcile:p-1",
+              kind: "reconciliation_required",
+              severity: "critical",
+              title: "Reconciliation required (customer.set_support_tier)",
+              detail: "Execution outcome is uncertain; verify target receipt ledger.",
+              resource_type: "proposal",
+              resource_id: "p-1",
+              environment_id: "env-1",
+              environment_name: "pilot-shadow",
+              occurred_at: "2026-12-29T11:55:00.000Z",
+              link_to: "/actions?proposal=p-1",
+            },
+          ],
+          agent_health: { total: 1, active: 1, expiring_soon: 0, revoked: 0, expired: 0 },
+          edge_health: { total_gateways: 1, total_credentials: 1, connected: 1, waiting_heartbeat: 0, stale_heartbeat: 0, stale_policy: 0, revoked: 0, expired: 0, unknown: 0 },
+          evidence_assurance: {
+            evaluated_proposals: 4,
+            total_proposals_in_window: 4,
+            event_chain: { v2_valid: 4, v1_legacy_valid: 0, invalid: 0, unavailable: 0 },
+            external_checkpoint: { anchored: 0, archived_unwitnessed: 0, pending: 1, not_submitted: 3, failed: 0 },
+            witness_freshness: { consistent_independent: 0, consistent_non_independent: 0, older: 0, pending_or_unavailable: 4, fork_or_rollback: 0 },
+          },
+          recurring_signals: [
+            {
+              id: "signal:policy_denials",
+              category: "policy_denials",
+              label: "Policy denials in window",
+              count: 1,
+              severity: "info",
+              detail: "1 proposal(s) blocked deterministically by active policy rules.",
+              link_to: "/actions?outcome=policy_denied",
+            },
+          ],
+          recent_activity: [],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderOverview();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kpi-proposals-observed").textContent).toBe("4");
+      expect(screen.getByTestId("kpi-dispatched-executing").textContent).toBe("1");
+      expect(screen.getByTestId("kpi-independently-verified").textContent).toBe("0");
+      expect(screen.getByText(/1 receipt unverified/)).toBeTruthy();
+      expect(screen.getByText("Reconciliation required (customer.set_support_tier)")).toBeTruthy();
+      expect(screen.getByText("Pending / Local")).toBeTruthy();
+      expect(screen.getByText("Policy denials in window")).toBeTruthy();
+    });
+  });
+
+  it("shows partial failure notice and dash (never zero) for verified count when /v1/console/overview fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/health") return jsonResponse({ status: "ok", plane: "control-plane" });
+      if (url.startsWith("/v1/change-proposals")) return jsonResponse({ proposals: [proposal] });
+      if (url === "/v1/environments") return jsonResponse({ environments: [environment] });
+      if (url === "/v1/edges") return jsonResponse({ gateways: [], credentials: [] });
+      if (url.startsWith("/v1/console/overview")) {
+        return jsonResponse({ error: { code: "SERVICE_UNAVAILABLE", message: "Overview down" } }, 503);
+      }
+      return jsonResponse({});
+    });
+
+    renderOverview();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Authoritative readback verification and Five-Truths evidence aggregate are unavailable/)).toBeTruthy();
+      expect(screen.getByTestId("kpi-independently-verified").textContent).toBe("—");
+    });
+  });
 });

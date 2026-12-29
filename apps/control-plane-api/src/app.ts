@@ -30,6 +30,7 @@ import { registerDelegationRoutes } from "./routes/delegations.js";
 import { registerOperationsRoutes } from "./routes/operations.js";
 import { registerOrganizationRoutes } from "./routes/organizations.js";
 import { registerBillingRoutes } from "./routes/billing.js";
+import { registerConsoleRoutes } from "./routes/console.js";
 import { registerEdgeRoutes } from "./routes/edge.js";
 
 /**
@@ -624,6 +625,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   registerOperationsRoutes(app, routeCtx);
   registerOrganizationRoutes(app, routeCtx);
   await registerBillingRoutes(app, routeCtx);
+  registerConsoleRoutes(app, routeCtx);
   registerEdgeRoutes(app, routeCtx);
 
   return app;

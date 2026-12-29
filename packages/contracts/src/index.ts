@@ -144,3 +144,4 @@ export * from "./change-proposal.js";
 export * from "./agent-run.js";
 export * from "./organizations.js";
 export * from "./checkpoint.js";
+export * from "./console.js";
