@@ -1247,3 +1247,67 @@ paths:
         "400": { description: Invalid pagination or filter parameter }
         "401": { description: Unauthenticated }
         "404": { description: Environment not found in active tenant }
+  /v1/integrations:
+    get:
+      summary: List tenant-scoped registered connector manifests, connector health, and the validated beta connector catalog
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Tenant integrations and beta catalog }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+    post:
+      summary: Register a tenant-scoped integration manifest (starts unverified; rejects raw secrets; capabilities.mutate=false)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Integration manifest registered in unverified state }
+        "400": { description: Invalid payload or raw secret detected in secret_ref/display_name }
+        "403": { description: Organization owner or security administrator with fresh MFA required }
+        "404": { description: Target environment not found in active tenant }
+  /v1/integrations/{id}:
+    get:
+      summary: Inspect a single tenant-scoped integration manifest and connector capabilities
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Integration record and manifest specification }
+        "404": { description: Integration not found in active tenant }
+    delete:
+      summary: Disconnect a tenant-scoped integration manifest with audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Integration disconnected and audited }
+        "403": { description: Organization owner or security administrator with fresh MFA required }
+        "404": { description: Integration not found in active tenant }
+  /v1/integrations/{id}/test:
+    post:
+      summary: Run an explicit deterministic connector health check against live Edge/agent/IdP telemetry
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Deterministic connector health check result recorded and audited }
+        "401": { description: Unauthenticated }
+        "404": { description: Integration not found in active tenant }

@@ -8,6 +8,13 @@ import type {
   ConsoleOverviewResponse,
   ConsoleTimeRange,
   EvidenceBundleV2,
+  IntegrationCapabilities,
+  IntegrationCategory,
+  IntegrationConnectorId,
+  IntegrationDataClassification,
+  IntegrationHealthStatus,
+  IntegrationManifest,
+  IntegrationRecord,
   ProposalEvidenceStatusSummary,
   ProposalState,
 } from "@handrail/contracts";
@@ -20,7 +27,29 @@ export type {
   ConsoleAttentionResponse,
   ConsoleOverviewResponse,
   ConsoleTimeRange,
+  IntegrationCapabilities,
+  IntegrationCategory,
+  IntegrationConnectorId,
+  IntegrationDataClassification,
+  IntegrationHealthStatus,
+  IntegrationManifest,
+  IntegrationRecord,
 };
+
+export interface IntegrationListResponse {
+  integrations: IntegrationRecord[];
+  catalog: IntegrationManifest[];
+  shadow_only_beta: boolean;
+  target_writes_authorized: boolean;
+}
+
+export interface IntegrationHealthTestResponse {
+  integration: IntegrationRecord;
+  health_status: IntegrationHealthStatus;
+  detail: string;
+  checked_at: string;
+  checks: Array<{ name: string; ok: boolean; detail: string }>;
+}
 
 export interface ApiErrorBody {
   error: { code: string; message: string; request_id: string };
@@ -594,6 +623,45 @@ export const consoleApi = {
     ),
   listEdges: () =>
     requestJson<{ gateways: EdgeGatewayInfo[]; credentials: EdgeCredentialInfo[] }>("GET", "/v1/edges"),
+  listIntegrations: (environmentId?: string) =>
+    requestJson<IntegrationListResponse>(
+      "GET",
+      environmentId ? `/v1/integrations?environment_id=${encodeURIComponent(environmentId)}` : "/v1/integrations"
+    ),
+  getIntegration: (id: string) =>
+    requestJson<{ integration: IntegrationRecord; manifest: IntegrationManifest }>(
+      "GET",
+      `/v1/integrations/${encodeURIComponent(id)}`
+    ),
+  createIntegration: (body: {
+    connector_id: IntegrationConnectorId;
+    environment_id: string;
+    display_name: string;
+    secret_ref?: string | null;
+    data_classification?: IntegrationDataClassification;
+    region_handling?: string;
+    scopes?: string[];
+  }) =>
+    requestJson<{ integration: IntegrationRecord; manifest: IntegrationManifest; notice: string }>(
+      "POST",
+      "/v1/integrations",
+      body,
+      true
+    ),
+  testIntegration: (id: string) =>
+    requestJson<IntegrationHealthTestResponse>(
+      "POST",
+      `/v1/integrations/${encodeURIComponent(id)}/test`,
+      {},
+      true
+    ),
+  disconnectIntegration: (id: string, reason = "Disconnected by administrator") =>
+    requestJson<{ disconnected: boolean; integration: IntegrationRecord }>(
+      "DELETE",
+      `/v1/integrations/${encodeURIComponent(id)}`,
+      { reason },
+      true
+    ),
   revokeEdge: (credentialId: string, reason = "Revoked in Operator Console") =>
     requestJson<{ revoked: boolean; edge_id: string }>(
       "POST",

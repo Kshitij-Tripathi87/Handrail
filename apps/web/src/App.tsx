@@ -309,9 +309,18 @@ function ConsoleShell({
                 }
               />
               <Route path="/policies" element={<PoliciesPage session={session} />} />
-              <Route path="/systems" element={<SystemsPage session={session} />} />
-              <Route path="/agents" element={<AgentsPage session={session} />} />
-              <Route path="/integrations" element={<IntegrationsPage session={session} />} />
+              <Route
+                path="/systems"
+                element={<SystemsPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
+              <Route
+                path="/agents"
+                element={<AgentsPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
+              <Route
+                path="/integrations"
+                element={<IntegrationsPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
               <Route
                 path="/organization"
                 element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}

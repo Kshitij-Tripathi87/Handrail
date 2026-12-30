@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -7,6 +7,8 @@ import {
   ChevronUp,
   Clock,
   HelpCircle,
+  Layers,
+  Plug,
   PlusCircle,
   Radio,
   RefreshCw,
@@ -18,35 +20,50 @@ import {
   type DeadLetterTaskInfo,
   type EdgeCredentialInfo,
   type EnvironmentInfo,
+  type IntegrationRecord,
   type SessionInfo,
 } from "../api";
 import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { CopyExample } from "../components/CopyExample";
 import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
+import {
+  DataTableCard,
+  ErrorState,
+  PageHeader,
+  StatCell,
+  StatStrip,
+} from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection, type EdgeConnectionAssessment } from "../lib/edgeStatus";
 import { canManageSecurity } from "../lib/rbac";
 
 function edgeBadgeClass(tone: EdgeConnectionAssessment["tone"]): string {
   switch (tone) {
     case "emerald":
-      return "bg-emerald-100 text-emerald-900 border-emerald-200";
+      return "border-[#abefc6] bg-[#ecfdf3] text-[#067647]";
     case "amber":
-      return "bg-amber-100 text-amber-950 border-amber-200";
+      return "border-[#fedf89] bg-[#fffaeb] text-[#b54708]";
     case "rose":
-      return "bg-rose-100 text-rose-900 border-rose-200";
+      return "border-[#fecdca] bg-[#fef3f2] text-[#b42318]";
     case "sky":
-      return "bg-sky-100 text-sky-900 border-sky-200";
+      return "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]";
     default:
-      return "bg-slate-100 text-slate-700 border-slate-200";
+      return "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]";
   }
 }
 
-export function SystemsPage({ session }: { session: SessionInfo | null }) {
+export function SystemsPage({
+  session,
+  activeEnvironmentId = "ALL",
+}: {
+  session: SessionInfo | null;
+  activeEnvironmentId?: string;
+}) {
   const [query] = useSearchParams();
   const requestedEnv = query.get("environment");
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
+  const [integrations, setIntegrations] = useState<IntegrationRecord[]>([]);
   const [deadLetters, setDeadLetters] = useState<DeadLetterTaskInfo[]>([]);
   const [dlqForbidden, setDlqForbidden] = useState(false);
 
@@ -80,9 +97,10 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
     if (!session) return;
     setLoading(true);
     try {
-      const [envRes, edgeRes, dlqRes] = await Promise.all([
+      const [envRes, edgeRes, intRes, dlqRes] = await Promise.all([
         consoleApi.listEnvironments(),
         consoleApi.listEdges(),
+        consoleApi.listIntegrations().catch(() => ({ integrations: [] as IntegrationRecord[] })),
         consoleApi.listDeadLetterOutbox().catch((e: unknown) => {
           if (e instanceof ConsoleApiError && e.status === 403) {
             setDlqForbidden(true);
@@ -94,19 +112,23 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
       const environments = Array.isArray(envRes?.environments) ? envRes.environments : [];
       setEnvs(environments);
       setEdgeCreds(Array.isArray(edgeRes?.credentials) ? edgeRes.credentials : []);
+      setIntegrations(Array.isArray(intRes?.integrations) ? intRes.integrations : []);
       setDeadLetters(Array.isArray(dlqRes?.tasks) ? dlqRes.tasks : []);
-      setEnrollEnvId((prev) =>
-        prev && environments.some((e) => e.id === prev)
-          ? prev
-          : environments.find((item) => item.id === requestedEnv)?.id ?? environments[0]?.id ?? ""
-      );
+      setEnrollEnvId((prev) => {
+        if (prev && environments.some((e) => e.id === prev)) return prev;
+        if (requestedEnv && environments.some((e) => e.id === requestedEnv)) return requestedEnv;
+        if (activeEnvironmentId !== "ALL" && environments.some((e) => e.id === activeEnvironmentId)) {
+          return activeEnvironmentId;
+        }
+        return environments[0]?.id ?? "";
+      });
       setErr(null);
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to load systems");
     } finally {
       setLoading(false);
     }
-  }, [session, requestedEnv]);
+  }, [session, requestedEnv, activeEnvironmentId]);
 
   useEffect(() => {
     void load();
@@ -151,7 +173,9 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
         token: res.token,
         envVars: res.enrollment_env,
       });
-      setMsg(`Enrolled Edge Gateway '${res.edge.edge_name}' (${res.edge.edge_id}). Status remains waiting until first heartbeat.`);
+      setMsg(
+        `Enrolled Edge Gateway '${res.edge.edge_name}' (${res.edge.edge_id}). Status remains waiting until first heartbeat.`
+      );
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Edge enrollment failed");
@@ -160,10 +184,15 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
     }
   };
 
+  const visibleEnvs = useMemo(
+    () => (activeEnvironmentId !== "ALL" ? envs.filter((e) => e.id === activeEnvironmentId) : envs),
+    [envs, activeEnvironmentId]
+  );
+
   if (!session) {
     return (
       <div className="space-y-4">
-        <h1 className="text-xl font-semibold text-slate-900">Systems &amp; Environments</h1>
+        <PageHeader title="Systems & Environments" subtitle="Shadow-only environments, Edge enrollment, and emergency kill switches." />
         <UnauthenticatedBanner />
       </div>
     );
@@ -172,6 +201,23 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
   const isAdmin = canManageSecurity(session);
   const origin =
     typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://handrail.example";
+
+  const healthyEdgeCount = visibleEnvs.reduce((acc, env) => {
+    const envCredList = edgeCreds.filter((c) => c.environment_id === env.id);
+    const healthyInEnv = (env.edges ?? []).filter((edge) => {
+      const cred = envCredList.find((item) => item.edge_id === edge.id);
+      return assessEdgeConnection({ gateway: edge, credential: cred, activePolicyVersion: env.active_policy_version })
+        .healthy;
+    }).length;
+    return acc + healthyInEnv;
+  }, 0);
+
+  const activeIntegrations = integrations.filter(
+    (i) =>
+      i.health_status !== "disconnected" &&
+      (activeEnvironmentId === "ALL" || i.environment_id === activeEnvironmentId)
+  );
+  const shadowOnlyCount = visibleEnvs.filter((e) => !e.write_enabled).length;
 
   const composeEnvBlock = enrolledSecret
     ? [
@@ -198,55 +244,80 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900">Systems, Environments &amp; Edge Gateways</h1>
-          <p className="text-xs text-slate-600 mt-0.5 max-w-prose">
-            Manage shadow-only environments, enroll customer-side outbound-only Edge Gateways, monitor real heartbeat
-            status, and operate emergency kill switches.
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh
-        </button>
-      </div>
+      <PageHeader
+        title="Systems & Environments"
+        subtitle="Manage shadow-only environments, enroll customer-side outbound-only Edge Gateways, monitor real heartbeat telemetry, and operate emergency kill switches."
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
+        }
+      />
+
+      <StatStrip columns={4}>
+        <StatCell
+          label="Protected environments"
+          value={loading ? "—" : visibleEnvs.length}
+          sublabel={`${shadowOnlyCount} shadow-only (G7 locked)`}
+          icon={<Layers className="w-4 h-4" />}
+          iconBg="bg-[#eff4ff] text-[#1d4ed8]"
+        />
+        <StatCell
+          label="Healthy Edge Gateways"
+          value={loading ? "—" : healthyEdgeCount}
+          sublabel={`${edgeCreds.filter((c) => !c.revoked_at).length} active credentials`}
+          icon={<Radio className="w-4 h-4" />}
+          iconBg={healthyEdgeCount > 0 ? "bg-[#ecfdf3] text-[#067647]" : "bg-[#f2f4f7] text-[#475467]"}
+        />
+        <StatCell
+          label="Registered integrations"
+          value={loading ? "—" : activeIntegrations.length}
+          sublabel="non-secret Edge pointers"
+          icon={<Plug className="w-4 h-4" />}
+          iconBg="bg-[#f2f4f7] text-[#475467]"
+          to="/integrations"
+        />
+        <StatCell
+          label="Dead-letter tasks"
+          value={loading ? "—" : deadLetters.length}
+          sublabel={deadLetters.length > 0 ? "operator review needed" : "outbox queue clear"}
+          icon={<AlertTriangle className="w-4 h-4" />}
+          iconBg={deadLetters.length > 0 ? "bg-[#fffaeb] text-[#b54708]" : "bg-[#f2f4f7] text-[#475467]"}
+          valueTone={deadLetters.length > 0 ? "text-[#b54708]" : "text-[#101828]"}
+        />
+      </StatStrip>
 
       <DeploymentBoundaryBanner />
 
       {loading && (
-        <p role="status" className="text-xs text-slate-500">
+        <p role="status" className="text-[12px] text-[#667085]">
           Loading environments and Edge Gateways...
         </p>
       )}
       {msg && (
-        <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-3.5 py-2.5 text-[12px] text-[#067647]">
           {msg}
         </div>
       )}
       {err && (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 flex items-center justify-between gap-2">
-          <span>{err}</span>
-          <button
-            type="button"
-            className="underline font-medium"
-            onClick={() => {
-              setErr(null);
-              void load();
-            }}
-          >
-            Retry
-          </button>
-        </div>
+        <ErrorState
+          title="Unable to load systems."
+          message={err}
+          onRetry={() => {
+            setErr(null);
+            void load();
+          }}
+        />
       )}
 
-      {!loading && !err && envs.length === 0 && (
-        <div className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-600">
+      {!loading && !err && visibleEnvs.length === 0 && (
+        <div className="console-card p-5 text-[13px] text-[#475467]">
           No environments configured yet.{" "}
           {isAdmin
             ? "Create a shadow-only environment below to begin enrolling an Edge Gateway."
@@ -258,13 +329,13 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <form
             onSubmit={(e) => void handleCreateEnv(e)}
-            className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-2.5"
+            className="console-card p-4 space-y-2.5"
           >
             <div>
-              <label htmlFor="new-env-name" className="block text-sm font-semibold text-slate-900">
+              <label htmlFor="new-env-name" className="block text-[14px] font-semibold text-[#101828]">
                 Provision shadow-only environment
               </label>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-[12px] text-[#667085] mt-0.5">
                 New customer environments are server-locked to observe and evaluate with zero target database writes.
               </p>
             </div>
@@ -276,12 +347,12 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                 value={newEnvName}
                 onChange={(e) => setNewEnvName(e.target.value)}
                 placeholder="e.g. prod-shadow or qa-shadow"
-                className="flex-1 min-w-[160px] rounded border border-slate-300 px-3 py-1.5 text-xs font-mono"
+                className="flex-1 min-w-[160px] rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-mono text-[#101828]"
               />
               <button
                 type="submit"
                 disabled={submitting}
-                className="inline-flex items-center gap-1.5 rounded bg-[#0b5cad] px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
               >
                 <PlusCircle className="w-3.5 h-3.5" /> Create environment
               </button>
@@ -291,66 +362,70 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
           {envs.length > 0 && (
             <form
               onSubmit={(e) => void handleEnrollEdge(e)}
-              className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-2.5"
+              className="console-card p-4 space-y-2.5"
             >
               <div>
-                <label htmlFor="enroll-edge-name" className="block text-sm font-semibold text-slate-900">
+                <label htmlFor="enroll-edge-name" className="block text-[14px] font-semibold text-[#101828]">
                   Enroll outbound-only Edge Gateway
                 </label>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-[12px] text-[#667085] mt-0.5">
                   Issues a one-time scoped credential. Edge stays in <em>Waiting for first heartbeat</em> until it
                   authenticates from your network.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2 text-xs items-center">
-                <input
-                  id="enroll-edge-name"
-                  type="text"
-                  required
-                  value={enrollEdgeName}
-                  onChange={(e) => setEnrollEdgeName(e.target.value)}
-                  placeholder="edge-aws-prod-shadow-01"
-                  className="flex-1 min-w-[140px] rounded border border-slate-300 px-2.5 py-1.5 font-mono"
-                />
-                <select
-                  aria-label="Edge environment"
-                  value={enrollEnvId}
-                  onChange={(e) => setEnrollEnvId(e.target.value)}
-                  className="rounded border border-slate-300 bg-white px-2 py-1.5"
-                >
-                  {envs.map((env) => (
-                    <option key={env.id} value={env.id}>
-                      {env.name} ({env.write_enabled ? "write-enabled" : "shadow-only"})
-                    </option>
-                  ))}
-                </select>
-                <label className="inline-flex items-center gap-1.5 text-slate-700">
-                  <span>Lifetime</span>
+              <div className="space-y-2 text-[12px]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    id="enroll-edge-name"
+                    type="text"
+                    required
+                    value={enrollEdgeName}
+                    onChange={(e) => setEnrollEdgeName(e.target.value)}
+                    placeholder="edge-aws-prod-shadow-01"
+                    className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 font-mono text-[#101828]"
+                  />
                   <select
-                    aria-label="Credential lifetime"
-                    value={credentialDays}
-                    onChange={(event) => setCredentialDays(Number(event.target.value))}
-                    className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                    aria-label="Edge environment"
+                    value={enrollEnvId}
+                    onChange={(e) => setEnrollEnvId(e.target.value)}
+                    className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2 py-1.5 text-[#101828]"
                   >
-                    <option value={1}>1 day</option>
-                    <option value={7}>7 days</option>
-                    <option value={30}>30 days</option>
-                    <option value={90}>90 days</option>
+                    {envs.map((env) => (
+                      <option key={env.id} value={env.id}>
+                        {env.name} ({env.write_enabled ? "write-enabled" : "shadow-only"})
+                      </option>
+                    ))}
                   </select>
-                </label>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="rounded bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-                >
-                  Enroll Edge
-                </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[#344054]">
+                    <span>Lifetime</span>
+                    <select
+                      aria-label="Credential lifetime"
+                      value={credentialDays}
+                      onChange={(event) => setCredentialDays(Number(event.target.value))}
+                      className="rounded-lg border border-[#d0d5dd] bg-white px-2 py-1.5 text-[#101828]"
+                    >
+                      <option value={1}>1 day</option>
+                      <option value={7}>7 days</option>
+                      <option value={30}>30 days</option>
+                      <option value={90}>90 days</option>
+                    </select>
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="rounded-lg bg-[#101828] px-3.5 py-1.5 font-medium text-white hover:bg-[#1d2939] disabled:opacity-50"
+                  >
+                    Enroll Edge
+                  </button>
+                </div>
               </div>
             </form>
           )}
         </div>
       ) : (
-        <div className="rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+        <div className="rounded-xl border border-[#e4e7ec] bg-[#f9fafb] px-3.5 py-2.5 text-[12px] text-[#475467]">
           Read-only access: enrolling Edges, creating environments, and toggling kill switches require{" "}
           <code>security_admin</code> or <code>org_owner</code>.
         </div>
@@ -359,14 +434,14 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
       {enrolledSecret && (
         <section
           aria-label="One-time Edge enrollment credential"
-          className="rounded-lg border border-emerald-300 bg-emerald-50/70 p-4 space-y-4 text-xs text-emerald-950"
+          className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] p-4 space-y-4 text-[12px] text-[#054f31]"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="space-y-0.5">
-              <div className="text-sm font-semibold text-emerald-950">
+              <div className="text-[14px] font-semibold text-[#054f31]">
                 One-time Edge credential for <code>{enrolledSecret.edgeName}</code>
               </div>
-              <p className="text-emerald-900">
+              <p className="text-[#067647]">
                 Shown once and never retrievable again. Copy the token directly into your secret manager or protected
                 secret file — avoid shell history, tickets, or chat logs. Expires{" "}
                 <span className="font-mono">{enrolledSecret.expiresAt}</span>.
@@ -375,31 +450,31 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
             <button
               type="button"
               onClick={() => setEnrolledSecret(null)}
-              className="rounded border border-emerald-400 bg-white px-2.5 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-50"
+              className="rounded-md border border-[#abefc6] bg-white px-2.5 py-1 text-[12px] font-medium text-[#067647] hover:bg-[#ecfdf3]"
             >
               Hide credential
             </button>
           </div>
 
-          <pre className="overflow-x-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
+          <pre className="overflow-x-auto rounded-lg bg-[#0f172a] p-3 text-[11px] text-slate-100">
             {Object.entries(enrolledSecret.envVars)
               .map(([k, v]) => `${k}=${v}`)
               .join("\n") + `\nHANDRAIL_EDGE_TOKEN=${enrolledSecret.token}`}
           </pre>
 
-          <div className="space-y-2.5 border-t border-emerald-200 pt-3">
+          <div className="space-y-2.5 border-t border-[#abefc6] pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-semibold text-emerald-950">
+              <div className="font-semibold text-[#054f31]">
                 Customer-side deployment runbook (outbound-only HTTPS)
               </div>
-              <div role="tablist" aria-label="Edge deployment method" className="inline-flex rounded border border-emerald-300 bg-white p-0.5">
+              <div role="tablist" aria-label="Edge deployment method" className="inline-flex rounded-lg border border-[#abefc6] bg-white p-0.5">
                 <button
                   type="button"
                   role="tab"
                   aria-selected={deployTab === "compose"}
                   onClick={() => setDeployTab("compose")}
-                  className={`rounded px-2.5 py-1 text-xs font-medium ${
-                    deployTab === "compose" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-50"
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium ${
+                    deployTab === "compose" ? "bg-[#101828] text-white" : "text-[#344054] hover:bg-[#f9fafb]"
                   }`}
                 >
                   Docker Compose
@@ -409,8 +484,8 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                   role="tab"
                   aria-selected={deployTab === "helm"}
                   onClick={() => setDeployTab("helm")}
-                  className={`rounded px-2.5 py-1 text-xs font-medium ${
-                    deployTab === "helm" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-50"
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium ${
+                    deployTab === "helm" ? "bg-[#101828] text-white" : "text-[#344054] hover:bg-[#f9fafb]"
                   }`}
                 >
                   Kubernetes Helm
@@ -418,7 +493,7 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
               </div>
             </div>
 
-            <ol className="list-decimal pl-5 space-y-1 text-emerald-950">
+            <ol className="list-decimal pl-5 space-y-1 text-[#054f31]">
               <li>
                 Provision a DBA-approved read-only PostgreSQL role (<code>deploy/pilot/sql/001_handrail_shadow_reader.sql</code>) and export your PostgreSQL CA certificate.
               </li>
@@ -464,32 +539,39 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
 
       {/* Environments & Real Heartbeat Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {envs.map((env) => {
+        {visibleEnvs.map((env) => {
           const envCredList = edgeCreds.filter((c) => c.environment_id === env.id);
           const envGateways = env.edges ?? [];
+          const envIntegrations = integrations.filter(
+            (i) => i.environment_id === env.id && i.health_status !== "disconnected"
+          );
           const checkedInCount = envGateways.filter((g) => Boolean(g.last_heartbeat_at)).length;
 
           return (
-            <div key={env.id} className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-3">
+            <div key={env.id} className="console-card p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="font-semibold text-slate-900 font-mono">{env.name}</div>
-                  <div className="text-[11px] font-mono text-slate-500">
+                  <div className="font-semibold text-[14px] text-[#101828] font-mono">{env.name}</div>
+                  <div className="text-[11px] font-mono text-[#667085]">
                     {env.id} · Policy v{env.active_policy_version ?? "--"}
                     {env.active_policy_digest ? ` (${env.active_policy_digest.slice(0, 10)})` : ""}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <span
-                    className={`px-2 py-0.5 rounded text-xs font-medium ${
-                      env.write_enabled ? "bg-amber-100 text-amber-900" : "bg-sky-100 text-sky-900"
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      env.write_enabled
+                        ? "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
+                        : "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]"
                     }`}
                   >
-                    {env.write_enabled ? "Write-Enabled" : "Shadow-Only"}
+                    {env.write_enabled ? "Write-Enabled" : "Shadow-Only · G7 disabled"}
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded text-xs font-medium ${
-                      env.kill_switch_state ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      env.kill_switch_state
+                        ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
+                        : "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
                     }`}
                   >
                     {env.kill_switch_state ? "KILL SWITCH ENGAGED" : "Stop inactive"}
@@ -498,17 +580,23 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
               </div>
 
               {env.kill_switch_reason && (
-                <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800">
+                <div className="rounded-lg border border-[#fecdca] bg-[#fef3f2] px-2.5 py-1.5 text-[12px] text-[#b42318]">
                   Kill switch reason: {env.kill_switch_reason}
                 </div>
               )}
 
-              <div className="rounded-md border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
-                <div className="font-medium text-slate-800 flex items-center justify-between gap-2">
+              <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3 space-y-2 text-[12px]">
+                <div className="font-medium text-[#101828] flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5">
-                    <Radio className="w-3.5 h-3.5 text-[#0b5cad]" />
+                    <Radio className="w-3.5 h-3.5 text-[#1d4ed8]" />
                     Edge Gateways ({checkedInCount} checked in · {envCredList.length} enrolled)
                   </span>
+                  <Link
+                    to={`/integrations?environment=${encodeURIComponent(env.id)}`}
+                    className="text-[11px] font-medium text-[#1d4ed8] hover:underline"
+                  >
+                    {envIntegrations.length} integration(s)
+                  </Link>
                 </div>
 
                 {envGateways.length > 0 ? (
@@ -523,12 +611,14 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                       return (
                         <div
                           key={edge.id}
-                          className="rounded border border-slate-200 bg-white px-2.5 py-2 space-y-1"
+                          className="rounded-lg border border-[#eaecf0] bg-white px-2.5 py-2 space-y-1"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-mono font-medium text-slate-900">{edge.edge_name}</span>
+                            <span className="font-mono font-medium text-[#101828]">
+                              {cred?.edge_name ?? edge.edge_name}
+                            </span>
                             <span
-                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
                                 assessment.tone
                               )}`}
                             >
@@ -542,22 +632,22 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                               {assessment.label}
                             </span>
                           </div>
-                          <div className="font-mono text-[11px] text-slate-500 flex flex-wrap justify-between gap-1">
+                          <div className="font-mono text-[11px] text-[#667085] flex flex-wrap justify-between gap-1">
                             <span>bundle v{edge.bundle_version}</span>
                             <span>hb: {edge.last_heartbeat_at ?? "never"}</span>
                           </div>
-                          {!assessment.healthy && <p className="text-[11px] text-slate-600">{assessment.detail}</p>}
+                          {!assessment.healthy && <p className="text-[11px] text-[#475467]">{assessment.detail}</p>}
                         </div>
                       );
                     })}
                   </div>
                 ) : envCredList.length > 0 ? (
-                  <div className="rounded border border-amber-200 bg-amber-50/70 px-2.5 py-2 text-amber-950">
+                  <div className="rounded-lg border border-[#fedf89] bg-[#fffaeb] px-2.5 py-2 text-[#b54708]">
                     <strong>Pending check-in:</strong> Credential enrolled, but no Edge heartbeat has arrived yet.
                     Start your Edge container and verify outbound HTTPS connectivity.
                   </div>
                 ) : (
-                  <div className="text-slate-500">
+                  <div className="text-[#667085]">
                     No Edge enrolled yet. Enroll an Edge above and deploy{" "}
                     <code>deploy/compose/compose.pilot-edge.yaml</code> or <code>deploy/helm/edge-gateway</code>.
                   </div>
@@ -572,15 +662,15 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                       setErr(null);
                       setKsTarget({ env, nextState: !env.kill_switch_state });
                     }}
-                    className={`rounded px-3 py-1.5 text-xs font-medium text-white ${
-                      env.kill_switch_state ? "bg-emerald-700 hover:bg-emerald-800" : "bg-rose-700 hover:bg-rose-800"
+                    className={`rounded-lg px-3 py-1.5 text-[12px] font-medium text-white ${
+                      env.kill_switch_state ? "bg-[#067647] hover:bg-[#054f31]" : "bg-[#b42318] hover:bg-[#912018]"
                     }`}
                   >
                     {env.kill_switch_state ? "Clear Kill Switch" : "Engage Emergency Kill Switch"}
                   </button>
                   <Link
                     to={`/agents?environment=${encodeURIComponent(env.id)}`}
-                    className="text-xs font-medium text-[#0b5cad] hover:underline"
+                    className="text-[12px] font-medium text-[#1d4ed8] hover:underline"
                   >
                     Configure agents for {env.name}
                   </Link>
@@ -593,27 +683,24 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
 
       {/* Enrolled Edge Credentials Table */}
       {edgeCreds.length > 0 && (
-        <section className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900">Enrolled Edge Credentials ({edgeCreds.length})</h2>
-            <span className="text-xs text-slate-500">
-              Revoking a credential immediately blocks future heartbeats and task claims.
-            </span>
-          </div>
+        <DataTableCard
+          title={`Enrolled Edge Credentials (${edgeCreds.length})`}
+          subtitle="Revoking a credential immediately blocks future heartbeats and task claims."
+        >
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 text-slate-500">
+            <table className="w-full text-left text-[12px]">
+              <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
                 <tr>
-                  <th className="py-2 pr-3">Edge</th>
-                  <th className="py-2 pr-3">Environment</th>
-                  <th className="py-2 pr-3">Key ID</th>
-                  <th className="py-2 pr-3">Boundary</th>
-                  <th className="py-2 pr-3">Expires</th>
-                  <th className="py-2 pr-3">Check-in state</th>
-                  <th className="py-2 pr-3">Actions</th>
+                  <th className="px-4 py-2.5 font-medium">Edge</th>
+                  <th className="px-4 py-2.5 font-medium">Environment</th>
+                  <th className="px-4 py-2.5 font-medium">Key ID</th>
+                  <th className="px-4 py-2.5 font-medium">Boundary</th>
+                  <th className="px-4 py-2.5 font-medium">Expires</th>
+                  <th className="px-4 py-2.5 font-medium">Check-in state</th>
+                  <th className="px-4 py-2.5 font-medium">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[#eaecf0]">
                 {edgeCreds.map((c) => {
                   const env = envs.find((e) => e.id === c.environment_id);
                   const gw = env?.edges?.find((g) => g.id === c.edge_id);
@@ -623,24 +710,24 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                     activePolicyVersion: env?.active_policy_version,
                   });
                   return (
-                    <tr key={c.id}>
-                      <td className="py-2 pr-3 font-mono font-medium text-slate-900">{c.edge_name}</td>
-                      <td className="py-2 pr-3 font-mono text-slate-600">{env?.name ?? c.environment_id.slice(0, 8)}</td>
-                      <td className="py-2 pr-3 font-mono text-slate-600">{c.key_id}</td>
-                      <td className="py-2 pr-3">{c.shadow_only ? "Shadow-only" : "Write-capable"}</td>
-                      <td className="py-2 pr-3 tabular-nums">{c.expires_at}</td>
-                      <td className="py-2 pr-3">
+                    <tr key={c.id} className="hover:bg-[#f9fafb]">
+                      <td className="px-4 py-2.5 font-mono font-medium text-[#101828]">{c.edge_name}</td>
+                      <td className="px-4 py-2.5 font-mono text-[#475467]">{env?.name ?? c.environment_id.slice(0, 8)}</td>
+                      <td className="px-4 py-2.5 font-mono text-[#667085]">{c.key_id}</td>
+                      <td className="px-4 py-2.5 text-[#475467]">{c.shadow_only ? "Shadow-only" : "Write-capable"}</td>
+                      <td className="px-4 py-2.5 tabular-nums text-[#475467]">{c.expires_at}</td>
+                      <td className="px-4 py-2.5">
                         <span
-                          className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
+                          className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
                             assessment.tone
                           )}`}
                         >
                           {assessment.label}
                         </span>
                       </td>
-                      <td className="py-2 pr-3">
+                      <td className="px-4 py-2.5">
                         {c.revoked_at ? (
-                          <span className="text-rose-700 font-medium">Revoked</span>
+                          <span className="text-[#b42318] font-medium">Revoked</span>
                         ) : isAdmin ? (
                           <button
                             type="button"
@@ -648,12 +735,12 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
                               setErr(null);
                               setRevokeCredTarget(c);
                             }}
-                            className="rounded border border-rose-300 px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                            className="rounded-md border border-[#fecdca] bg-white px-2 py-0.5 text-[11px] font-medium text-[#b42318] hover:bg-[#fef3f2]"
                           >
                             Revoke
                           </button>
                         ) : (
-                          <span className="text-slate-500">Active</span>
+                          <span className="text-[#667085]">Active</span>
                         )}
                       </td>
                     </tr>
@@ -662,49 +749,49 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
               </tbody>
             </table>
           </div>
-        </section>
+        </DataTableCard>
       )}
 
       {/* Edge Troubleshooting Guide */}
-      <section className="rounded-lg border border-[#dce3ec] bg-white p-4">
+      <section className="console-card p-4">
         <button
           type="button"
           aria-expanded={showTroubleshoot}
           onClick={() => setShowTroubleshoot((v) => !v)}
-          className="w-full flex items-center justify-between text-left text-sm font-semibold text-slate-900"
+          className="w-full flex items-center justify-between text-left text-[14px] font-semibold text-[#101828]"
         >
           <span className="flex items-center gap-1.5">
-            <HelpCircle className="w-4 h-4 text-[#0b5cad]" />
+            <HelpCircle className="w-4 h-4 text-[#1d4ed8]" />
             Troubleshooting Edge connectivity and check-in failures
           </span>
-          {showTroubleshoot ? <ChevronUp className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+          {showTroubleshoot ? <ChevronUp className="w-4 h-4 text-[#667085]" /> : <ChevronDown className="w-4 h-4 text-[#667085]" />}
         </button>
         {showTroubleshoot && (
-          <dl className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            <div className="rounded border border-slate-200 bg-slate-50 p-3">
-              <dt className="font-semibold text-slate-900">Waiting for first heartbeat</dt>
-              <dd className="text-slate-600 mt-1">
+          <dl className="mt-3 pt-3 border-t border-[#eaecf0] grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
+            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3">
+              <dt className="font-semibold text-[#101828]">Waiting for first heartbeat</dt>
+              <dd className="text-[#475467] mt-1">
                 Verify the Edge container is running, <code>HANDRAIL_CONTROL_PLANE_URL</code> points to this Control
                 Plane over HTTPS, and outbound TCP/443 egress is permitted by your firewall or NetworkPolicy.
               </dd>
             </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-3">
-              <dt className="font-semibold text-slate-900">Expired or revoked credential (HTTP 401)</dt>
-              <dd className="text-slate-600 mt-1">
+            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3">
+              <dt className="font-semibold text-[#101828]">Expired or revoked credential (HTTP 401)</dt>
+              <dd className="text-[#475467] mt-1">
                 Enroll a new Edge credential above, replace the secret file at <code>HANDRAIL_EDGE_TOKEN_HOST_PATH</code>
                 , and restart the Edge container.
               </dd>
             </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-3">
-              <dt className="font-semibold text-slate-900">PostgreSQL TLS / CA failure</dt>
-              <dd className="text-slate-600 mt-1">
+            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3">
+              <dt className="font-semibold text-[#101828]">PostgreSQL TLS / CA failure</dt>
+              <dd className="text-[#475467] mt-1">
                 Production Edges require an absolute <code>HANDRAIL_DB_CA_FILE</code> path and reject insecure{" "}
                 <code>sslmode</code> overrides in <code>HANDRAIL_DB_URL</code>.
               </dd>
             </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-3">
-              <dt className="font-semibold text-slate-900">Stale policy watermark or wrong environment</dt>
-              <dd className="text-slate-600 mt-1">
+            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3">
+              <dt className="font-semibold text-[#101828]">Stale policy watermark or wrong environment</dt>
+              <dd className="text-[#475467] mt-1">
                 Confirm <code>HANDRAIL_ENVIRONMENT_ID</code> and <code>HANDRAIL_ENVIRONMENT_NAME</code> match the
                 enrolled environment. Edges refresh signed bundles automatically every 60s.
               </dd>
@@ -714,66 +801,66 @@ export function SystemsPage({ session }: { session: SessionInfo | null }) {
       </section>
 
       {/* Incident Recovery — Dead-Letter Outbox */}
-      <section className="rounded-lg border border-[#dce3ec] bg-white p-4 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-            <AlertTriangle className="w-4 h-4 text-amber-700" />
-            Incident Recovery — Dead-Letter Outbox ({deadLetters.length})
-          </h2>
-          <span className="text-xs text-slate-500">Failed or expired Edge leases require operator review</span>
-        </div>
-        {dlqForbidden ? (
-          <p className="text-xs text-slate-600">
-            Dead-letter inspection requires <code>auditor</code>, <code>security_admin</code>, or <code>org_owner</code>.
-          </p>
-        ) : deadLetters.length === 0 ? (
-          <p className="text-xs text-slate-500">No dead-lettered Edge tasks. Outbox delivery queue is clear.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 text-slate-500">
-                <tr>
-                  <th className="py-2 pr-3">Task</th>
-                  <th className="py-2 pr-3">Proposal</th>
-                  <th className="py-2 pr-3">Reason</th>
-                  <th className="py-2 pr-3">Attempts</th>
-                  <th className="py-2 pr-3">Recovery</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {deadLetters.map((dlq) => (
-                  <tr key={dlq.id}>
-                    <td className="py-2 pr-3 font-mono">{dlq.task_type}</td>
-                    <td className="py-2 pr-3 font-mono">
-                      <Link
-                        to={`/actions?proposal=${encodeURIComponent(dlq.proposal_id)}`}
-                        className="text-[#0b5cad] hover:underline"
-                      >
-                        {dlq.proposal_id.slice(0, 12)}
-                      </Link>
-                    </td>
-                    <td className="py-2 pr-3">{dlq.dead_letter_reason ?? dlq.last_error_code ?? "lease_expired"}</td>
-                    <td className="py-2 pr-3 tabular-nums">{dlq.attempts}</td>
-                    <td className="py-2 pr-3">
-                      {isAdmin ? (
-                        <button
-                          type="button"
-                          onClick={() => setReplayTarget(dlq)}
-                          className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-sky-900 hover:bg-sky-100"
-                        >
-                          Replay task
-                        </button>
-                      ) : (
-                        <span className="text-slate-400">Read-only</span>
-                      )}
-                    </td>
+      <DataTableCard
+        title={`Incident Recovery — Dead-Letter Outbox (${deadLetters.length})`}
+        subtitle="Failed or expired Edge leases require operator review before idempotent replay."
+      >
+        <div className="p-4">
+          {dlqForbidden ? (
+            <p className="text-[12px] text-[#475467]">
+              Dead-letter inspection requires <code>auditor</code>, <code>security_admin</code>, or <code>org_owner</code>.
+            </p>
+          ) : deadLetters.length === 0 ? (
+            <p className="text-[12px] text-[#667085]">No dead-lettered Edge tasks. Outbox delivery queue is clear.</p>
+          ) : (
+            <div className="overflow-x-auto -mx-4">
+              <table className="w-full text-left text-[12px]">
+                <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Task</th>
+                    <th className="px-4 py-2 font-medium">Proposal</th>
+                    <th className="px-4 py-2 font-medium">Reason</th>
+                    <th className="px-4 py-2 font-medium">Attempts</th>
+                    <th className="px-4 py-2 font-medium">Recovery</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                </thead>
+                <tbody className="divide-y divide-[#eaecf0]">
+                  {deadLetters.map((dlq) => (
+                    <tr key={dlq.id}>
+                      <td className="px-4 py-2.5 font-mono text-[#101828]">{dlq.task_type}</td>
+                      <td className="px-4 py-2.5 font-mono">
+                        <Link
+                          to={`/actions?proposal=${encodeURIComponent(dlq.proposal_id)}`}
+                          className="text-[#1d4ed8] hover:underline"
+                        >
+                          {dlq.proposal_id.slice(0, 12)}
+                        </Link>
+                      </td>
+                      <td className="px-4 py-2.5 text-[#344054]">
+                        {dlq.dead_letter_reason ?? dlq.last_error_code ?? "lease_expired"}
+                      </td>
+                      <td className="px-4 py-2.5 tabular-nums text-[#475467]">{dlq.attempts}</td>
+                      <td className="px-4 py-2.5">
+                        {isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => setReplayTarget(dlq)}
+                            className="rounded-md border border-[#b2ddff] bg-[#eff8ff] px-2 py-0.5 text-[11px] font-medium text-[#175cd3] hover:bg-[#d1e9ff]"
+                          >
+                            Replay task
+                          </button>
+                        ) : (
+                          <span className="text-[#667085]">Read-only</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </DataTableCard>
 
       <ConfirmationDialog
         open={revokeCredTarget !== null}

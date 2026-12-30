@@ -734,6 +734,9 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       "/v1/console/overview",
       "/v1/console/attention",
       "/v1/activity",
+      "/v1/integrations",
+      "/v1/integrations/{id}",
+      "/v1/integrations/{id}/test",
       "/edge/v1/work/claim",
       "/edge/v1/work/complete",
     ]) {
@@ -755,6 +758,11 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       ["/v1/console/overview", "get"],
       ["/v1/console/attention", "get"],
       ["/v1/activity", "get"],
+      ["/v1/integrations", "get"],
+      ["/v1/integrations", "post"],
+      ["/v1/integrations/{id}", "get"],
+      ["/v1/integrations/{id}", "delete"],
+      ["/v1/integrations/{id}/test", "post"],
     ];
     for (const [path, method] of requiredOperations) {
       const pathItem = spec.paths[path] as Record<string, unknown>;

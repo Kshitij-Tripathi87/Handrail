@@ -11,12 +11,16 @@ import {
   CreateChangeProposalRequestSchema,
   CreateDelegationRequestSchema,
   CreateEnvironmentRequestSchema,
+  CreateIntegrationRequestSchema,
   CreateInvitationRequestSchema,
   CreateOrganizationRequestSchema,
+  DisconnectIntegrationRequestSchema,
   EdgeTaskAckRequestSchema,
   EnrollEdgeRequestSchema,
+  getIntegrationManifest,
   HandrailError,
   HumanRbacRole,
+  INTEGRATION_MANIFEST_CATALOG,
   ReconcileProposalRequestSchema,
   RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
@@ -42,6 +46,11 @@ import {
 } from "@handrail/contracts";
 import { buildServerEvidenceBundleV2, deriveConsoleEvidenceFiveTruths } from "./evidence-bundle.js";
 import { computeConsoleActivity, computeConsoleAttention, computeConsoleOverview } from "./console-overview.js";
+import {
+  assertNonSecretIntegrationField,
+  evaluateIntegrationHealth,
+  formatIntegrationRecord,
+} from "./integrations.js";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
@@ -4159,5 +4168,191 @@ export class ControlPlaneService {
       nowMs: this.now().getTime(),
       ...query,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Integration Manifest & Connector Health Registry (Slice 4)
+  // ---------------------------------------------------------------------------
+  private async getEnvNameMap(tenantId: string): Promise<Map<string, string>> {
+    const envs = this.store.listEnvironments ? await this.store.listEnvironments(tenantId) : [];
+    return new Map(envs.map((e) => [e.id, e.name]));
+  }
+
+  async listIntegrations(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) {
+        throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      }
+      envMap.set(env.id, env.name);
+    }
+    const rows = this.store.listIntegrations
+      ? await this.store.listIntegrations(human.tenantId, options.environmentId)
+      : [];
+    return {
+      integrations: rows.map((r) => formatIntegrationRecord(r, envMap)),
+      catalog: INTEGRATION_MANIFEST_CATALOG,
+      shadow_only_beta: true,
+      target_writes_authorized: false,
+    };
+  }
+
+  async getIntegration(human: AuthenticatedHuman, integrationId: string) {
+    if (!this.store.getIntegrationById) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const row = await this.store.getIntegrationById(human.tenantId, integrationId);
+    if (!row) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      integration: formatIntegrationRecord(row, envMap),
+      manifest: getIntegrationManifest(row.connector_id),
+    };
+  }
+
+  async createIntegration(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "register integrations");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "register integrations");
+    const parsed = CreateIntegrationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid integration payload");
+    }
+    assertNonSecretIntegrationField("display_name", parsed.data.display_name);
+    assertNonSecretIntegrationField("secret_ref", parsed.data.secret_ref);
+
+    const env = await this.store.getEnvironmentById(human.tenantId, parsed.data.environment_id);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (!this.store.createIntegrationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+
+    const manifest = getIntegrationManifest(parsed.data.connector_id);
+    const nowIso = this.now().toISOString();
+    const secretRef = parsed.data.secret_ref && parsed.data.secret_ref.trim().length > 0
+      ? parsed.data.secret_ref.trim()
+      : null;
+
+    const scopes =
+      parsed.data.scopes && parsed.data.scopes.length > 0
+        ? parsed.data.scopes
+        : [...manifest.default_scopes];
+
+    const saved = await this.store.createIntegrationAtomic({
+      integration: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: env.id,
+        connector_id: manifest.connector_id,
+        category: manifest.category,
+        display_name: parsed.data.display_name,
+        version: manifest.version,
+        auth_type: manifest.auth_type,
+        scopes,
+        supported_operations: [...manifest.supported_operations],
+        capabilities: {
+          read: manifest.capabilities.read,
+          preview: manifest.capabilities.preview,
+          verify: manifest.capabilities.verify,
+          mutate: false,
+        },
+        secret_ref: secretRef,
+        data_classification: parsed.data.data_classification,
+        region_handling: parsed.data.region_handling,
+        health_status: "unverified",
+        last_health_check_at: null,
+        last_health_detail: null,
+        disconnected_at: null,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+
+    const envMap = new Map<string, string>([[env.id, env.name]]);
+    return {
+      integration: formatIntegrationRecord(saved, envMap),
+      manifest,
+      notice:
+        "Integration registered in 'unverified' state. Run an explicit health check to verify Edge/agent connectivity before relying on this connector.",
+    };
+  }
+
+  async testIntegrationHealth(human: AuthenticatedHuman, integrationId: string) {
+    if (!this.store.getIntegrationById || !this.store.recordIntegrationHealthCheckAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+    const existing = await this.store.getIntegrationById(human.tenantId, integrationId);
+    if (!existing) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+
+    const nowMs = this.now().getTime();
+    const checkedAtIso = new Date(nowMs).toISOString();
+    const evaluation = await evaluateIntegrationHealth({
+      store: this.store,
+      tenantId: human.tenantId,
+      integration: existing,
+      nowMs,
+    });
+
+    const updated =
+      existing.disconnected_at !== null
+        ? existing
+        : await this.store.recordIntegrationHealthCheckAtomic({
+            tenantId: human.tenantId,
+            integrationId: existing.id,
+            healthStatus: evaluation.status,
+            detail: evaluation.detail,
+            checkedAtIso,
+            actorId: human.id,
+            actorRole: human.role,
+          });
+    if (!updated) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      integration: formatIntegrationRecord(updated, envMap),
+      health_status: evaluation.status,
+      detail: evaluation.detail,
+      checked_at: checkedAtIso,
+      checks: evaluation.checks,
+    };
+  }
+
+  async disconnectIntegration(human: AuthenticatedHuman, integrationId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "disconnect integrations");
+    const parsed = DisconnectIntegrationRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid disconnect payload");
+    }
+    if (!this.store.disconnectIntegrationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+    const updated = await this.store.disconnectIntegrationAtomic({
+      tenantId: human.tenantId,
+      integrationId,
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      disconnected: true,
+      integration: formatIntegrationRecord(updated, envMap),
+    };
   }
 }

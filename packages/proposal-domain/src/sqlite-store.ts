@@ -20,6 +20,12 @@ import {
   type CheckpointLifecycleState,
   type CheckpointOutboxStatus,
   type EdgeTaskType,
+  type IntegrationAuthType,
+  type IntegrationCapabilities,
+  type IntegrationCategory,
+  type IntegrationConnectorId,
+  type IntegrationDataClassification,
+  type IntegrationHealthStatus,
   type InvitationStatus,
   type MembershipStatus,
   type MerkleConsistencyProofV1,
@@ -83,6 +89,7 @@ import {
   type RateLimitDecision,
   type RoleBindingRow,
   type SigningKeyRow,
+  type TenantIntegrationRow,
   type TenantQuotaRow,
   type TrajectoryRecordRow,
   type TransitionAtomicInput,
@@ -231,6 +238,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasEvidenceV2Schema: boolean;
   private readonly hasCheckpointOutboxSchema: boolean;
   private readonly hasRecoverySchema: boolean;
+  private readonly hasIntegrationsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -256,6 +264,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasCheckpointOutboxSchema = hasTable("checkpoint_outbox") && hasTable("checkpoint_anchors");
     this.hasRecoverySchema =
       hasTable("edge_completion_idempotency") && hasColumn("change_proposals", "operator_intervention_required");
+    this.hasIntegrationsSchema = hasTable("tenant_integrations");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -6013,5 +6022,248 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       )
       .get(tenantId) as { max_tree_size?: number | null } | undefined;
     return row?.max_tree_size !== null && row?.max_tree_size !== undefined ? Number(row.max_tree_size) : null;
+  }
+
+  private mapIntegrationRow(r: Record<string, unknown>): TenantIntegrationRow {
+    const rawCaps = JSON.parse(String(r.capabilities_json ?? "{}")) as Partial<IntegrationCapabilities>;
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      connector_id: String(r.connector_id) as IntegrationConnectorId,
+      category: String(r.category) as IntegrationCategory,
+      display_name: String(r.display_name),
+      version: String(r.version),
+      auth_type: String(r.auth_type) as IntegrationAuthType,
+      scopes: JSON.parse(String(r.scopes_json ?? "[]")) as string[],
+      supported_operations: JSON.parse(String(r.supported_operations_json ?? "[]")) as string[],
+      capabilities: {
+        read: Boolean(rawCaps.read),
+        preview: Boolean(rawCaps.preview),
+        verify: Boolean(rawCaps.verify),
+        mutate: false,
+      },
+      secret_ref: r.secret_ref ? String(r.secret_ref) : null,
+      data_classification: String(r.data_classification) as IntegrationDataClassification,
+      region_handling: String(r.region_handling),
+      health_status: String(r.health_status) as IntegrationHealthStatus,
+      last_health_check_at: r.last_health_check_at ? String(r.last_health_check_at) : null,
+      last_health_detail: r.last_health_detail ? String(r.last_health_detail) : null,
+      disconnected_at: r.disconnected_at ? String(r.disconnected_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  async listIntegrations(tenantId: string, environmentId?: string): Promise<TenantIntegrationRow[]> {
+    if (!this.hasIntegrationsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM tenant_integrations
+             WHERE tenant_id = ? AND environment_id = ?
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM tenant_integrations
+             WHERE tenant_id = ?
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapIntegrationRow(r));
+  }
+
+  async getIntegrationById(tenantId: string, integrationId: string): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, integrationId) as Record<string, unknown> | undefined;
+    return row ? this.mapIntegrationRow(row) : null;
+  }
+
+  async createIntegrationAtomic(params: {
+    integration: TenantIntegrationRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow> {
+    if (!this.hasIntegrationsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry schema is unavailable");
+    }
+    const i = params.integration;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO tenant_integrations (
+             id, tenant_id, environment_id, connector_id, category, display_name, version, auth_type,
+             scopes_json, supported_operations_json, capabilities_json, secret_ref,
+             data_classification, region_handling, health_status,
+             last_health_check_at, last_health_detail, disconnected_at,
+             created_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', NULL, NULL, NULL, ?, ?, ?)`
+        )
+        .run(
+          i.id,
+          i.tenant_id,
+          i.environment_id,
+          i.connector_id,
+          i.category,
+          i.display_name,
+          i.version,
+          i.auth_type,
+          canonicalizeJson(i.scopes),
+          canonicalizeJson(i.supported_operations),
+          canonicalizeJson({ ...i.capabilities, mutate: false }),
+          i.secret_ref,
+          i.data_classification,
+          i.region_handling,
+          i.created_by_user_id,
+          i.created_at,
+          i.updated_at
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: i.tenant_id,
+        aggregate_id: i.tenant_id,
+        event_type: "integration.registered",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: i.id,
+          environment_id: i.environment_id,
+          connector_id: i.connector_id,
+          category: i.category,
+          display_name: i.display_name,
+          capabilities: { ...i.capabilities, mutate: false },
+          has_secret_ref: Boolean(i.secret_ref),
+          health_status: "unverified",
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const saved = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(i.tenant_id, i.id) as Record<string, unknown>;
+      return this.mapIntegrationRow(saved);
+    });
+  }
+
+  async recordIntegrationHealthCheckAtomic(params: {
+    tenantId: string;
+    integrationId: string;
+    healthStatus: IntegrationHealthStatus;
+    detail: string;
+    checkedAtIso: string;
+    actorId: string;
+    actorRole: string;
+  }): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapIntegrationRow(existing);
+
+      this.db
+        .prepare(
+          `UPDATE tenant_integrations
+           SET health_status = ?, last_health_check_at = ?, last_health_detail = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.healthStatus,
+          params.checkedAtIso,
+          params.detail,
+          params.checkedAtIso,
+          params.tenantId,
+          params.integrationId
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "integration.health_checked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: prev.id,
+          connector_id: prev.connector_id,
+          environment_id: prev.environment_id,
+          previous_status: prev.health_status,
+          health_status: params.healthStatus,
+          detail: params.detail,
+        },
+        occurred_at: params.checkedAtIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown>;
+      return this.mapIntegrationRow(updated);
+    });
+  }
+
+  async disconnectIntegrationAtomic(params: {
+    tenantId: string;
+    integrationId: string;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapIntegrationRow(existing);
+      if (prev.disconnected_at) return prev;
+
+      this.db
+        .prepare(
+          `UPDATE tenant_integrations
+           SET health_status = 'disconnected',
+               disconnected_at = ?,
+               last_health_detail = ?,
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.nowIso,
+          `Disconnected: ${params.reason}`,
+          params.nowIso,
+          params.tenantId,
+          params.integrationId
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "integration.disconnected",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: prev.id,
+          connector_id: prev.connector_id,
+          environment_id: prev.environment_id,
+          display_name: prev.display_name,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown>;
+      return this.mapIntegrationRow(updated);
+    });
   }
 }

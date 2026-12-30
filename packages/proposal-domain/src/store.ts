@@ -17,6 +17,12 @@ import {
   type EdgeTaskType,
   type ExecutionAttemptStatus,
   type HumanRbacRole,
+  type IntegrationAuthType,
+  type IntegrationCapabilities,
+  type IntegrationCategory,
+  type IntegrationConnectorId,
+  type IntegrationDataClassification,
+  type IntegrationHealthStatus,
   type InvitationStatus,
   type MembershipStatus,
   type MerkleConsistencyProofV1,
@@ -1515,6 +1521,57 @@ export interface ControlPlaneStore {
   listCheckpointAnchorsForAggregates?(tenantId: string, aggregateIds: string[]): Promise<CheckpointAnchorRow[]>;
   listCheckpointOutboxForAggregates?(tenantId: string, aggregateIds: string[]): Promise<CheckpointOutboxRow[]>;
   getMaxAnchoredTreeSize?(tenantId: string): Promise<number | null>;
+
+  // Integration manifest & connector health registry (Slice 4)
+  listIntegrations?(tenantId: string, environmentId?: string): Promise<TenantIntegrationRow[]>;
+  getIntegrationById?(tenantId: string, integrationId: string): Promise<TenantIntegrationRow | null>;
+  createIntegrationAtomic?(params: {
+    integration: TenantIntegrationRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow>;
+  recordIntegrationHealthCheckAtomic?(params: {
+    tenantId: string;
+    integrationId: string;
+    healthStatus: IntegrationHealthStatus;
+    detail: string;
+    checkedAtIso: string;
+    actorId: string;
+    actorRole: string;
+  }): Promise<TenantIntegrationRow | null>;
+  disconnectIntegrationAtomic?(params: {
+    tenantId: string;
+    integrationId: string;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow | null>;
+}
+
+export interface TenantIntegrationRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  connector_id: IntegrationConnectorId;
+  category: IntegrationCategory;
+  display_name: string;
+  version: string;
+  auth_type: IntegrationAuthType;
+  scopes: string[];
+  supported_operations: string[];
+  capabilities: IntegrationCapabilities;
+  secret_ref: string | null;
+  data_classification: IntegrationDataClassification;
+  region_handling: string;
+  health_status: IntegrationHealthStatus;
+  last_health_check_at: string | null;
+  last_health_detail: string | null;
+  disconnected_at: string | null;
+  created_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CheckpointOutboxRow {

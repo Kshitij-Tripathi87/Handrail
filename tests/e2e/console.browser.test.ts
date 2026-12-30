@@ -602,8 +602,26 @@ describe("real Chromium shadow observer console", () => {
         await page.getByRole("heading", { name: "Activity", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
         await page.getByText(/Shadow preview evaluated/i).first().waitFor({ state: "visible", timeout: 10_000 });
 
+        // Inspect live Integrations registry (Slice 4): register with non-secret pointer -> starts Unverified -> health check passes while Edge is live
+        await nav.getByRole("link", { name: "Integrations", exact: true }).click();
+        await page.getByRole("heading", { name: "Integrations", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByLabel("Display name").fill("Primary CRM PostgreSQL");
+        await page.getByLabel(/Non-secret Edge reference pointer/i).fill("edge_secret://pilot-shadow/crm-pg-readonly");
+        await page.getByRole("button", { name: /Save manifest \(unverified\)/i }).click();
+        await page.getByText("Primary CRM PostgreSQL").first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByText("Unverified", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: "Run health check" }).click();
+        await page.getByText("Healthy", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "integrations-registry.png"), fullPage: true });
+
+        // Inspect upgraded Agents & Edge page (Slice 4)
+        await nav.getByRole("link", { name: "Agents & Edge", exact: true }).click();
+        await page.getByRole("heading", { name: "Agents & Edge", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "agents-edge.png"), fullPage: true });
+
         // Revoke Edge credential via confirmation dialog -> subsequent heartbeats rejected -> Overview reflects revoked state
         await nav.getByRole("link", { name: "Systems & Environments", exact: true }).click();
+        await page.screenshot({ path: join(evidenceDir, "systems-environments.png"), fullPage: true });
         await page.getByRole("button", { name: "Revoke", exact: true }).click();
         await page.getByLabel(/Audit Reason/i).fill("Rotate shadow Edge token");
         await page.getByRole("button", { name: "Revoke Credential" }).click();
