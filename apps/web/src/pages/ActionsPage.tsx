@@ -223,29 +223,28 @@ export function ActionsPage({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader
         title="Proposals & Executions"
-        subtitle="Inspect every proposed action, deterministic policy evaluation, redacted diff, target receipt, independent readback, and verifiable evidence bundle."
         meta={<span className="tabular-nums">{filteredProposals.length} of {proposals.length} shown</span>}
         actions={
           <button
             type="button"
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+            className="btn-secondary"
             onClick={() => {
               void load();
               if (selectedId) void loadSelected(selectedId);
             }}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
             Refresh actions
           </button>
         }
       />
 
       {/* Quick lifecycle tabs + structured filter bar */}
-      <div className="console-card p-3 space-y-2.5">
+      <div className="console-card p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <SegmentedTabs<QuickTab>
             ariaLabel="Quick lifecycle filters"
@@ -282,31 +281,26 @@ export function ActionsPage({
                 setAgentFilter("ALL");
                 setQueryText("");
               }}
-              className="text-[12px] font-medium text-[#1d4ed8] hover:underline"
+              className="text-[12px] font-medium text-accent-ink hover:underline"
             >
               Clear filters
             </button>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[12px]">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-[#98a2b3] absolute left-2.5 top-2" aria-hidden="true" />
+            <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-2.5" strokeWidth={1.5} aria-hidden="true" />
             <input
               type="search"
               aria-label="Search proposals"
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
-              placeholder="Search by proposal ID, customer, action, agent, or rationale..."
-              className="w-full rounded-lg border border-[#d0d5dd] bg-white pl-8 pr-3 py-1.5 text-[12px] text-[#101828]"
+              placeholder="Search by proposal ID, customer, action, or agent…"
+              className="field-input h-8 pl-8 text-[12.5px]"
             />
           </div>
-          <select
-            aria-label="Filter status"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
-          >
+          <select aria-label="Filter status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="field-select h-8">
             <option value="ALL">All Statuses</option>
             <option value="PROPOSED">PROPOSED</option>
             <option value="PENDING_REVIEW">PENDING_REVIEW</option>
@@ -320,12 +314,7 @@ export function ActionsPage({
             <option value="UNDO_BLOCKED">UNDO_BLOCKED</option>
             <option value="REJECTED">REJECTED</option>
           </select>
-          <select
-            aria-label="Filter outcome"
-            value={outcomeFilter}
-            onChange={(e) => setOutcomeFilter(e.target.value)}
-            className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
-          >
+          <select aria-label="Filter outcome" value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)} className="field-select h-8">
             <option value="ALL">All Outcomes</option>
             <option value="policy_denied">Policy denied</option>
             <option value="no_op">No-op</option>
@@ -333,23 +322,13 @@ export function ActionsPage({
             <option value="operator_intervention_required">Operator intervention</option>
             <option value="failed_or_denied">Failed / Stale / Denied</option>
           </select>
-          <select
-            aria-label="Filter mode"
-            value={modeFilter}
-            onChange={(e) => setModeFilter(e.target.value as "ALL" | "shadow" | "live")}
-            className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
-          >
+          <select aria-label="Filter mode" value={modeFilter} onChange={(e) => setModeFilter(e.target.value as "ALL" | "shadow" | "live")} className="field-select h-8">
             <option value="ALL">All Modes</option>
             <option value="shadow">Shadow (No Write)</option>
             <option value="live">Live / Synthetic</option>
           </select>
           {envs.length > 1 && (
-            <select
-              aria-label="Filter environment"
-              value={envFilter}
-              onChange={(e) => setEnvFilter(e.target.value)}
-              className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
-            >
+            <select aria-label="Filter environment" value={envFilter} onChange={(e) => setEnvFilter(e.target.value)} className="field-select h-8">
               <option value="ALL">All Environments</option>
               {envs.map((env) => (
                 <option key={env.id} value={env.id}>
@@ -359,12 +338,7 @@ export function ActionsPage({
             </select>
           )}
           {agentIds.length > 1 && (
-            <select
-              aria-label="Filter agent"
-              value={agentFilter}
-              onChange={(e) => setAgentFilter(e.target.value)}
-              className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] font-mono text-[#344054]"
-            >
+            <select aria-label="Filter agent" value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} className="field-select h-8">
               <option value="ALL">All Agents</option>
               {agentIds.map((aid) => (
                 <option key={aid} value={aid}>
@@ -377,33 +351,33 @@ export function ActionsPage({
       </div>
 
       {loading && (
-        <p role="status" className="text-[12px] text-[#667085]">
-          Loading actions ledger...
+        <p role="status" className="text-[12.5px] text-ink-muted">
+          Loading actions ledger…
         </p>
       )}
       {err && <ErrorState title="Proposals ledger unavailable." message={err} onRetry={() => void load()} />}
 
       <DataTableCard>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[12.5px]">
-            <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[12px] font-medium text-[#667085]">
+          <table className="w-full text-left border-collapse">
+            <thead className="table-head">
               <tr>
-                <th className="px-4 py-2.5">Action</th>
-                <th className="px-4 py-2.5">Environment / Mode</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5">Parameters</th>
-                <th className="px-4 py-2.5">Created (UTC)</th>
-                <th className="px-4 py-2.5">Controls</th>
+                <th className="table-th">Action</th>
+                <th className="table-th">Environment / Mode</th>
+                <th className="table-th">Status</th>
+                <th className="table-th">Parameters</th>
+                <th className="table-th">Created (UTC)</th>
+                <th className="table-th text-right">Controls</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#f2f4f7]">
+            <tbody>
               {filteredProposals.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="p-6 text-center text-[#667085]">
+                  <td colSpan={6} className="p-6 text-center text-[13px] text-ink-muted">
                     {proposals.length === 0 ? (
                       <span>
                         No proposals observed yet. Register an agent and run the SDK quickstart in{" "}
-                        <Link to="/agents" className="text-[#1d4ed8] underline font-medium">
+                        <Link to="/agents" className="text-accent-ink underline font-medium">
                           Agents &amp; Edge
                         </Link>
                         .
@@ -415,58 +389,59 @@ export function ActionsPage({
                 </tr>
               ) : (
                 filteredProposals.map((p) => (
-                  <tr key={p.id} className={selectedId === p.id ? "bg-[#eff4ff]/70" : "hover:bg-[#f9fafb]"}>
-                    <td className="px-4 py-3">
-                      <div className="font-mono font-medium text-[#101828]">{p.action_name}</div>
-                      <div className="font-mono text-[11px] text-[#667085]">
+                  <tr
+                    key={p.id}
+                    className={`border-b border-hairline last:border-b-0 transition-colors ${
+                      selectedId === p.id ? "bg-accent-soft" : "hover:bg-surface-hover"
+                    }`}
+                  >
+                    <td className="table-td">
+                      <div className="font-mono text-[12.5px] font-medium text-ink">{p.action_name}</div>
+                      <div className="font-mono text-[11px] text-ink-muted">
                         {p.id.slice(0, 12)} · agent:{p.agent_id.slice(0, 8)}
                       </div>
                     </td>
-                    <td className="px-4 py-3">
-                      <div className="font-mono text-[#344054]">
+                    <td className="table-td">
+                      <div className="font-mono text-[12.5px] text-ink-secondary">
                         {envNameById.get(p.environment_id) ?? p.environment_id.slice(0, 8)}
                       </div>
-                      <div className="font-mono text-[11px] text-[#667085]">
+                      <div className="font-mono text-[11px] text-ink-muted">
                         {p.mode} · policy v{p.policy_version}
                       </div>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="table-td">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
                         {p.operator_intervention_required ? (
-                          <span className="inline-flex items-center gap-1 rounded border border-[#fecdca] bg-[#fef3f2] px-1.5 py-0.5 text-[11px] font-medium text-[#b42318]">
-                            <AlertOctagon className="w-3 h-3" />
+                          <span className="inline-flex items-center gap-1 rounded-md border border-status-danger-border bg-status-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-status-danger">
+                            <AlertOctagon className="w-3 h-3" strokeWidth={1.5} />
                             Operator Intervention
                           </span>
                         ) : p.reconciliation_required ? (
-                          <span className="inline-flex items-center rounded border border-[#c7d7fe] bg-[#eef4ff] px-1.5 py-0.5 text-[11px] font-medium text-[#1d4ed8]">
+                          <span className="inline-flex items-center rounded-md border border-status-info-border bg-status-info-bg px-1.5 py-0.5 text-[11px] font-medium text-status-info">
                             Reconcile Needed
                           </span>
                         ) : null}
                       </div>
                     </td>
-                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#475467] max-w-[240px] truncate">
+                    <td className="table-td font-mono text-[11.5px] text-ink-secondary max-w-[240px] truncate">
                       {JSON.stringify(p.parameters)}
                     </td>
-                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#667085] tabular-nums whitespace-nowrap">
+                    <td className="table-td font-mono text-[11.5px] text-ink-muted tabular-nums whitespace-nowrap">
                       {p.created_at.replace("T", " ").slice(0, 19)}Z
                     </td>
-                    <td className="px-4 py-3">
-                      <div className="flex flex-wrap gap-1.5 items-center">
-                        <button
-                          type="button"
-                          onClick={() => selectProposal(p.id)}
-                          className="rounded-md border border-[#d0d5dd] bg-white px-2.5 py-1 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-                        >
+                    <td className="table-td text-right">
+                      <div className="inline-flex flex-wrap gap-1.5 items-center justify-end">
+                        <button type="button" onClick={() => selectProposal(p.id)} className="btn-secondary h-7 px-2.5 text-[12px]">
                           Events
                         </button>
                         {allowUndo && p.mode !== "shadow" && p.status === "APPLIED" && (
                           <button
                             type="button"
                             onClick={() => setUndoTarget(p)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#fedf89] bg-[#fffaeb] px-2 py-1 text-[12px] font-medium text-[#b54708] hover:bg-[#fef0c7]"
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 text-[12px] font-medium text-status-warn hover:opacity-90 transition-opacity"
                           >
-                            <Undo2 className="w-3 h-3" /> Request Undo
+                            <Undo2 className="w-3 h-3" strokeWidth={1.5} /> Request Undo
                           </button>
                         )}
                         {allowReconcile && p.reconciliation_required && p.status === "APPLYING" && (
@@ -476,12 +451,12 @@ export function ActionsPage({
                               setReconcileResolution("APPLIED");
                               setReconcileTarget(p);
                             }}
-                            className="rounded-md border border-[#c7d7fe] bg-[#eef4ff] px-2 py-1 text-[12px] font-medium text-[#1d4ed8] hover:bg-[#e0eaff]"
+                            className="inline-flex h-7 items-center rounded-lg border border-status-info-border bg-status-info-bg px-2.5 text-[12px] font-medium text-status-info hover:opacity-90 transition-opacity"
                           >
                             Reconcile
                           </button>
                         )}
-                        {observerOnly && <span className="text-[11px] text-[#98a2b3]">Observer (read-only)</span>}
+                        {observerOnly && <span className="text-[11px] text-ink-muted">Observer (read-only)</span>}
                       </div>
                     </td>
                   </tr>
@@ -493,8 +468,8 @@ export function ActionsPage({
       </DataTableCard>
 
       {selectedId && detailLoading && !selectedDetail && (
-        <p role="status" className="text-[12px] text-[#667085]">
-          Loading proposal trace and audit events...
+        <p role="status" className="text-[12.5px] text-ink-muted">
+          Loading proposal trace and audit events…
         </p>
       )}
 

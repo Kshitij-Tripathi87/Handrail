@@ -42,15 +42,15 @@ import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart }
 function edgeBadgeClass(tone: EdgeConnectionAssessment["tone"]): string {
   switch (tone) {
     case "emerald":
-      return "border-[#abefc6] bg-[#ecfdf3] text-[#067647]";
+      return "border-status-ok-border bg-status-ok-bg text-status-ok";
     case "amber":
-      return "border-[#fedf89] bg-[#fffaeb] text-[#b54708]";
+      return "border-status-warn-border bg-status-warn-bg text-status-warn";
     case "rose":
-      return "border-[#fecdca] bg-[#fef3f2] text-[#b42318]";
+      return "border-status-danger-border bg-status-danger-bg text-status-danger";
     case "sky":
-      return "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]";
+      return "border-status-info-border bg-status-info-bg text-status-info";
     default:
-      return "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]";
+      return "border-hairline bg-surface-subtle text-ink-secondary";
   }
 }
 
@@ -202,7 +202,7 @@ export function AgentsPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <PageHeader title="Agents & Edge" subtitle="Scoped AI agent credentials, SDK onboarding, and outbound Edge runtimes." />
+        <PageHeader title="Agents & Edge" subtitle="Scoped agent identities, SDK setup, and outbound Edge runtimes" />
         <UnauthenticatedBanner />
       </div>
     );
@@ -239,25 +239,17 @@ export function AgentsPage({
     : [];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Agents & Edge"
-        subtitle="Register distinct least-privilege identities per agent and inspect outbound-only customer Edge runtimes. Agents can propose and read; they can never approve or access target database credentials."
+        subtitle="Least-privilege agent tokens and outbound customer Edge runtimes"
         actions={
           <>
-            <Link
-              to="/systems"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-            >
-              <Radio className="w-3.5 h-3.5 text-[#1d4ed8]" />
+            <Link to="/systems" className="btn-secondary">
+              <Radio className="w-3.5 h-3.5 text-accent-ink" />
               Enroll Edge
             </Link>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void load()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-            >
+            <button type="button" disabled={loading} onClick={() => void load()} className="btn-secondary">
               <RefreshCw className="w-3.5 h-3.5" />
               Refresh
             </button>
@@ -271,7 +263,7 @@ export function AgentsPage({
           value={loading ? "—" : activeAgentsCount}
           sublabel={`${scopedAgents.length} registered`}
           icon={<Bot className="w-4 h-4" />}
-          iconBg="bg-[#eff4ff] text-[#1d4ed8]"
+          iconBg="bg-accent-soft text-accent-ink"
           active={sectionTab === "agents"}
           onClick={() => setSectionTab("agents")}
         />
@@ -280,15 +272,15 @@ export function AgentsPage({
           value={loading ? "—" : expiringSoonCount}
           sublabel={expiringSoonCount > 0 ? "rotate credentials" : "no urgent rotations"}
           icon={<Clock className="w-4 h-4" />}
-          iconBg={expiringSoonCount > 0 ? "bg-[#fffaeb] text-[#b54708]" : "bg-[#f2f4f7] text-[#475467]"}
-          valueTone={expiringSoonCount > 0 ? "text-[#b54708]" : "text-[#101828]"}
+          iconBg={expiringSoonCount > 0 ? "bg-status-warn-bg text-status-warn" : "bg-surface-subtle text-ink-muted"}
+          valueTone={expiringSoonCount > 0 ? "text-status-warn" : "text-ink"}
         />
         <StatCell
           label="Healthy Edge runtimes"
           value={loading ? "—" : healthyEdgesCount}
           sublabel={`${scopedCreds.filter((c) => !c.revoked_at).length} active credentials`}
           icon={<Radio className="w-4 h-4" />}
-          iconBg={healthyEdgesCount > 0 ? "bg-[#ecfdf3] text-[#067647]" : "bg-[#f2f4f7] text-[#475467]"}
+          iconBg={healthyEdgesCount > 0 ? "bg-status-ok-bg text-status-ok" : "bg-surface-subtle text-ink-muted"}
           active={sectionTab === "edges"}
           onClick={() => setSectionTab("edges")}
         />
@@ -297,7 +289,7 @@ export function AgentsPage({
           value={loading ? "—" : activeDelegationsCount}
           sublabel="attenuated tokens"
           icon={<KeyRound className="w-4 h-4" />}
-          iconBg="bg-[#f2f4f7] text-[#475467]"
+          iconBg="bg-surface-subtle text-ink-muted"
         />
       </StatStrip>
 
@@ -311,24 +303,24 @@ export function AgentsPage({
             { value: "edges", label: "Edge Gateways", count: Math.max(scopedGateways.length, scopedCreds.length) },
           ]}
         />
-        <Link to="/integrations" className="text-[12px] font-medium text-[#1d4ed8] hover:underline">
+        <Link to="/integrations" className="text-[12px] font-medium text-accent-ink hover:underline">
           Open Integrations registry
         </Link>
       </div>
 
       {loading && (
-        <p role="status" className="text-[12px] text-[#667085]">
+        <p role="status" className="text-[12px] text-ink-muted">
           Loading agent identities and Edge runtimes...
         </p>
       )}
       {msg && (
-        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-3.5 py-2.5 text-[12px] text-[#067647]">
+        <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3.5 py-2.5 text-[12.5px] text-status-ok">
           {msg}
         </div>
       )}
       {err && (
         <ErrorState
-          title="Unable to load infrastructure data."
+          title="Unable to load infrastructure data"
           message={err}
           onRetry={() => {
             setErr(null);
@@ -340,12 +332,9 @@ export function AgentsPage({
       {sectionTab === "edges" ? (
         <DataTableCard
           title="Outbound-Only Edge Gateways"
-          subtitle="Customer-hosted runtimes connect outbound over HTTPS. Target database credentials never leave Edge."
+          subtitle="Target credentials stay inside your outbound Edge runtime"
           toolbar={
-            <Link
-              to="/systems"
-              className="rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
-            >
+            <Link to="/systems" className="btn-primary">
               Manage enrollments in Systems
             </Link>
           }
@@ -354,12 +343,9 @@ export function AgentsPage({
             <div className="p-4">
               <EmptyState
                 title="No Edge Gateways enrolled"
-                description="Enroll an outbound-only Edge Gateway in Systems & Environments to observe shadow previews and verify readbacks."
+                description="Enroll an outbound Edge Gateway in Systems & Environments to capture shadow previews and verify readbacks."
                 action={
-                  <Link
-                    to="/systems"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
-                  >
+                  <Link to="/systems" className="btn-primary">
                     Go to Systems &amp; Environments
                   </Link>
                 }
@@ -367,18 +353,18 @@ export function AgentsPage({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12px]">
-                <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+              <table className="w-full text-left text-[12.5px]">
+                <thead className="table-head">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">Edge Gateway</th>
-                    <th className="px-4 py-2.5 font-medium">Environment</th>
-                    <th className="px-4 py-2.5 font-medium">Boundary</th>
-                    <th className="px-4 py-2.5 font-medium">Policy bundle</th>
-                    <th className="px-4 py-2.5 font-medium">Last heartbeat</th>
-                    <th className="px-4 py-2.5 font-medium">Health</th>
+                    <th className="table-th">Edge Gateway</th>
+                    <th className="table-th">Environment</th>
+                    <th className="table-th">Boundary</th>
+                    <th className="table-th">Policy bundle</th>
+                    <th className="table-th">Last heartbeat</th>
+                    <th className="table-th">Health</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#eaecf0]">
+                <tbody>
                   {(scopedCreds.length > 0 ? scopedCreds : scopedGateways.map((gw) => ({
                     id: gw.id,
                     edge_id: gw.id,
@@ -398,21 +384,21 @@ export function AgentsPage({
                       activePolicyVersion: env?.active_policy_version,
                     });
                     return (
-                      <tr key={cred.id} className="hover:bg-[#f9fafb]">
-                        <td className="px-4 py-3 font-mono font-medium text-[#101828]">{cred.edge_name}</td>
-                        <td className="px-4 py-3 font-mono text-[#475467]">
+                      <tr key={cred.id} className="table-row">
+                        <td className="table-td font-mono font-medium text-ink">{cred.edge_name}</td>
+                        <td className="table-td font-mono text-ink-secondary">
                           {env?.name ?? cred.environment_id.slice(0, 8)}
                         </td>
-                        <td className="px-4 py-3 text-[#475467]">
+                        <td className="table-td text-ink-secondary">
                           {cred.shadow_only ? "Shadow-only (G7 locked)" : "Write-capable"}
                         </td>
-                        <td className="px-4 py-3 font-mono text-[#475467]">
+                        <td className="table-td font-mono text-ink-secondary">
                           {gw ? `v${gw.bundle_version}` : "—"}
                         </td>
-                        <td className="px-4 py-3 font-mono text-[#667085] tabular-nums">
+                        <td className="table-td font-mono text-ink-muted tabular-nums">
                           {gw?.last_heartbeat_at ?? "Awaiting check-in"}
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="table-td">
                           <span
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
                               assessment.tone
@@ -436,24 +422,19 @@ export function AgentsPage({
         </DataTableCard>
       ) : (
         <>
-          {/* Register Scoped Agent Identity */}
           {canManageAgentCreds ? (
             envs.length > 0 ? (
-              <form
-                onSubmit={(e) => void handleRegister(e)}
-                className="console-card p-4 space-y-3.5"
-              >
+              <form onSubmit={(e) => void handleRegister(e)} className="console-card p-5 space-y-4">
                 <div>
-                  <h2 className="text-[14px] font-semibold text-[#101828]">Register scoped agent identity</h2>
-                  <p className="text-[12px] text-[#667085] mt-0.5">
-                    Assign one token per agent and environment. Rotate by registering a replacement key and revoking the
-                    previous credential.
+                  <h2 className="text-[14px] font-semibold text-ink">Register scoped agent identity</h2>
+                  <p className="text-[12px] text-ink-muted mt-0.5">
+                    One hashed bearer token per agent and environment
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-[12px]">
                   <div className="sm:col-span-2">
-                    <label htmlFor="agent-client-id" className="block text-[#344054] font-medium mb-1">
+                    <label htmlFor="agent-client-id" className="block text-ink-secondary font-medium mb-1">
                       Agent client name
                     </label>
                     <input
@@ -463,11 +444,11 @@ export function AgentsPage({
                       value={clientId}
                       onChange={(e) => setClientId(e.target.value)}
                       placeholder="agent-support-triage"
-                      className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 font-mono text-[#101828] focus:border-[#1d4ed8] focus:outline-none"
+                      className="field-input font-mono"
                     />
                   </div>
                   <div>
-                    <label htmlFor="agent-env-select" className="block text-[#344054] font-medium mb-1">
+                    <label htmlFor="agent-env-select" className="block text-ink-secondary font-medium mb-1">
                       Target environment
                     </label>
                     <select
@@ -475,7 +456,7 @@ export function AgentsPage({
                       aria-label="Target environment"
                       value={envId}
                       onChange={(e) => setEnvId(e.target.value)}
-                      className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                      className="field-select w-full"
                     >
                       {envs.map((env) => (
                         <option key={env.id} value={env.id}>
@@ -485,14 +466,14 @@ export function AgentsPage({
                     </select>
                   </div>
                   <div>
-                    <label htmlFor="agent-ttl-select" className="block text-[#344054] font-medium mb-1">
+                    <label htmlFor="agent-ttl-select" className="block text-ink-secondary font-medium mb-1">
                       Token expiry
                     </label>
                     <select
                       id="agent-ttl-select"
                       value={ttlDays}
                       onChange={(e) => setTtlDays(Number(e.target.value))}
-                      className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                      className="field-select w-full"
                     >
                       <option value={7}>7 days</option>
                       <option value={30}>30 days</option>
@@ -502,24 +483,20 @@ export function AgentsPage({
                 </div>
 
                 {selectedEnv && (
-                  <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3 py-2 text-[12px] flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[#475467]">
-                      <Lock className="w-3.5 h-3.5 text-[#1d4ed8] shrink-0" />
+                  <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12px] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-ink-secondary">
+                      <Lock className="w-3.5 h-3.5 text-accent-ink shrink-0" />
                       <span>
-                        Effective scopes for <code className="text-[#101828]">{selectedEnv.name}</code>:{" "}
-                        <strong className="font-mono text-[#101828]">
+                        Scopes for <code className="text-ink">{selectedEnv.name}</code>:{" "}
+                        <strong className="font-mono text-ink">
                           {selectedEnv.write_enabled ? "propose, read, apply" : "propose, read"}
                         </strong>
                         {!selectedEnv.write_enabled
-                          ? " — shadow-only boundary rejects apply/write scopes server-side."
-                          : " — human approval with fresh MFA is still required before execution."}
+                          ? " — shadow-only rejects write scopes server-side"
+                          : " — fresh MFA approval required before execution"}
                       </span>
                     </div>
-                    <button
-                      type="submit"
-                      disabled={submitting}
-                      className="rounded-lg bg-[#1d4ed8] px-3.5 py-1.5 font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
-                    >
+                    <button type="submit" disabled={submitting} className="btn-primary">
                       {submitting ? "Registering..." : "Register agent"}
                     </button>
                   </div>
@@ -528,58 +505,47 @@ export function AgentsPage({
                 {issuedToken && (
                   <div
                     aria-label="One-time agent bearer token"
-                    className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] p-3.5 space-y-2 text-[12px] text-[#054f31]"
+                    className="rounded-xl border border-status-ok-border bg-status-ok-bg p-4 space-y-2.5 text-[12px] text-status-ok"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="font-semibold">
-                        Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed):
+                        Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed)
                       </div>
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyToken()}
-                          className="inline-flex items-center gap-1 rounded-md border border-[#abefc6] bg-white px-2.5 py-1 text-[12px] font-medium text-[#067647] hover:bg-[#ecfdf3]"
-                        >
+                        <button type="button" onClick={() => void handleCopyToken()} className="btn-secondary">
                           {tokenCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           {tokenCopied ? "Copied token" : "Copy token"}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setIssuedToken(null)}
-                          className="rounded-md border border-[#abefc6] bg-white px-2.5 py-1 text-[12px] font-medium text-[#067647] hover:bg-[#ecfdf3]"
-                        >
+                        <button type="button" onClick={() => setIssuedToken(null)} className="btn-secondary">
                           Hide token
                         </button>
                       </div>
                     </div>
-                    <p>
-                      Environment: <code>{issuedToken.envName}</code> · Scopes:{" "}
-                      <code>{issuedToken.scopes.join(", ")}</code> · Expires{" "}
-                      <span className="font-mono">{issuedToken.expiresAt}</span>.
+                    <p className="text-ink-secondary">
+                      Environment: <code className="text-ink">{issuedToken.envName}</code> · Scopes:{" "}
+                      <code className="text-ink">{issuedToken.scopes.join(", ")}</code> · Expires{" "}
+                      <span className="font-mono text-ink">{issuedToken.expiresAt}</span>
                     </p>
-                    <p>
-                      Save this value as <code>HANDRAIL_TOKEN</code> in your agent&apos;s secret manager. Handrail never
-                      stores or displays it again, and it is never persisted in browser storage.
+                    <p className="text-ink-secondary">
+                      Store as <code className="text-ink">HANDRAIL_TOKEN</code> in your secret manager. Never persisted in browser storage.
                     </p>
-                    <code className="block break-all rounded-lg bg-[#0f172a] p-2.5 text-[11px] text-slate-100">
-                      {issuedToken.token}
-                    </code>
+                    <code className="code-block block break-all">{issuedToken.token}</code>
                   </div>
                 )}
               </form>
             ) : (
-              <div className="console-card p-4 text-[12px] text-[#475467]">
+              <div className="console-card p-4 text-[12.5px] text-ink-secondary">
                 Create a shadow-only environment in{" "}
-                <Link to="/systems" className="text-[#1d4ed8] underline font-medium">
+                <Link to="/systems" className="text-accent-ink underline font-medium">
                   Systems
                 </Link>{" "}
                 before registering an agent.
               </div>
             )
           ) : (
-            <div className="rounded-xl border border-[#e4e7ec] bg-[#f9fafb] px-3.5 py-2.5 text-[12px] text-[#475467]">
-              Read-only view: registering or revoking agent tokens requires <code>security_admin</code> or{" "}
-              <code>org_owner</code>.
+            <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 text-[12px] text-ink-secondary">
+              Read-only view: registering or revoking agent tokens requires <code>developer</code>,{" "}
+              <code>security_admin</code>, or <code>org_owner</code>.
             </div>
           )}
 
@@ -588,7 +554,7 @@ export function AgentsPage({
             <div className={selectedAgent ? "xl:col-span-2" : ""}>
               <DataTableCard
                 title={`Registered Agent Identities (${scopedAgents.length})`}
-                subtitle="Click an agent to inspect scopes, environment policy version, and recent proposals. Secrets are hashed at rest."
+                subtitle="Select an agent to inspect scopes, policy version, and recent proposals"
               >
                 {!loading && scopedAgents.length === 0 ? (
                   <div className="p-4">
@@ -596,25 +562,25 @@ export function AgentsPage({
                       title="No registered agents yet"
                       description={
                         canManageAgentCreds
-                          ? "Use the registration form above to create a scoped identity for your first AI agent."
+                          ? "Use the form above to register a scoped identity for your first AI agent."
                           : "Ask a developer, security administrator, or organization owner to register an agent."
                       }
                     />
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full text-left text-[12px]">
-                      <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+                    <table className="w-full text-left text-[12.5px]">
+                      <thead className="table-head">
                         <tr>
-                          <th className="px-4 py-2.5 font-medium">Client ID</th>
-                          <th className="px-4 py-2.5 font-medium">Environment</th>
-                          <th className="px-4 py-2.5 font-medium">Key ID</th>
-                          <th className="px-4 py-2.5 font-medium">Scopes</th>
-                          <th className="px-4 py-2.5 font-medium">Expires</th>
-                          <th className="px-4 py-2.5 font-medium">Status</th>
+                          <th className="table-th">Client ID</th>
+                          <th className="table-th">Environment</th>
+                          <th className="table-th">Key ID</th>
+                          <th className="table-th">Scopes</th>
+                          <th className="table-th">Expires</th>
+                          <th className="table-th">Status</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#eaecf0]">
+                      <tbody>
                         {scopedAgents.map((ag) => {
                           const env = envs.find((e) => e.id === ag.environment_id);
                           const expired = !ag.revoked_at && Date.parse(ag.expires_at) <= now;
@@ -623,41 +589,39 @@ export function AgentsPage({
                             <tr
                               key={ag.id}
                               onClick={() => setSelectedAgentId(isSelected ? null : ag.id)}
-                              className={`cursor-pointer transition-colors ${
-                                isSelected ? "bg-[#eff4ff]/70" : "hover:bg-[#f9fafb]"
-                              }`}
+                              className={`table-row cursor-pointer ${isSelected ? "bg-accent-soft" : ""}`}
                             >
-                              <td className="px-4 py-3 font-mono font-medium text-[#101828]">{ag.client_id}</td>
-                              <td className="px-4 py-3 font-mono text-[#475467]">
+                              <td className="table-td font-mono font-medium text-ink">{ag.client_id}</td>
+                              <td className="table-td font-mono text-ink-secondary">
                                 {ag.environment_name ?? env?.name ?? ag.environment_id.slice(0, 8)}
                               </td>
-                              <td className="px-4 py-3 font-mono text-[#667085]">{ag.key_id}</td>
-                              <td className="px-4 py-3 font-mono text-[#344054]">{ag.scopes.join(", ")}</td>
-                              <td className="px-4 py-3 tabular-nums text-[#475467]">{ag.expires_at}</td>
-                              <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                              <td className="table-td font-mono text-ink-muted">{ag.key_id}</td>
+                              <td className="table-td font-mono text-ink-secondary">{ag.scopes.join(", ")}</td>
+                              <td className="table-td tabular-nums text-ink-muted">{ag.expires_at}</td>
+                              <td className="table-td" onClick={(e) => e.stopPropagation()}>
                                 {ag.revoked_at ? (
-                                  <span className="rounded-md border border-[#fecdca] bg-[#fef3f2] px-2 py-0.5 text-[11px] font-medium text-[#b42318]">
+                                  <span className="rounded-md border border-status-danger-border bg-status-danger-bg px-2 py-0.5 text-[11px] font-medium text-status-danger">
                                     Revoked
                                   </span>
                                 ) : expired ? (
-                                  <span className="rounded-md border border-[#fedf89] bg-[#fffaeb] px-2 py-0.5 text-[11px] font-medium text-[#b54708]">
+                                  <span className="rounded-md border border-status-warn-border bg-status-warn-bg px-2 py-0.5 text-[11px] font-medium text-status-warn">
                                     Expired
                                   </span>
                                 ) : canManageAgentCreds ? (
                                   <div className="flex items-center gap-2">
-                                    <span className="rounded-md border border-[#abefc6] bg-[#ecfdf3] px-2 py-0.5 text-[11px] font-medium text-[#067647]">
+                                    <span className="rounded-md border border-status-ok-border bg-status-ok-bg px-2 py-0.5 text-[11px] font-medium text-status-ok">
                                       Active
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => setRevokeId(ag.id)}
-                                      className="rounded-md border border-[#fecdca] bg-white px-2 py-0.5 text-[11px] font-medium text-[#b42318] hover:bg-[#fef3f2]"
+                                      className="rounded-md border border-status-danger-border bg-status-danger-bg px-2 py-0.5 text-[11px] font-medium text-status-danger hover:opacity-90 transition-opacity"
                                     >
                                       Revoke
                                     </button>
                                   </div>
                                 ) : (
-                                  <span className="rounded-md border border-[#abefc6] bg-[#ecfdf3] px-2 py-0.5 text-[11px] font-medium text-[#067647]">
+                                  <span className="rounded-md border border-status-ok-border bg-status-ok-bg px-2 py-0.5 text-[11px] font-medium text-status-ok">
                                     Active
                                   </span>
                                 )}
@@ -673,46 +637,46 @@ export function AgentsPage({
             </div>
 
             {selectedAgent && (
-              <aside className="console-card p-4 space-y-3 text-[12px]">
-                <div className="flex items-start justify-between gap-2 border-b border-[#eaecf0] pb-2.5">
+              <aside className="console-card p-5 space-y-3.5 text-[12px]">
+                <div className="flex items-start justify-between gap-2 border-b border-hairline pb-3">
                   <div className="min-w-0">
-                    <div className="font-mono font-semibold text-[13px] text-[#101828] truncate">
+                    <div className="font-mono font-semibold text-[13px] text-ink truncate">
                       {selectedAgent.client_id}
                     </div>
-                    <div className="text-[#667085] font-mono text-[11px] mt-0.5">{selectedAgent.key_id}</div>
+                    <div className="text-ink-muted font-mono text-[11px] mt-0.5">{selectedAgent.key_id}</div>
                   </div>
                   <button
                     type="button"
                     aria-label="Close agent detail"
                     onClick={() => setSelectedAgentId(null)}
-                    className="rounded-md p-1 text-[#667085] hover:bg-[#f2f4f7]"
+                    className="btn-icon h-7 w-7"
                   >
-                    <X className="w-4 h-4" />
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
-                <dl className="grid grid-cols-2 gap-2.5">
+                <dl className="grid grid-cols-2 gap-3">
                   <div>
-                    <dt className="text-[#667085]">Environment</dt>
-                    <dd className="font-mono text-[#101828] mt-0.5">
+                    <dt className="text-ink-muted">Environment</dt>
+                    <dd className="font-mono text-ink mt-0.5">
                       {selectedAgent.environment_name ??
                         envs.find((e) => e.id === selectedAgent.environment_id)?.name ??
                         selectedAgent.environment_id.slice(0, 8)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[#667085]">Policy version</dt>
-                    <dd className="font-mono text-[#101828] mt-0.5">
+                    <dt className="text-ink-muted">Policy version</dt>
+                    <dd className="font-mono text-ink mt-0.5">
                       v{envs.find((e) => e.id === selectedAgent.environment_id)?.active_policy_version ?? "—"}
                     </dd>
                   </div>
                   <div className="col-span-2">
-                    <dt className="text-[#667085]">Allowed scopes</dt>
+                    <dt className="text-ink-muted">Allowed scopes</dt>
                     <dd className="flex flex-wrap gap-1.5 mt-1">
                       {selectedAgent.scopes.map((scope) => (
                         <span
                           key={scope}
-                          className="rounded-md border border-[#d0d5dd] bg-[#f9fafb] px-2 py-0.5 font-mono text-[11px] text-[#344054]"
+                          className="rounded-md border border-hairline bg-surface-subtle px-2 py-0.5 font-mono text-[11px] text-ink-secondary"
                         >
                           {scope}
                         </span>
@@ -720,31 +684,31 @@ export function AgentsPage({
                     </dd>
                   </div>
                   <div className="col-span-2">
-                    <dt className="text-[#667085]">Token expiry</dt>
-                    <dd className="font-mono text-[#344054] tabular-nums mt-0.5">{selectedAgent.expires_at}</dd>
+                    <dt className="text-ink-muted">Token expiry</dt>
+                    <dd className="font-mono text-ink-secondary tabular-nums mt-0.5">{selectedAgent.expires_at}</dd>
                   </div>
                 </dl>
 
-                <div className="border-t border-[#eaecf0] pt-3 space-y-2">
-                  <div className="font-medium text-[#101828]">
+                <div className="border-t border-hairline pt-3 space-y-2">
+                  <div className="font-medium text-ink">
                     Recent proposals ({selectedAgentProposals.length})
                   </div>
                   {selectedAgentProposals.length === 0 ? (
-                    <p className="text-[#667085]">No proposals recorded for this agent yet.</p>
+                    <p className="text-ink-muted">No proposals recorded for this agent yet.</p>
                   ) : (
                     <ul className="space-y-1.5">
                       {selectedAgentProposals.map((p) => (
                         <li
                           key={p.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-2.5 py-1.5"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1.5"
                         >
                           <Link
                             to={`/actions?proposal=${encodeURIComponent(p.id)}`}
-                            className="font-mono text-[#1d4ed8] hover:underline truncate"
+                            className="font-mono text-accent-ink hover:underline truncate"
                           >
                             {p.action_name}
                           </Link>
-                          <span className="text-[11px] font-medium text-[#475467] shrink-0">{p.status}</span>
+                          <span className="text-[11px] font-medium text-ink-muted shrink-0">{p.status}</span>
                         </li>
                       ))}
                     </ul>
@@ -756,35 +720,31 @@ export function AgentsPage({
 
           {/* Developer Quickstart — Canonical TypeScript, Python & HTTP Examples */}
           {selectedEnv && (
-            <section
-              aria-label="Send your first shadow proposal"
-              className="console-card p-4 space-y-3"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
+            <section aria-label="Send your first shadow proposal" className="console-card p-5 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h2 className="text-[14px] font-semibold text-[#101828]">
+                  <h2 className="text-[14px] font-semibold text-ink">
                     Send your first shadow proposal ({selectedEnv.name})
                   </h2>
-                  <p className="text-[12px] text-[#475467] mt-0.5 max-w-3xl">
-                    Connect your existing agent via the canonical action <code>customer.set_support_tier@1</code>. Store the
-                    bearer token in <code>HANDRAIL_TOKEN</code> and set <code>HANDRAIL_CUSTOMER_ID</code> to an approved
-                    test record. Re-sending with the same <code>Idempotency-Key</code> returns the same proposal ID; changing
-                    arguments with the same key returns <code>409 IDEMPOTENCY_CONFLICT</code>.
+                  <p className="text-[12px] text-ink-muted mt-0.5">
+                    Canonical action <code className="text-ink-secondary">customer.set_support_tier@1</code> using{" "}
+                    <code className="text-ink-secondary">HANDRAIL_TOKEN</code> and{" "}
+                    <code className="text-ink-secondary">Idempotency-Key</code>
                   </p>
                 </div>
 
                 <div
                   role="tablist"
                   aria-label="SDK quickstart language"
-                  className="inline-flex rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-0.5 shrink-0"
+                  className="inline-flex rounded-lg border border-hairline bg-surface-subtle p-0.5 shrink-0"
                 >
                   <button
                     type="button"
                     role="tab"
                     aria-selected={sdkTab === "typescript"}
                     onClick={() => setSdkTab("typescript")}
-                    className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                      sdkTab === "typescript" ? "bg-white text-[#1d4ed8] shadow-sm" : "text-[#475467] hover:text-[#101828]"
+                    className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors ${
+                      sdkTab === "typescript" ? "bg-surface text-ink border border-hairline" : "text-ink-muted hover:text-ink"
                     }`}
                   >
                     TypeScript SDK
@@ -794,8 +754,8 @@ export function AgentsPage({
                     role="tab"
                     aria-selected={sdkTab === "python"}
                     onClick={() => setSdkTab("python")}
-                    className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                      sdkTab === "python" ? "bg-white text-[#1d4ed8] shadow-sm" : "text-[#475467] hover:text-[#101828]"
+                    className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors ${
+                      sdkTab === "python" ? "bg-surface text-ink border border-hairline" : "text-ink-muted hover:text-ink"
                     }`}
                   >
                     Python SDK
@@ -805,8 +765,8 @@ export function AgentsPage({
                     role="tab"
                     aria-selected={sdkTab === "curl"}
                     onClick={() => setSdkTab("curl")}
-                    className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                      sdkTab === "curl" ? "bg-white text-[#1d4ed8] shadow-sm" : "text-[#475467] hover:text-[#101828]"
+                    className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors ${
+                      sdkTab === "curl" ? "bg-surface text-ink border border-hairline" : "text-ink-muted hover:text-ink"
                     }`}
                   >
                     HTTP (curl)
@@ -816,10 +776,8 @@ export function AgentsPage({
 
               {sdkTab === "typescript" && (
                 <div className="space-y-2">
-                  <div className="text-[12px] text-[#475467]">
-                    Package: <code>@handrail/sdk</code> (workspace package <code>packages/sdk</code>). Uses{" "}
-                    <code>HandrailClient</code>, <code>listAllowedActions</code>, <code>proposeChange</code>, and{" "}
-                    <code>getChangeStatus</code>.
+                  <div className="text-[12px] text-ink-secondary">
+                    Package: <code className="text-ink">@handrail/sdk</code> (<code>HandrailClient</code>)
                   </div>
                   <CopyExample label="TypeScript example" value={tsSnippet} />
                 </div>
@@ -827,9 +785,8 @@ export function AgentsPage({
 
               {sdkTab === "python" && (
                 <div className="space-y-2">
-                  <div className="text-[12px] text-[#475467]">
-                    Install: <code>python -m pip install ./packages/sdk-python</code> (<code>handrail-sdk</code> v0.1.0,
-                    Python 3.11+). Uses <code>HandrailClient</code> and Pydantic <code>CreateProposalRequest</code>.
+                  <div className="text-[12px] text-ink-secondary">
+                    Install: <code className="text-ink">python -m pip install ./packages/sdk-python</code> (Python 3.11+)
                   </div>
                   <CopyExample label="Python example" value={pySnippet} />
                 </div>
@@ -837,26 +794,23 @@ export function AgentsPage({
 
               {sdkTab === "curl" && (
                 <div className="space-y-2">
-                  <div className="text-[12px] text-[#475467]">
-                    Raw HTTPS request against canonical OpenAPI v1 endpoint <code>POST /v1/change-proposals</code>. Never
-                    paste live tokens directly into shell history.
+                  <div className="text-[12px] text-ink-secondary">
+                    Canonical endpoint <code className="text-ink">POST /v1/change-proposals</code>
                   </div>
                   <CopyExample label="HTTP curl example" value={curlSnippet} />
                 </div>
               )}
 
-              <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3 py-2 text-[12px] text-[#475467] flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  After running your agent, open{" "}
-                  <Link to="/actions" className="text-[#1d4ed8] font-medium underline">
-                    Proposals &amp; Executions
-                  </Link>{" "}
-                  or{" "}
-                  <Link to="/" className="text-[#1d4ed8] font-medium underline">
-                    Overview
-                  </Link>{" "}
-                  to inspect the policy decision, redacted diff, and evidence bundle.
-                </span>
+              <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2 text-[12px] text-ink-secondary">
+                Inspect results in{" "}
+                <Link to="/actions" className="text-accent-ink font-medium hover:underline">
+                  Proposals &amp; Executions
+                </Link>{" "}
+                or{" "}
+                <Link to="/" className="text-accent-ink font-medium hover:underline">
+                  Overview
+                </Link>
+                .
               </div>
             </section>
           )}
@@ -865,43 +819,43 @@ export function AgentsPage({
           {delegations.length > 0 && (
             <DataTableCard
               title={`Attenuated Sub-Agent Delegations (${delegations.length})`}
-              subtitle="Bounded descendant credentials with enforced depth and call budgets."
+              subtitle="Bounded descendant credentials with enforced depth and call budgets"
             >
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+                <table className="w-full text-left text-[12.5px]">
+                  <thead className="table-head">
                     <tr>
-                      <th className="px-4 py-2.5 font-medium">Delegate</th>
-                      <th className="px-4 py-2.5 font-medium">Depth</th>
-                      <th className="px-4 py-2.5 font-medium">Scopes</th>
-                      <th className="px-4 py-2.5 font-medium">Call budget</th>
-                      <th className="px-4 py-2.5 font-medium">Status</th>
+                      <th className="table-th">Delegate</th>
+                      <th className="table-th">Depth</th>
+                      <th className="table-th">Scopes</th>
+                      <th className="table-th">Call budget</th>
+                      <th className="table-th">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#eaecf0]">
+                  <tbody>
                     {delegations.map((d) => (
-                      <tr key={d.id}>
-                        <td className="px-4 py-2.5 font-mono text-[#101828]">{d.delegate_name}</td>
-                        <td className="px-4 py-2.5 tabular-nums text-[#475467]">
+                      <tr key={d.id} className="table-row">
+                        <td className="table-td font-mono text-ink">{d.delegate_name}</td>
+                        <td className="table-td tabular-nums text-ink-secondary">
                           {d.depth} / {d.max_depth}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-[#475467]">{d.scopes.join(", ")}</td>
-                        <td className="px-4 py-2.5 tabular-nums text-[#475467]">
+                        <td className="table-td font-mono text-ink-secondary">{d.scopes.join(", ")}</td>
+                        <td className="table-td tabular-nums text-ink-secondary">
                           {d.used_calls} / {d.max_calls}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="table-td">
                           {d.revoked_at ? (
-                            <span className="text-[#b42318] font-medium">Revoked</span>
+                            <span className="text-status-danger font-medium">Revoked</span>
                           ) : isAdmin ? (
                             <button
                               type="button"
                               onClick={() => setRevokeDelId(d.id)}
-                              className="rounded-md border border-[#fecdca] bg-white px-2 py-0.5 text-[11px] font-medium text-[#b42318] hover:bg-[#fef3f2]"
+                              className="rounded-md border border-status-danger-border bg-status-danger-bg px-2 py-0.5 text-[11px] font-medium text-status-danger hover:opacity-90"
                             >
                               Cascade revoke
                             </button>
                           ) : (
-                            <span className="text-[#067647] font-medium">Active</span>
+                            <span className="text-status-ok font-medium">Active</span>
                           )}
                         </td>
                       </tr>

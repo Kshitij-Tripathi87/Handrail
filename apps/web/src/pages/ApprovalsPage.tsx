@@ -197,103 +197,92 @@ export function ApprovalsPage({
   const envNameById = new Map(envs.map((e) => [e.id, e.name]));
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader
         title="Approvals"
-        subtitle="Human approvals cryptographically bind to the exact redacted diff digest, policy version, separation of duties, and fresh reviewer MFA. There is no bulk approve-all."
         meta={
           <span className="tabular-nums">
-            {queue.length} proposal{queue.length === 1 ? "" : "s"} awaiting human review
+            {queue.length} proposal{queue.length === 1 ? "" : "s"} awaiting review
           </span>
         }
         actions={
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadQueue()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
+          <button type="button" disabled={loading} onClick={() => void loadQueue()} className="btn-secondary">
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
             Refresh
           </button>
         }
       />
 
-      {/* Role / MFA / Demo boundary banner */}
       {demoStatus?.enabled ? (
-        <div className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708] flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-[#dc6803] shrink-0" />
+        <div className="rounded-xl border border-status-warn-border bg-status-warn-bg px-4 py-2.5 text-[12.5px] text-status-warn flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" strokeWidth={1.5} />
           <span>
-            <strong>Synthetic local demo queue:</strong> Proposals here target disposable local SQLite rows only.
-            Customer production writes remain disabled by Gate G7.
+            <strong className="font-medium">Synthetic demo queue:</strong> Proposals target disposable local rows only. Gate G7 remains disabled.
           </span>
         </div>
       ) : (
-        <div className="rounded-xl border border-[#b2ddff] bg-[#eff8ff] px-4 py-2.5 text-[12.5px] text-[#175cd3] flex items-center gap-2">
-          <Lock className="w-4 h-4 text-[#175cd3] shrink-0" />
+        <div className="rounded-xl border border-status-info-border bg-status-info-bg px-4 py-2.5 text-[12.5px] text-status-info flex items-center gap-2">
+          <Lock className="w-4 h-4 shrink-0" strokeWidth={1.5} />
           <span>
-            <strong>Shadow-only customer mode:</strong> Customer shadow proposals are evaluated in{" "}
+            <strong className="font-medium">Shadow-only mode:</strong> Customer proposals are evaluated in{" "}
             <Link to="/actions" className="underline font-medium">
               Proposals &amp; Executions
             </Link>{" "}
-            with zero target mutations. Write approvals require a separately authorized Gate G7 deployment.
+            with zero target mutations.
           </span>
         </div>
       )}
 
       {!canReview && (
-        <div className="rounded-xl border border-[#e4e7ec] bg-[#f9fafb] px-4 py-2.5 text-[12.5px] text-[#475467]">
-          You are signed in with role <code>{(session.roles ?? [session.role]).join(", ")}</code>.{" "}
+        <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 text-[12.5px] text-ink-secondary">
+          Signed in as <code className="text-ink">{(session.roles ?? [session.role]).join(", ")}</code>.{" "}
           {isObserver
-            ? "Auditors can inspect pending items in read-only mode; approving or rejecting requires the reviewer role and fresh MFA."
-            : "Approving or rejecting proposals requires the reviewer, security_admin, or org_owner role."}
+            ? "Read-only inspection enabled; approving requires reviewer role and fresh MFA."
+            : "Approving or rejecting requires reviewer, security_admin, or org_owner."}
         </div>
       )}
 
       {canReview && !session.mfa_verified && (
-        <div className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708]">
-          Your current session does not carry verified MFA assurance. Server-side approval requires fresh MFA step-up.
+        <div className="rounded-xl border border-status-warn-border bg-status-warn-bg px-4 py-2.5 text-[12.5px] text-status-warn">
+          Session lacks verified MFA assurance; server-side approval requires fresh MFA step-up.
         </div>
       )}
 
       {loadError && <ErrorState title="Approval queue unavailable." message={loadError} onRetry={() => void loadQueue()} />}
       {detailError && (
-        <div role="alert" className="rounded-xl border border-[#fecdca] bg-[#fef3f2] px-4 py-2.5 text-[12.5px] text-[#b42318]">
+        <div role="alert" className="rounded-xl border border-status-danger-border bg-status-danger-bg px-4 py-2.5 text-[12.5px] text-status-danger">
           Proposal details unavailable: {detailError}
         </div>
       )}
       {eventsError && (
-        <div role="alert" className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-4 py-2.5 text-[12.5px] text-[#b54708]">
+        <div role="alert" className="rounded-xl border border-status-warn-border bg-status-warn-bg px-4 py-2.5 text-[12.5px] text-status-warn">
           Proposal audit events unavailable: {eventsError}
         </div>
       )}
       {notice && (
-        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-4 py-2.5 text-[12.5px] text-[#067647]">
+        <div role="status" className="rounded-xl border border-status-ok-border bg-status-ok-bg px-4 py-2.5 text-[12.5px] text-status-ok">
           {notice}
         </div>
       )}
 
       {loading ? (
-        <p role="status" className="text-[13px] text-[#667085]">
-          Loading pending proposals...
+        <p role="status" className="text-[13px] text-ink-muted">
+          Loading pending proposals…
         </p>
       ) : queue.length === 0 ? (
         <EmptyState
           title="No pending proposals await human review"
-          description="Shadow-only proposals record their policy decision directly without requiring write approval. Inspect all observed and completed proposals in Proposals & Executions."
+          description="Shadow-only proposals record their policy decision directly. Inspect all observed and completed proposals in Proposals & Executions."
           action={
-            <Link
-              to="/actions"
-              className="inline-flex items-center rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-            >
+            <Link to="/actions" className="btn-secondary">
               Open Proposals &amp; Executions
             </Link>
           }
         />
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <div className="lg:col-span-4 console-card divide-y divide-[#f2f4f7] overflow-hidden self-start">
-            <div className="px-4 py-3 border-b border-[#eaecf0] bg-[#f9fafb] flex items-center justify-between text-[12px] font-medium text-[#667085]">
+          <div className="lg:col-span-4 console-card divide-y divide-hairline overflow-hidden self-start">
+            <div className="px-4 py-3 bg-surface-subtle flex items-center justify-between text-[12px] font-medium text-ink-muted">
               <span>Pending queue ({queue.length})</span>
               <span>Exact-action binding</span>
             </div>
@@ -312,34 +301,34 @@ export function ApprovalsPage({
                     setSearchParams(next, { replace: true });
                   }}
                   className={`w-full text-left p-3.5 transition-colors space-y-1.5 ${
-                    active ? "bg-[#eff4ff]/70 ring-1 ring-inset ring-[#b2ddff]" : "hover:bg-[#f9fafb]"
+                    active ? "bg-accent-soft ring-1 ring-inset ring-accent-border" : "hover:bg-surface-hover"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[12.5px] font-semibold text-[#101828] truncate">
+                    <span className="font-mono text-[12.5px] font-medium text-ink truncate">
                       {p.action_name}
                     </span>
                     <StatusBadge status={p.status} />
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#475467]">
-                    <span className="font-mono rounded bg-[#f2f4f7] px-1.5 py-0.5">{envName}</span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-secondary">
+                    <span className="font-mono rounded border border-hairline bg-surface-subtle px-1.5 py-0.5">{envName}</span>
                     <span>Policy v{p.policy_version}</span>
-                    <span className="font-mono">agent:{p.agent_id.slice(0, 8)}</span>
+                    <span className="font-mono text-ink-muted">agent:{p.agent_id.slice(0, 8)}</span>
                   </div>
-                  <div className="font-mono text-[11px] text-[#475467] truncate">
+                  <div className="font-mono text-[11.5px] text-ink-secondary truncate">
                     {JSON.stringify(p.parameters)}
                   </div>
-                  <div className="text-[12px] text-[#667085] truncate">
+                  <div className="text-[12px] text-ink-muted truncate">
                     {p.reason || "No requester rationale"}
                   </div>
                   <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
-                    <span className="text-[#667085]">{p.created_at.replace("T", " ").slice(0, 16)}Z</span>
+                    <span className="text-ink-muted">{p.created_at.replace("T", " ").slice(0, 16)}Z</span>
                     <span
                       className={`inline-flex items-center gap-1 font-sans font-medium ${
-                        expiry.urgent ? "text-[#b42318]" : "text-[#667085]"
+                        expiry.urgent ? "text-status-danger" : "text-ink-muted"
                       }`}
                     >
-                      <Clock className="w-3 h-3" aria-hidden="true" />
+                      <Clock className="w-3 h-3" strokeWidth={1.5} aria-hidden="true" />
                       {expiry.label}
                     </span>
                   </div>
@@ -364,8 +353,8 @@ export function ApprovalsPage({
                 }}
               />
             ) : (
-              <div className="text-[13px] text-[#667085]">
-                Select a proposal from the queue to inspect its exact preview diff, bound digest, and evidence.
+              <div className="text-[13px] text-ink-muted">
+                Select a proposal from the queue to inspect its preview diff, bound digest, and evidence.
               </div>
             )}
           </div>

@@ -14,15 +14,15 @@ import { DataTableCard, EmptyState, ErrorState, PageHeader } from "../components
 function outcomePill(outcome: ConsoleActivityEvent["outcome"]): { label: string; cls: string } {
   switch (outcome) {
     case "verified":
-      return { label: "Verified", cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]" };
+      return { label: "Verified", cls: "border-status-ok-border bg-status-ok-bg text-status-ok" };
     case "warning":
-      return { label: "Attention", cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]" };
+      return { label: "Attention", cls: "border-status-warn-border bg-status-warn-bg text-status-warn" };
     case "blocked":
-      return { label: "Blocked", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+      return { label: "Blocked", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
     case "error":
-      return { label: "Error", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+      return { label: "Error", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
     default:
-      return { label: "Recorded", cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]" };
+      return { label: "Recorded", cls: "border-hairline bg-surface-subtle text-ink-secondary" };
   }
 }
 
@@ -102,7 +102,6 @@ export function ActivityPage({
     <div className="space-y-5">
       <PageHeader
         title="Activity"
-        subtitle="Chronological operational log derived directly from persisted, hash-chained audit events."
         meta={
           <>
             <span className="tabular-nums">{totalMatching} matching event(s)</span>
@@ -110,13 +109,8 @@ export function ActivityPage({
           </>
         }
         actions={
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadPage(0, false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
+          <button type="button" disabled={loading} onClick={() => void loadPage(0, false)} className="btn-secondary">
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
             Refresh
           </button>
         }
@@ -128,21 +122,21 @@ export function ActivityPage({
         toolbar={
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <div className="relative min-w-[220px] flex-1 sm:flex-initial">
-              <Search className="w-3.5 h-3.5 text-[#98a2b3] absolute left-2.5 top-2" aria-hidden="true" />
+              <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-2.5" strokeWidth={1.5} aria-hidden="true" />
               <input
                 type="search"
                 aria-label="Search activity events"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter by actor, event, or resource ID…"
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white pl-8 pr-3 py-1.5 text-[12px] text-[#101828]"
+                placeholder="Filter by actor, event, or ID…"
+                className="field-input h-8 pl-8 text-[12.5px]"
               />
             </div>
             <select
               aria-label="Filter activity event type"
               value={eventTypeFilter}
               onChange={(e) => setEventTypeFilter(e.target.value)}
-              className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
+              className="field-select h-8"
             >
               <option value="ALL">All event types</option>
               <option value="proposal.created">Proposal submitted</option>
@@ -161,7 +155,7 @@ export function ActivityPage({
                 aria-label="Filter activity environment"
                 value={envFilter}
                 onChange={(e) => setEnvFilter(e.target.value)}
-                className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#344054]"
+                className="field-select h-8"
               >
                 <option value="ALL">All environments</option>
                 {environments.map((env) => (
@@ -175,7 +169,7 @@ export function ActivityPage({
         }
       >
         {loading && events.length === 0 ? (
-          <div role="status" className="p-6 text-[13px] text-[#667085]">
+          <div role="status" className="p-6 text-[13px] text-ink-muted">
             Loading tenant audit activity…
           </div>
         ) : events.length === 0 ? (
@@ -187,51 +181,51 @@ export function ActivityPage({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12.5px]">
-              <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[12px] font-medium text-[#667085]">
+            <table className="w-full text-left border-collapse">
+              <thead className="table-head">
                 <tr>
-                  <th className="px-4 py-2.5">Event</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Resource</th>
-                  <th className="px-4 py-2.5">Outcome</th>
-                  <th className="px-4 py-2.5">Timestamp (UTC)</th>
-                  <th className="px-4 py-2.5 text-right">Detail</th>
+                  <th className="table-th">Event</th>
+                  <th className="table-th">Actor</th>
+                  <th className="table-th">Resource</th>
+                  <th className="table-th">Outcome</th>
+                  <th className="table-th">Timestamp (UTC)</th>
+                  <th className="table-th text-right">Detail</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#f2f4f7]">
+              <tbody>
                 {events.map((ev) => {
                   const pill = outcomePill(ev.outcome);
                   return (
-                    <tr key={`${ev.id}:${ev.sequence}`} className="hover:bg-[#f9fafb]">
-                      <td className="px-4 py-2.5">
-                        <div className="font-medium text-[#101828]">{ev.label}</div>
-                        <div className="font-mono text-[11px] text-[#667085]">{ev.event_type}</div>
+                    <tr key={`${ev.id}:${ev.sequence}`} className="table-row">
+                      <td className="table-td">
+                        <div className="font-medium text-ink">{ev.label}</div>
+                        <div className="font-mono text-[11px] text-ink-muted">{ev.event_type}</div>
                       </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-mono text-[12px] text-[#344054]">{ev.actor_id.slice(0, 18)}</div>
-                        <div className="text-[11px] text-[#667085]">{ev.actor_role}</div>
+                      <td className="table-td">
+                        <div className="font-mono text-[12px] text-ink-secondary">{ev.actor_id.slice(0, 18)}</div>
+                        <div className="text-[11px] text-ink-muted">{ev.actor_role}</div>
                       </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-mono text-[12px] text-[#344054]">{ev.aggregate_id.slice(0, 14)}</div>
-                        <div className="text-[11px] text-[#667085]">
+                      <td className="table-td">
+                        <div className="font-mono text-[12px] text-ink-secondary">{ev.aggregate_id.slice(0, 14)}</div>
+                        <div className="text-[11px] text-ink-muted">
                           {ev.environment_name ?? ev.resource_type}
                         </div>
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td className="table-td">
                         <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${pill.cls}`}>
                           {pill.label}
                         </span>
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-[11.5px] text-[#667085] tabular-nums whitespace-nowrap">
+                      <td className="table-td font-mono text-[11.5px] text-ink-muted tabular-nums whitespace-nowrap">
                         {ev.occurred_at.replace("T", " ").slice(0, 19)}Z
                       </td>
-                      <td className="px-4 py-2.5 text-right">
+                      <td className="table-td text-right">
                         {ev.link_to ? (
-                          <Link to={ev.link_to} className="text-[12px] font-medium text-[#1d4ed8] hover:underline">
+                          <Link to={ev.link_to} className="text-[12px] font-medium text-accent-ink hover:underline">
                             Inspect
                           </Link>
                         ) : (
-                          <span className="text-[#98a2b3]">—</span>
+                          <span className="text-ink-muted">—</span>
                         )}
                       </td>
                     </tr>
@@ -240,12 +234,12 @@ export function ActivityPage({
               </tbody>
             </table>
             {nextCursor !== null && (
-              <div className="border-t border-[#eaecf0] px-4 py-3 text-center">
+              <div className="border-t border-hairline px-4 py-3 text-center">
                 <button
                   type="button"
                   disabled={loadingMore}
                   onClick={() => void loadPage(nextCursor, true)}
-                  className="rounded-lg border border-[#d0d5dd] bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+                  className="btn-secondary"
                 >
                   {loadingMore ? "Loading…" : "Load older events"}
                 </button>

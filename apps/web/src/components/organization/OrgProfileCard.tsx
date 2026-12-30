@@ -52,17 +52,17 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
   } = props;
 
   return (
-    <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3 text-sm">
+    <section className="console-card p-5 space-y-4">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="font-semibold text-slate-900 flex items-center gap-1.5">
-          <Settings2 className="w-4 h-4 text-[#0b5cad]" />
+        <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+          <Settings2 className="w-4 h-4 text-ink-muted" strokeWidth={1.5} />
           Organization profile
         </h2>
         {isOrgAdmin && org && org.lifecycle_status !== "closed" && (
           <button
             type="button"
             onClick={() => setEditOpen((v) => !v)}
-            className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="btn-secondary h-7 px-2.5 text-[12px]"
           >
             {editOpen ? "Close editor" : "Edit settings"}
           </button>
@@ -71,32 +71,32 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
 
       {org && !editOpen && (
         <>
-          <dl className="grid grid-cols-2 gap-y-1.5 text-xs">
-            <dt className="text-slate-500">Name</dt>
-            <dd className="font-medium text-slate-900">{org.name}</dd>
-            <dt className="text-slate-500">Lifecycle state</dt>
+          <dl className="grid grid-cols-2 gap-y-2 text-[12.5px]">
+            <dt className="text-ink-muted">Name</dt>
+            <dd className="font-medium text-ink">{org.name}</dd>
+            <dt className="text-ink-muted">Lifecycle state</dt>
             <dd>
-              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800">
-                {org.lifecycle_status.toUpperCase()}
+              <span className="inline-flex rounded-md border border-hairline bg-surface-subtle px-2 py-0.5 font-mono text-[11.5px] text-ink">
+                {org.lifecycle_status}
               </span>
             </dd>
-            <dt className="text-slate-500">Region metadata</dt>
-            <dd className="font-mono">{org.region}</dd>
-            <dt className="text-slate-500">Evidence retention</dt>
-            <dd className="tabular-nums">{org.retention_days} days</dd>
-            <dt className="text-slate-500">OIDC issuer</dt>
-            <dd className="font-mono break-all">{org.idp_issuer ?? "Not configured"}</dd>
-            <dt className="text-slate-500">Legal hold</dt>
-            <dd>{org.legal_hold ? "Active" : "None"}</dd>
+            <dt className="text-ink-muted">Region metadata</dt>
+            <dd className="font-mono text-ink-secondary">{org.region}</dd>
+            <dt className="text-ink-muted">Evidence retention</dt>
+            <dd className="tabular-nums text-ink-secondary">{org.retention_days} days</dd>
+            <dt className="text-ink-muted">OIDC issuer</dt>
+            <dd className="font-mono text-ink-secondary break-all">{org.idp_issuer ?? "Not configured"}</dd>
+            <dt className="text-ink-muted">Legal hold</dt>
+            <dd className="text-ink-secondary">{org.legal_hold ? "Active" : "None"}</dd>
           </dl>
 
           {isOrgAdmin && org.lifecycle_status !== "closed" && (
-            <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+            <div className="pt-3 border-t border-dotted border-dotted-rule flex flex-wrap gap-2">
               {org.lifecycle_status === "active" && (
                 <button
                   type="button"
                   onClick={() => setLifecycleTarget("suspended")}
-                  className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  className="inline-flex h-7 items-center rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 text-[12px] font-medium text-status-warn hover:opacity-90 transition-opacity"
                 >
                   Suspend organization
                 </button>
@@ -105,7 +105,7 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
                 <button
                   type="button"
                   onClick={() => setLifecycleTarget("active")}
-                  className="rounded border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100"
+                  className="inline-flex h-7 items-center rounded-lg border border-status-ok-border bg-status-ok-bg px-2.5 text-[12px] font-medium text-status-ok hover:opacity-90 transition-opacity"
                 >
                   Resume organization
                 </button>
@@ -114,7 +114,7 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
                 <button
                   type="button"
                   onClick={() => setLifecycleTarget("closing")}
-                  className="rounded border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100"
+                  className="btn-danger h-7 px-2.5 text-[12px]"
                 >
                   Initiate close
                 </button>
@@ -125,9 +125,9 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
       )}
 
       {org && editOpen && (
-        <form onSubmit={(e) => void onSaveSettings(e)} className="space-y-2.5 text-xs">
+        <form onSubmit={(e) => void onSaveSettings(e)} className="space-y-3 text-[12.5px]">
           <div>
-            <label htmlFor="org-name" className="block text-slate-700 mb-1">
+            <label htmlFor="org-name" className="block text-[12px] font-medium text-ink-secondary mb-1">
               Organization name
             </label>
             <input
@@ -136,12 +136,12 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
               required
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm"
+              className="field-input"
             />
           </div>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label htmlFor="org-region" className="block text-slate-700 mb-1">
+              <label htmlFor="org-region" className="block text-[12px] font-medium text-ink-secondary mb-1">
                 Region metadata
               </label>
               <input
@@ -150,11 +150,11 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
                 required
                 value={editRegion}
                 onChange={(e) => setEditRegion(e.target.value)}
-                className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm"
+                className="field-input"
               />
             </div>
             <div>
-              <label htmlFor="org-ret" className="block text-slate-700 mb-1">
+              <label htmlFor="org-ret" className="block text-[12px] font-medium text-ink-secondary mb-1">
                 Retention days
               </label>
               <input
@@ -164,12 +164,12 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
                 max={3650}
                 value={editRetention}
                 onChange={(e) => setEditRetention(e.target.value)}
-                className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm"
+                className="field-input tabular-nums"
               />
             </div>
           </div>
           <div>
-            <label htmlFor="org-idp" className="block text-slate-700 mb-1">
+            <label htmlFor="org-idp" className="block text-[12px] font-medium text-ink-secondary mb-1">
               HTTPS OIDC IdP issuer (optional)
             </label>
             <input
@@ -178,10 +178,10 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
               value={editIdpIssuer}
               onChange={(e) => setEditIdpIssuer(e.target.value)}
               placeholder="https://idp.company.example"
-              className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm"
+              className="field-input"
             />
           </div>
-          <label className="inline-flex items-center gap-2 text-slate-700">
+          <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={editLegalHold}
@@ -190,18 +190,10 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
             <span>Legal hold (retain audit evidence indefinitely)</span>
           </label>
           <div className="flex gap-2 pt-1">
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded bg-[#0b5cad] px-3 py-1.5 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
-            >
+            <button type="submit" disabled={busy} className="btn-primary">
               Save settings
             </button>
-            <button
-              type="button"
-              onClick={() => setEditOpen(false)}
-              className="rounded border border-slate-300 px-3 py-1.5 text-slate-700 hover:bg-slate-50"
-            >
+            <button type="button" onClick={() => setEditOpen(false)} className="btn-secondary">
               Cancel
             </button>
           </div>
@@ -211,12 +203,12 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
       {lifecycleTarget && (
         <form
           onSubmit={(e) => void onLifecycleTransition(e)}
-          className="rounded border border-rose-200 bg-rose-50/70 p-3 space-y-2 text-xs"
+          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3.5 space-y-2.5 text-[12px]"
         >
-          <div className="font-semibold text-rose-900">
+          <div className="font-medium text-status-danger">
             Confirm transition to &ldquo;{lifecycleTarget}&rdquo;
           </div>
-          <p className="text-rose-800">
+          <p className="text-ink-secondary">
             {lifecycleTarget === "closing"
               ? "Closing drains pending proposals, engages kill switches, revokes agents/invitations, and preserves audit evidence."
               : lifecycleTarget === "suspended"
@@ -229,13 +221,13 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
             value={lifecycleReason}
             onChange={(e) => setLifecycleReason(e.target.value)}
             placeholder="Audit reason (required)"
-            className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="field-input h-8 text-[12px]"
           />
           <div className="flex gap-2">
             <button
               type="submit"
               disabled={busy}
-              className="rounded bg-rose-700 px-3 py-1 font-medium text-white hover:bg-rose-800 disabled:opacity-50"
+              className="inline-flex h-7 items-center rounded-lg bg-status-danger px-3 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50"
             >
               Confirm transition
             </button>
@@ -245,7 +237,7 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
                 setLifecycleTarget(null);
                 setLifecycleReason("");
               }}
-              className="rounded border border-slate-300 bg-white px-3 py-1 text-slate-700"
+              className="btn-secondary h-7 px-2.5 text-[12px]"
             >
               Cancel
             </button>
@@ -253,7 +245,7 @@ export function OrgProfileCard(props: OrgProfileCardProps) {
         </form>
       )}
 
-      {!org && <p className="text-xs text-slate-500">Loading profile...</p>}
+      {!org && <p className="text-[12.5px] text-ink-muted">Loading profile…</p>}
     </section>
   );
 }

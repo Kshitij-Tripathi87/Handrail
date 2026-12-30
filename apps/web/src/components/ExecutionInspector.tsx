@@ -177,28 +177,28 @@ function stageBadgeStyles(state: StageState): { container: string; icon: React.R
   switch (state) {
     case "done":
       return {
-        container: "border-emerald-200 bg-emerald-50/70 text-emerald-950",
-        icon: <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />,
+        container: "border-status-ok-border bg-status-ok-bg text-status-ok",
+        icon: <CheckCircle2 className="w-4 h-4 text-status-ok shrink-0" strokeWidth={1.5} />,
       };
     case "active":
       return {
-        container: "border-sky-300 bg-sky-50 text-sky-950",
-        icon: <Clock className="w-4 h-4 text-sky-700 shrink-0" />,
+        container: "border-status-info-border bg-status-info-bg text-status-info",
+        icon: <Clock className="w-4 h-4 text-status-info shrink-0" strokeWidth={1.5} />,
       };
     case "blocked":
       return {
-        container: "border-rose-300 bg-rose-50 text-rose-950",
-        icon: <XCircle className="w-4 h-4 text-rose-700 shrink-0" />,
+        container: "border-status-danger-border bg-status-danger-bg text-status-danger",
+        icon: <XCircle className="w-4 h-4 text-status-danger shrink-0" strokeWidth={1.5} />,
       };
     case "skipped":
       return {
-        container: "border-slate-200 bg-slate-50 text-slate-600",
-        icon: <Lock className="w-4 h-4 text-slate-500 shrink-0" />,
+        container: "border-hairline bg-surface-subtle text-ink-secondary",
+        icon: <Lock className="w-4 h-4 text-ink-muted shrink-0" strokeWidth={1.5} />,
       };
     default:
       return {
-        container: "border-slate-200 bg-white text-slate-500",
-        icon: <Clock className="w-4 h-4 text-slate-400 shrink-0" />,
+        container: "border-hairline bg-surface text-ink-muted",
+        icon: <Clock className="w-4 h-4 text-ink-muted shrink-0" strokeWidth={1.5} />,
       };
   }
 }
@@ -316,7 +316,7 @@ export function ExecutionInspector({
   const outcomeBanner = (() => {
     if (isShadow) {
       return {
-        tone: "border-sky-200 bg-sky-50/70 text-sky-950",
+        tone: "border-status-info-border bg-status-info-bg text-status-info",
         title: "Shadow-only observation — zero target writes performed",
         body: snapshot
           ? `Edge previewed ${snapshot.row_count} matched row(s) with PII redacted. Policy v${proposal.policy_version}${
@@ -327,21 +327,21 @@ export function ExecutionInspector({
     }
     if (proposal.operator_intervention_required) {
       return {
-        tone: "border-rose-300 bg-rose-50 text-rose-950",
+        tone: "border-status-danger-border bg-status-danger-bg text-status-danger",
         title: "Operator intervention required — reconciliation retry budget exhausted",
         body: "Automated Edge reconciliation exhausted its retry ceiling without confirming target state. Verify the target receipt ledger manually before resolving; Handrail will never blindly re-execute this mutation.",
       };
     }
     if (proposal.reconciliation_required) {
       return {
-        tone: "border-indigo-300 bg-indigo-50 text-indigo-950",
+        tone: "border-status-info-border bg-status-info-bg text-status-info",
         title: "Uncertain outcome — target receipt reconciliation required",
         body: "An execution attempt lost acknowledgement or failed ambiguously. Handrail never blindly retries ambiguous writes; check the target receipt ledger before resolving.",
       };
     }
     if (proposal.status === "STALE") {
       return {
-        tone: "border-orange-300 bg-orange-50 text-orange-950",
+        tone: "border-status-warn-border bg-status-warn-bg text-status-warn",
         title: "Aborted as Stale — zero target receipts committed",
         body: "The target record version changed between preview and execution. Optimistic concurrency aborted the write cleanly; submit a fresh proposal if the change is still needed.",
       };
@@ -353,14 +353,14 @@ export function ExecutionInspector({
       latestAttempt?.verification_status === "verified"
     ) {
       return {
-        tone: "border-emerald-300 bg-emerald-50 text-emerald-950",
+        tone: "border-status-ok-border bg-status-ok-bg text-status-ok",
         title: "Reconciled and Verified — exactly one committed effect",
         body: "After an uncertain acknowledgement, Edge queried the target receipt ledger and independent readback confirmed the expected postcondition without duplicate writes.",
       };
     }
     if (proposal.status === "APPLIED" && latestAttempt?.verification_status === "verified") {
       return {
-        tone: "border-emerald-200 bg-emerald-50/70 text-emerald-950",
+        tone: "border-status-ok-border bg-status-ok-bg text-status-ok",
         title: "Applied and verified via independent readback",
         body: `Target receipt ${latestExec?.receipt_id ?? "recorded"} confirmed ${
           latestExec?.affected_row_count ?? 1
@@ -369,21 +369,21 @@ export function ExecutionInspector({
     }
     if (proposal.status === "APPLIED") {
       return {
-        tone: "border-amber-200 bg-amber-50/70 text-amber-950",
+        tone: "border-status-warn-border bg-status-warn-bg text-status-warn",
         title: "Applied receipt recorded — independent readback not confirmed",
         body: "Target execution receipt was recorded, but independent postcondition readback is not confirmed as verified. Inspect the five evidence truths below.",
       };
     }
     if (proposal.status === "REJECTED" && proposal.terminal_reason === "policy_denied") {
       return {
-        tone: "border-rose-200 bg-rose-50 text-rose-950",
+        tone: "border-status-danger-border bg-status-danger-bg text-status-danger",
         title: "Blocked by deterministic policy — zero target writes",
         body: "Policy evaluation rejected this proposal before human review or execution.",
       };
     }
     if (proposal.status === "REJECTED" && proposal.terminal_reason === "no_op") {
       return {
-        tone: "border-slate-200 bg-slate-50 text-slate-800",
+        tone: "border-hairline bg-surface-subtle text-ink-secondary",
         title: "No-op — target already matches proposed values",
         body: "No mutation or dispatch was required because the target already reflects the requested state.",
       };
@@ -397,29 +397,31 @@ export function ExecutionInspector({
   return (
     <div className="space-y-5">
       {/* Header summary */}
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-hairline pb-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900 break-all">
+            <h2 className="text-[16px] font-semibold text-ink break-all">
               {proposal.action_name}
-              <span className="ml-1 text-xs font-normal text-slate-500">v{proposal.action_version}</span>
+              <span className="ml-1 text-[12px] font-normal text-ink-muted">v{proposal.action_version}</span>
             </h2>
             <span
-              className={`rounded px-2 py-0.5 text-xs font-medium ${
-                isShadow ? "bg-sky-100 text-sky-900" : "bg-amber-100 text-amber-900"
+              className={`inline-flex rounded-md border px-2 py-0.5 text-[11.5px] font-medium ${
+                isShadow
+                  ? "border-status-info-border bg-status-info-bg text-status-info"
+                  : "border-status-warn-border bg-status-warn-bg text-status-warn"
               }`}
             >
               {environment?.name ?? "env"} ({isShadow ? "Shadow-only" : "Write-enabled"})
             </span>
           </div>
-          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+          <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-ink-secondary tabular-nums">
             <span>
-              Proposal: <code className="text-slate-800">{proposal.id}</code>
+              Proposal: <code className="text-ink">{proposal.id}</code>
             </span>
             <span>Policy v{proposal.policy_version}</span>
             <span>Rows: {snapshot?.row_count ?? "Awaiting preview"}</span>
             {policyDecision && (
-              <span className="font-medium text-slate-900">Policy decision: {policyDecision}</span>
+              <span className="font-medium text-ink">Policy decision: {policyDecision}</span>
             )}
             <span>Expires: {proposal.expires_at}</span>
           </div>
@@ -428,7 +430,7 @@ export function ExecutionInspector({
 
       {/* Plain-language outcome callout */}
       {outcomeBanner && (
-        <div className={`rounded-md border px-3.5 py-2.5 text-xs space-y-0.5 ${outcomeBanner.tone}`}>
+        <div className={`rounded-xl border px-4 py-3 text-[12.5px] space-y-0.5 ${outcomeBanner.tone}`}>
           <div className="font-semibold">{outcomeBanner.title}</div>
           <p className="leading-relaxed opacity-90">{outcomeBanner.body}</p>
         </div>
@@ -439,7 +441,7 @@ export function ExecutionInspector({
         {stages.map((st) => {
           const visual = stageBadgeStyles(st.state);
           return (
-            <li key={st.key} className={`rounded-md border px-3 py-2.5 text-xs ${visual.container}`}>
+            <li key={st.key} className={`rounded-lg border px-3 py-2.5 text-[12px] ${visual.container}`}>
               <div className="flex items-center gap-1.5 font-medium">
                 {visual.icon}
                 <span>{st.label}</span>
@@ -452,7 +454,7 @@ export function ExecutionInspector({
         })}
       </ol>
 
-      {/* Five Independent Evidence Assurance Truths (D4 — distinct from lifecycle stages above) */}
+      {/* Five Independent Evidence Assurance Truths */}
       <EvidenceAssurancePanel
         truths={evidence_assurance ?? null}
         onRefresh={onRefreshEvidence}
@@ -460,45 +462,44 @@ export function ExecutionInspector({
 
       {/* Untrusted agent rationale vs authoritative parameters */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 text-xs">
-          <div className="font-medium text-slate-800">Authoritative typed parameters</div>
-          <pre className="mt-1.5 overflow-x-auto text-[11px] text-slate-800">
+        <div className="rounded-xl border border-hairline bg-surface-subtle p-3.5 text-[12px]">
+          <div className="font-medium text-ink">Authoritative typed parameters</div>
+          <pre className="mt-2 code-block p-2.5 text-[11.5px]">
             {JSON.stringify(proposal.parameters, null, 2)}
           </pre>
         </div>
-        <div className="rounded-md border border-slate-200 bg-white p-3 text-xs">
+        <div className="rounded-xl border border-hairline bg-surface-subtle p-3.5 text-[12px]">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-slate-800">Agent rationale</span>
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">Untrusted text</span>
+            <span className="font-medium text-ink">Agent rationale</span>
+            <span className="rounded-md border border-hairline bg-surface px-1.5 py-0.5 text-[11px] text-ink-muted">Untrusted text</span>
           </div>
-          <p className="mt-1.5 text-slate-700 leading-relaxed">
+          <p className="mt-2 text-ink-secondary leading-relaxed">
             {proposal.reason || "No requester rationale provided."}
           </p>
-          <div className="mt-2 text-[11px] text-slate-500 break-all">
-            Agent principal: <code>{proposal.agent_id}</code> · Request digest:{" "}
-            <code>{(proposal.request_digest ?? "").slice(0, 14)}</code>
+          <div className="mt-2.5 text-[11px] text-ink-muted break-all font-mono">
+            agent: {proposal.agent_id} · digest: {(proposal.request_digest ?? "").slice(0, 14)}
           </div>
         </div>
       </div>
 
-      {/* Before / After Diff Preview with human-readable table + explicit PII redaction */}
+      {/* Before / After Diff Preview */}
       {snapshot ? (
-        <div className="rounded-md border border-slate-200 bg-white p-4 space-y-3">
+        <div className="rounded-xl border border-hairline bg-surface p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-slate-900">
+            <h3 className="text-[13px] font-semibold text-ink">
               Redacted Diff Preview ({snapshot.row_count} matched row{snapshot.row_count === 1 ? "" : "s"})
             </h3>
-            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center gap-3 text-[12px] text-ink-secondary">
               <span>
                 Suppressed PII columns:{" "}
-                <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800">
+                <code className="rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-ink">
                   {redactedCols.join(", ") || "none"}
                 </code>
               </span>
               <button
                 type="button"
                 onClick={() => setShowRawDiff((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#0b5cad] hover:underline"
+                className="inline-flex items-center gap-1 text-[12px] font-medium text-accent-ink hover:underline"
               >
                 {showRawDiff ? "Hide raw JSON" : "Show raw JSON"}
                 {showRawDiff ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
@@ -507,16 +508,16 @@ export function ExecutionInspector({
           </div>
 
           {diffRows.length > 0 && (
-            <div className="overflow-x-auto rounded border border-slate-200">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+            <div className="overflow-x-auto rounded-lg border border-hairline">
+              <table className="w-full text-left border-collapse">
+                <thead className="table-head">
                   <tr>
-                    <th className="px-3 py-2">Field</th>
-                    <th className="px-3 py-2">Before (observed at preview)</th>
-                    <th className="px-3 py-2">After (proposed change)</th>
+                    <th className="table-th">Field</th>
+                    <th className="table-th">Before (observed at preview)</th>
+                    <th className="table-th">After (proposed change)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody>
                   {diffRows.flatMap((row, rowIdx) => {
                     const keys = Array.from(new Set([...Object.keys(row.before), ...Object.keys(row.after)]));
                     return keys.map((key) => {
@@ -524,13 +525,16 @@ export function ExecutionInspector({
                       const afterVal = row.after[key];
                       const changed = JSON.stringify(beforeVal) !== JSON.stringify(afterVal);
                       return (
-                        <tr key={`${rowIdx}:${key}`} className={changed ? "bg-emerald-50/50" : ""}>
-                          <td className="px-3 py-2 font-mono text-slate-800 font-medium">{key}</td>
-                          <td className="px-3 py-2 font-mono text-slate-600">{String(beforeVal ?? "—")}</td>
-                          <td className={`px-3 py-2 font-mono ${changed ? "text-emerald-900 font-semibold" : "text-slate-600"}`}>
+                        <tr
+                          key={`${rowIdx}:${key}`}
+                          className={`border-b border-hairline last:border-b-0 ${changed ? "bg-status-ok-bg" : ""}`}
+                        >
+                          <td className="table-td font-mono text-[12px] text-ink font-medium">{key}</td>
+                          <td className="table-td font-mono text-[12px] text-ink-secondary">{String(beforeVal ?? "—")}</td>
+                          <td className={`table-td font-mono text-[12px] ${changed ? "text-status-ok font-semibold" : "text-ink-secondary"}`}>
                             {String(afterVal ?? "—")}
                             {changed && (
-                              <span className="ml-2 rounded bg-emerald-100 px-1.5 py-0.5 font-sans text-[10px] font-medium text-emerald-900">
+                              <span className="ml-2 rounded-md border border-status-ok-border bg-surface px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-status-ok">
                                 Changed
                               </span>
                             )}
@@ -545,10 +549,10 @@ export function ExecutionInspector({
           )}
 
           {showRawDiff && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
               <div>
-                <div className="mb-1 text-[11px] font-medium text-slate-600">Before (raw JSON)</div>
-                <pre className="rounded bg-slate-50 p-3 border border-slate-200 overflow-x-auto">
+                <div className="mb-1 text-[11.5px] font-medium text-ink-muted">Before (raw JSON)</div>
+                <pre className="code-block">
                   {JSON.stringify(
                     diffRows.map((d) => d.before),
                     null,
@@ -557,8 +561,8 @@ export function ExecutionInspector({
                 </pre>
               </div>
               <div>
-                <div className="mb-1 text-[11px] font-medium text-emerald-800">After (raw JSON)</div>
-                <pre className="rounded bg-emerald-50 p-3 border border-emerald-200 overflow-x-auto">
+                <div className="mb-1 text-[11.5px] font-medium text-status-ok">After (raw JSON)</div>
+                <pre className="code-block border-status-ok-border">
                   {JSON.stringify(
                     diffRows.map((d) => d.after),
                     null,
@@ -570,15 +574,15 @@ export function ExecutionInspector({
           )}
 
           {proposal.preview_digest && (
-            <div className="text-[11px] text-slate-500 break-all">
-              Bound preview digest: <code>{proposal.preview_digest}</code>
+            <div className="text-[11.5px] text-ink-muted break-all">
+              Bound preview digest: <code className="text-ink-secondary">{proposal.preview_digest}</code>
             </div>
           )}
         </div>
       ) : (
-        <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+        <div className="rounded-xl border border-hairline bg-surface-subtle p-3.5 text-[12.5px] text-ink-secondary">
           Waiting for Edge Gateway read-only preview snapshot. Check Edge heartbeat status in{" "}
-          <Link to="/systems" className="text-[#0b5cad] underline">
+          <Link to="/systems" className="text-accent-ink underline">
             Systems
           </Link>{" "}
           if this persists.
@@ -588,21 +592,21 @@ export function ExecutionInspector({
       {/* Human authorization decision */}
       {approval && (
         <div
-          className={`rounded-md border p-3.5 text-xs ${
+          className={`rounded-xl border p-3.5 text-[12.5px] ${
             approval.decision === "approved"
-              ? "border-emerald-200 bg-emerald-50/70 text-emerald-950"
-              : "border-rose-200 bg-rose-50 text-rose-950"
+              ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+              : "border-status-danger-border bg-status-danger-bg text-status-danger"
           }`}
         >
           <div className="flex items-center gap-1.5 font-semibold">
-            <ShieldCheck className="w-4 h-4" />
+            <ShieldCheck className="w-4 h-4" strokeWidth={1.5} />
             <span>
               Human decision: {approval.decision === "approved" ? "Approved with signed binding" : "Rejected"}
             </span>
           </div>
-          <div className="mt-1.5 grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px]">
+          <div className="mt-1.5 grid grid-cols-1 sm:grid-cols-2 gap-1 text-[12px] text-ink-secondary">
             <div>
-              Reviewer: <code>{approval.reviewer_id}</code>
+              Reviewer: <code className="text-ink">{approval.reviewer_id}</code>
             </div>
             <div>Reason: {approval.reason}</div>
           </div>
@@ -613,24 +617,24 @@ export function ExecutionInspector({
       {(latestExec || latestAttempt || latestComp) && (() => {
         const isPreviewOnlyAttempt = isShadow || !latestExec;
         return (
-        <div className="rounded-md border border-slate-200 bg-white p-4 space-y-2 text-xs">
+        <div className="rounded-xl border border-hairline bg-surface p-4 space-y-3 text-[12.5px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-semibold text-slate-900 flex items-center gap-1.5">
-              <FileCheck2 className="w-4 h-4 text-[#0b5cad]" />
+            <h3 className="font-semibold text-ink flex items-center gap-1.5">
+              <FileCheck2 className="w-4 h-4 text-accent-ink" strokeWidth={1.5} />
               {isPreviewOnlyAttempt
                 ? "Edge read-only preview attempts (zero writes)"
                 : "Edge execution and independent readback"}
             </h3>
             {latestAttempt && (
               <span
-                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                   isPreviewOnlyAttempt
-                    ? "bg-sky-100 text-sky-900"
+                    ? "border-status-info-border bg-status-info-bg text-status-info"
                     : latestAttempt.verification_status === "verified"
-                    ? "bg-emerald-100 text-emerald-900"
+                    ? "border-status-ok-border bg-status-ok-bg text-status-ok"
                     : latestAttempt.verification_status === "reconciliation_required"
-                    ? "bg-amber-100 text-amber-900"
-                    : "bg-rose-100 text-rose-900"
+                    ? "border-status-warn-border bg-status-warn-bg text-status-warn"
+                    : "border-status-danger-border bg-status-danger-bg text-status-danger"
                 }`}
               >
                 {isPreviewOnlyAttempt
@@ -640,51 +644,51 @@ export function ExecutionInspector({
             )}
           </div>
           {latestExec && (
-            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
+            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[12px]">
               <div>
-                <dt className="text-slate-500">Target receipt ID</dt>
-                <dd className="font-mono text-slate-900 break-all">{latestExec.receipt_id ?? "none"}</dd>
+                <dt className="text-ink-muted">Target receipt ID</dt>
+                <dd className="font-mono text-ink break-all">{latestExec.receipt_id ?? "none"}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Affected rows</dt>
-                <dd className="font-medium text-slate-900 tabular-nums">{latestExec.affected_row_count}</dd>
+                <dt className="text-ink-muted">Affected rows</dt>
+                <dd className="font-medium text-ink tabular-nums">{latestExec.affected_row_count}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Effect digest</dt>
-                <dd className="font-mono text-slate-900 break-all">
-                  {latestExec.effect_digest ? `${latestExec.effect_digest.slice(0, 18)}...` : "none"}
+                <dt className="text-ink-muted">Effect digest</dt>
+                <dd className="font-mono text-ink break-all">
+                  {latestExec.effect_digest ? `${latestExec.effect_digest.slice(0, 18)}…` : "none"}
                 </dd>
               </div>
             </dl>
           )}
           {attempts.length > 0 && (
-            <div className="pt-2 border-t border-slate-100">
-              <div className="text-[11px] font-medium text-slate-700 mb-1.5">
+            <div className="pt-2 border-t border-hairline">
+              <div className="text-[11.5px] font-medium text-ink-secondary mb-2">
                 {isPreviewOnlyAttempt ? `Preview attempts (${attempts.length})` : `Execution attempts (${attempts.length})`}
               </div>
-              <div className="overflow-x-auto rounded border border-slate-200">
-                <table className="w-full text-left text-[11px]">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <div className="overflow-x-auto rounded-lg border border-hairline">
+                <table className="w-full text-left border-collapse text-[12px]">
+                  <thead className="table-head">
                     <tr>
-                      <th className="px-2.5 py-1.5">Attempt / Epoch</th>
-                      <th className="px-2.5 py-1.5">Edge</th>
-                      <th className="px-2.5 py-1.5">Status</th>
-                      <th className="px-2.5 py-1.5">{isPreviewOnlyAttempt ? "Check" : "Readback"}</th>
-                      <th className="px-2.5 py-1.5">Started (UTC)</th>
+                      <th className="table-th">Attempt / Epoch</th>
+                      <th className="table-th">Edge</th>
+                      <th className="table-th">Status</th>
+                      <th className="table-th">{isPreviewOnlyAttempt ? "Check" : "Readback"}</th>
+                      <th className="table-th">Started (UTC)</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody>
                     {attempts.map((a) => (
-                      <tr key={a.id}>
-                        <td className="px-2.5 py-1.5 font-mono text-slate-900">
+                      <tr key={a.id} className="table-row">
+                        <td className="table-td font-mono text-[11.5px] text-ink">
                           {a.lease_id.slice(0, 8)} (e{a.lease_epoch})
                         </td>
-                        <td className="px-2.5 py-1.5 font-mono text-slate-700">{a.edge_id.slice(0, 10)}</td>
-                        <td className="px-2.5 py-1.5 font-medium text-slate-900">{a.status}</td>
-                        <td className="px-2.5 py-1.5 font-mono text-slate-700">
+                        <td className="table-td font-mono text-[11.5px]">{a.edge_id.slice(0, 10)}</td>
+                        <td className="table-td font-medium text-ink">{a.status}</td>
+                        <td className="table-td font-mono text-[11.5px]">
                           {isPreviewOnlyAttempt ? "preview_observed" : a.verification_status}
                         </td>
-                        <td className="px-2.5 py-1.5 font-mono text-slate-500 tabular-nums">
+                        <td className="table-td font-mono text-[11.5px] text-ink-muted tabular-nums">
                           {a.started_at.replace("T", " ").slice(0, 19)}Z
                         </td>
                       </tr>
@@ -695,12 +699,12 @@ export function ExecutionInspector({
             </div>
           )}
           {latestComp && (
-            <div className="mt-2 rounded border border-slate-200 bg-slate-50 p-2.5 text-[11px]">
-              <strong>Compensation ({latestComp.status}):</strong>{" "}
+            <div className="mt-2 rounded-lg border border-hairline bg-surface-subtle p-2.5 text-[12px] text-ink-secondary">
+              <strong className="text-ink font-medium">Compensation ({latestComp.status}):</strong>{" "}
               {latestComp.blocked_reason
                 ? latestComp.blocked_reason
                 : latestComp.undo_digest
-                ? `Restored changed columns; undo digest ${latestComp.undo_digest.slice(0, 16)}...`
+                ? `Restored changed columns; undo digest ${latestComp.undo_digest.slice(0, 16)}…`
                 : "Queued for Edge Gateway verification"}
             </div>
           )}
@@ -708,38 +712,26 @@ export function ExecutionInspector({
         );
       })()}
 
-      {/* Action buttons (strictly hidden for read-only observer or shadow-only proposals) */}
+      {/* Action buttons */}
       {isObserver || isShadow ? (
-        <div role="status" className="rounded border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+        <div role="status" className="rounded-xl border border-status-info-border bg-status-info-bg px-3.5 py-2.5 text-[12px] text-status-info">
           Read-only observer / SHADOW mode: approval and database mutation controls are disabled. No target writes
           occur in shadow-only environments.
         </div>
       ) : (
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {allowReview && proposal.status === "PENDING_REVIEW" && onApprove && (
-            <button
-              type="button"
-              onClick={onApprove}
-              className="rounded bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800"
-            >
+            <button type="button" onClick={onApprove} className="btn-primary">
               Approve Proposal
             </button>
           )}
           {allowReview && proposal.status === "PENDING_REVIEW" && onReject && (
-            <button
-              type="button"
-              onClick={onReject}
-              className="rounded bg-rose-700 px-4 py-2 text-sm font-medium text-white hover:bg-rose-800"
-            >
+            <button type="button" onClick={onReject} className="btn-danger">
               Reject Proposal
             </button>
           )}
           {allowReview && proposal.status === "APPROVED" && onDemoDispatchApply && (
-            <button
-              type="button"
-              onClick={onDemoDispatchApply}
-              className="rounded bg-[#0b5cad] px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-800"
-            >
+            <button type="button" onClick={onDemoDispatchApply} className="btn-primary">
               Dispatch approved execution via demo agent
             </button>
           )}
@@ -747,18 +739,18 @@ export function ExecutionInspector({
             <button
               type="button"
               onClick={onRequestUndo}
-              className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-status-warn-border bg-status-warn-bg px-3 text-[12.5px] font-medium text-status-warn hover:opacity-90 transition-opacity"
             >
-              <Undo2 className="w-3.5 h-3.5" /> Request Undo
+              <Undo2 className="w-3.5 h-3.5" strokeWidth={1.5} /> Request Undo
             </button>
           )}
           {allowReconcile && proposal.reconciliation_required && proposal.status === "APPLYING" && onReconcile && (
             <button
               type="button"
               onClick={onReconcile}
-              className="inline-flex items-center gap-1.5 rounded border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-900 hover:bg-indigo-100"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-status-info-border bg-status-info-bg px-3 text-[12.5px] font-medium text-status-info hover:opacity-90 transition-opacity"
             >
-              <AlertTriangle className="w-3.5 h-3.5" /> Reconcile
+              <AlertTriangle className="w-3.5 h-3.5" strokeWidth={1.5} /> Reconcile
             </button>
           )}
         </div>
@@ -766,16 +758,16 @@ export function ExecutionInspector({
 
       {/* Audit Timeline & Portable Evidence Verification */}
       {eventsData && eventList.length > 0 && (
-        <div className="rounded-md border border-slate-200 bg-white p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-slate-900">Audit Timeline ({proposal.id})</span>
+        <div className="rounded-xl border border-hairline bg-surface p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+            <span className="font-semibold text-ink">Audit Timeline ({proposal.id})</span>
             <div className="flex flex-wrap items-center gap-2">
               <span
-                className={`inline-flex items-center gap-1 font-medium ${
-                  chainValid ? "text-emerald-700" : "text-rose-700"
+                className={`inline-flex items-center gap-1 text-[12px] font-medium ${
+                  chainValid ? "text-status-ok" : "text-status-danger"
                 }`}
               >
-                {chainValid ? <ShieldCheck className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5" />}
+                {chainValid ? <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.5} /> : <ShieldAlert className="w-3.5 h-3.5" strokeWidth={1.5} />}
                 Chain Integrity: {chainValid ? "Verified" : "Broken"}
               </span>
               <button
@@ -787,88 +779,73 @@ export function ExecutionInspector({
                     : "Requires auditor, security_admin, or org_owner role"
                 }
                 onClick={() => void downloadEvidence()}
-                className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                className="btn-primary h-7 px-2.5 text-[11.5px]"
               >
-                <Download className="w-3 h-3" />
-                {downloadBusy ? "Downloading..." : "Download evidence"}
+                <Download className="w-3 h-3" strokeWidth={1.5} />
+                {downloadBusy ? "Downloading…" : "Download evidence"}
               </button>
-              <button
-                type="button"
-                onClick={() => setShowVerifyCli((prev) => !prev)}
-                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-              >
+              <button type="button" onClick={() => setShowVerifyCli((prev) => !prev)} className="btn-secondary h-7 px-2.5 text-[11.5px]">
                 {showVerifyCli ? "Hide verify command" : "Verify offline"}
               </button>
-              <button
-                type="button"
-                onClick={() => setShowReceiptJson((prev) => !prev)}
-                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-              >
+              <button type="button" onClick={() => setShowReceiptJson((prev) => !prev)} className="btn-secondary h-7 px-2.5 text-[11.5px]">
                 {showReceiptJson ? "Hide evidence receipt" : "Inspect evidence receipt"}
               </button>
             </div>
           </div>
 
           {downloadNotice && (
-            <p role="status" className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+            <p role="status" className="text-[12px] text-status-ok bg-status-ok-bg border border-status-ok-border rounded-lg px-3 py-2">
               {downloadNotice}
             </p>
           )}
 
           {downloadError && (
-            <p role="alert" className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+            <p role="alert" className="text-[12px] text-status-danger bg-status-danger-bg border border-status-danger-border rounded-lg px-3 py-2">
               {downloadError}
             </p>
           )}
 
           {showVerifyCli && (
-            <div className="rounded border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+            <div className="rounded-lg border border-hairline bg-surface-subtle p-3.5 space-y-2 text-[12px]">
               <CopyExample
                 label="Offline verifier command (public keys only — no shared secret)"
                 value={`node packages/verify/dist/cli.js --bundle handrail-evidence-${proposal.id}.json --trust-store handrail-evidence-trust.json`}
                 compact
               />
-              <p className="text-[11px] text-slate-600">
-                <strong>Trust boundary disclosure:</strong> Public keys embedded in a bundle are informational only.
-                Supply an independently pinned <code>--trust-store</code> (and optional{" "}
-                <code>--latest-tree-head</code> for freshness verification). Zero network calls or shared HMAC secrets
-                are required for v2 bundles.
+              <p className="text-[11.5px] text-ink-muted">
+                <strong className="text-ink font-medium">Trust boundary:</strong> Supply an independently pinned{" "}
+                <code>--trust-store</code> (and optional <code>--latest-tree-head</code> for freshness verification). Zero network calls or shared HMAC secrets required.
               </p>
             </div>
           )}
 
           {showReceiptJson && (
             <div className="space-y-1.5">
-              <div className="text-[11px] text-slate-500">
-                Run{" "}
-                <code>
-                  node packages/verify/dist/cli.js --bundle handrail-evidence-{proposal.id}.json --trust-store
-                  handrail-evidence-trust.json
-                </code>{" "}
-                to verify offline. Checkpoint status: <strong>{checkpointState}</strong> · Witness:{" "}
-                <strong>{witnessState}</strong>.
+              <div className="text-[11.5px] text-ink-muted">
+                Checkpoint status: <strong className="text-ink">{checkpointState}</strong> · Witness:{" "}
+                <strong className="text-ink">{witnessState}</strong>.
               </div>
-              <pre className="max-h-64 overflow-auto rounded bg-slate-900 p-3 text-[11px] text-slate-100">
+              <pre className="code-block max-h-64 overflow-auto text-[11.5px]">
                 {JSON.stringify(receiptSummary, null, 2)}
               </pre>
             </div>
           )}
 
-          <ol className="space-y-1.5 text-xs">
+          <ol className="space-y-1.5 text-[12px]">
             {eventList.map((ev) => (
               <li
                 key={ev.id}
-                className="rounded border border-slate-100 bg-slate-50 px-3 py-2 flex flex-wrap items-baseline justify-between gap-2"
+                className="rounded-lg border border-hairline bg-surface-subtle px-3 py-2 flex flex-wrap items-baseline justify-between gap-2"
               >
                 <div className="min-w-0">
-                  <span className="font-mono font-semibold text-slate-900">#{ev.sequence}</span>{" "}
-                  <span className="font-medium text-slate-900">{describeEvent(ev)}</span>
-                  <span className="ml-2 font-mono text-[11px] text-sky-800">[{ev.event_type}]</span>
-                  <div className="text-[11px] text-slate-500 font-mono mt-0.5 break-all">
+                  <span className="font-mono font-semibold text-ink">#{ev.sequence}</span>{" "}
+                  <span className="font-medium text-ink">{describeEvent(ev)}</span>
+                  <span className="ml-2 font-mono text-[11px] text-accent-ink">[{ev.event_type}]</span>
+                  <div className="text-[11px] text-ink-muted font-mono mt-0.5 break-all">
                     actor={ev.actor_role} ({ev.actor_id}) · {ev.occurred_at}
                   </div>
                 </div>
-                <span className="text-[10px] font-mono text-slate-500 shrink-0" title={ev.digest}>
+                <span className="text-[10.5px] font-mono text-ink-muted shrink-0 tabular-nums" title={ev.digest}>
                   sha256:{ev.digest.slice(0, 12)}
                 </span>
               </li>

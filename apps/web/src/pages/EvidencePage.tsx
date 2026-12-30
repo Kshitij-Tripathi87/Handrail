@@ -74,17 +74,17 @@ function compactAnchorChip(summary: ProposalEvidenceStatusSummary | undefined): 
   cls: string;
 } {
   if (!summary) {
-    return { text: "Status unavailable", cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]" };
+    return { text: "Status unavailable", cls: "border-hairline bg-surface-subtle text-ink-muted" };
   }
   const cp = summary.five_truths.external_checkpoint;
   const wit = summary.five_truths.witness_freshness;
   if (summary.five_truths.event_chain.state === "INVALID" || cp.state === "INVALID") {
-    return { text: "INVALID CHAIN / FORK", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+    return { text: "INVALID CHAIN / FORK", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
   }
   if (cp.state === "ANCHORED" && cp.unanchored_tail_events === 0 && wit.state === "CONSISTENT_CURRENT") {
     return {
       text: `ANCHORED (${wit.trust_domain ?? "witnessed"})`,
-      cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]",
+      cls: "border-status-ok-border bg-status-ok-bg text-status-ok",
     };
   }
   if (cp.state === "ANCHORED") {
@@ -93,21 +93,21 @@ function compactAnchorChip(summary: ProposalEvidenceStatusSummary | undefined): 
         cp.unanchored_tail_events > 0
           ? `ANCHORED + ${cp.unanchored_tail_events} tail`
           : `ANCHORED (${wit.state})`,
-      cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]",
+      cls: "border-status-warn-border bg-status-warn-bg text-status-warn",
     };
   }
   if (cp.state === "ARCHIVED") {
-    return { text: "ARCHIVED (UNWITNESSED)", cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]" };
+    return { text: "ARCHIVED (UNWITNESSED)", cls: "border-status-warn-border bg-status-warn-bg text-status-warn" };
   }
   if (cp.state === "ANCHOR_PENDING") {
-    return { text: `ANCHOR PENDING (${cp.unanchored_tail_events})`, cls: "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]" };
+    return { text: `ANCHOR PENDING (${cp.unanchored_tail_events})`, cls: "border-status-info-border bg-status-info-bg text-status-info" };
   }
   if (cp.state === "SIGN_FAILED" || cp.state === "ARCHIVE_FAILED") {
-    return { text: cp.state, cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+    return { text: cp.state, cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
   }
   return {
     text: `${cp.state} (${cp.unanchored_tail_events} unanchored)`,
-    cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]",
+    cls: "border-hairline bg-surface-subtle text-ink-secondary",
   };
 }
 
@@ -116,22 +116,22 @@ function compactChainChip(summary: ProposalEvidenceStatusSummary | undefined): {
   cls: string;
 } {
   if (!summary) {
-    return { text: "—", cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]" };
+    return { text: "—", cls: "border-hairline bg-surface-subtle text-ink-muted" };
   }
   const st = summary.five_truths.event_chain.state;
   if (st === "V2_VALID") {
     return {
       text: `v2 valid (${summary.five_truths.event_chain.event_count})`,
-      cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]",
+      cls: "border-status-ok-border bg-status-ok-bg text-status-ok",
     };
   }
   if (st === "INVALID") {
-    return { text: "Invalid chain", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+    return { text: "Invalid chain", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
   }
   if (st === "V1_VALID_LEGACY" || st === "V1_TO_V2_VALID") {
-    return { text: st.toLowerCase(), cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]" };
+    return { text: st.toLowerCase(), cls: "border-status-warn-border bg-status-warn-bg text-status-warn" };
   }
-  return { text: st.toLowerCase(), cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]" };
+  return { text: st.toLowerCase(), cls: "border-hairline bg-surface-subtle text-ink-muted" };
 }
 
 export function EvidencePage({
@@ -231,7 +231,7 @@ export function EvidencePage({
       <div className="space-y-4">
         <PageHeader
           title="Evidence & Verification"
-          subtitle="Cryptographically verifiable execution evidence, Five Truths assurance, and public-key offline verification."
+          subtitle="Five Truths assurance, signed EvidenceBundleV2 exports, and public-key offline verification"
         />
         <UnauthenticatedBanner />
       </div>
@@ -291,7 +291,7 @@ export function EvidencePage({
       triggerJsonDownload(filename, body);
       setPreviewText(body);
       setMsg(
-        `Downloaded tenant-scoped redacted audit export (${filename}). Tenant-wide raw exports do not attach per-aggregate Merkle proofs; use per-proposal EvidenceBundleV2 for anchored verification.`
+        `Downloaded tenant-scoped redacted audit export (${filename}). Use per-proposal EvidenceBundleV2 for Merkle-anchored verification.`
       );
     } catch (e: unknown) {
       setErr(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Export failed");
@@ -327,17 +327,12 @@ export function EvidencePage({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Evidence & Verification"
-        subtitle="Download server-built EvidenceBundleV2 archives containing five independent assurance dimensions and verify proofs offline using public keys only."
+        subtitle="Server-built EvidenceBundleV2 archives and public-key offline verification"
         actions={
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadProposals()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-          >
+          <button type="button" disabled={loading} onClick={() => void loadProposals()} className="btn-secondary">
             <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
             Refresh evidence status
           </button>
@@ -350,7 +345,7 @@ export function EvidencePage({
           value={loading ? "—" : inspectedProposals.length}
           sublabel="batched Five Truths"
           icon={<FileCheck2 className="w-4 h-4" />}
-          iconBg="bg-[#eff4ff] text-[#1d4ed8]"
+          iconBg="bg-accent-soft text-accent-ink"
           active={filterTab === "all"}
           onClick={() => setFilterTab("all")}
         />
@@ -359,14 +354,14 @@ export function EvidencePage({
           value={loading ? "—" : chainVerifiedCount}
           sublabel="local hash chain"
           icon={<ShieldCheck className="w-4 h-4" />}
-          iconBg={chainVerifiedCount > 0 ? "bg-[#ecfdf3] text-[#067647]" : "bg-[#f2f4f7] text-[#475467]"}
+          iconBg={chainVerifiedCount > 0 ? "bg-status-ok-bg text-status-ok" : "bg-surface-subtle text-ink-muted"}
         />
         <StatCell
           label="Externally anchored"
           value={loading ? "—" : anchoredCount}
           sublabel="0 unanchored tail events"
           icon={<CheckCircle2 className="w-4 h-4" />}
-          iconBg={anchoredCount > 0 ? "bg-[#ecfdf3] text-[#067647]" : "bg-[#f2f4f7] text-[#475467]"}
+          iconBg={anchoredCount > 0 ? "bg-status-ok-bg text-status-ok" : "bg-surface-subtle text-ink-muted"}
           active={filterTab === "anchored"}
           onClick={() => setFilterTab("anchored")}
         />
@@ -377,44 +372,37 @@ export function EvidencePage({
           icon={issueCount > 0 ? <ShieldAlert className="w-4 h-4" /> : <Clock className="w-4 h-4" />}
           iconBg={
             issueCount > 0
-              ? "bg-[#fef3f2] text-[#b42318]"
+              ? "bg-status-danger-bg text-status-danger"
               : unanchoredCount > 0
-                ? "bg-[#fffaeb] text-[#b54708]"
-                : "bg-[#f2f4f7] text-[#475467]"
+                ? "bg-status-warn-bg text-status-warn"
+                : "bg-surface-subtle text-ink-muted"
           }
           valueTone={
-            issueCount > 0 ? "text-[#b42318]" : unanchoredCount > 0 ? "text-[#b54708]" : "text-[#101828]"
+            issueCount > 0 ? "text-status-danger" : unanchoredCount > 0 ? "text-status-warn" : "text-ink"
           }
           active={filterTab === (issueCount > 0 ? "issue" : "unanchored")}
           onClick={() => setFilterTab(issueCount > 0 ? "issue" : "unanchored")}
         />
       </StatStrip>
 
-      {/* Explicit Verification Boundary Disclosure */}
-      <section className="rounded-xl border border-[#b2ddff] bg-[#eff8ff] p-4 space-y-1.5 text-[12px] text-[#175cd3]">
-        <div className="font-semibold flex items-center gap-1.5 text-[#101828]">
-          <ShieldAlert className="w-4 h-4 text-[#175cd3] shrink-0" aria-hidden="true" />
-          Verification Boundary &amp; Public-Key Trust Bootstrap
+      <section className="rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-[12px] text-ink-secondary flex items-start gap-2.5">
+        <ShieldAlert className="w-4 h-4 text-status-info shrink-0 mt-0.5" aria-hidden="true" />
+        <div>
+          <strong className="text-ink">Verification Boundary &amp; Public-Key Trust Bootstrap:</strong> EvidenceBundleV2
+          packages the event chain, privacy leaf opening, Ed25519 Signed Tree Head, Merkle inclusion proof, and Witness
+          receipt. Offline checks require an independently trusted Trust Store (public keys only; no shared HMAC secrets).
         </div>
-        <p className="leading-relaxed text-[#344054]">
-          Per-proposal <strong className="text-[#101828]">EvidenceBundleV2</strong> downloads are built deterministically
-          by the server from persisted D1/D2 records (event chain, privacy leaf commitment opening, Ed25519 Signed Tree
-          Head, RFC 9162 Merkle inclusion proof, version-pinned S3 Object Lock archive reference, and Witness receipt).
-          Embedded key histories are informational only — offline verification requires an{" "}
-          <strong className="text-[#101828]">independently trusted Trust Store</strong> and pinned root fingerprint (no
-          shared HMAC secrets). Target credentials, bearer tokens, and suppressed PII columns are never included.
-        </p>
       </section>
 
       <div aria-live="polite" className="space-y-2">
         {msg && (
-          <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-3.5 py-2.5 text-[12px] text-[#067647]">
+          <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3.5 py-2.5 text-[12.5px] text-status-ok">
             {msg}
           </div>
         )}
         {err && (
           <ErrorState
-            title="Evidence request failed."
+            title="Evidence request failed"
             message={err}
             onRetry={() => {
               setErr(null);
@@ -423,7 +411,7 @@ export function EvidencePage({
           />
         )}
         {statusBatchError && (
-          <div role="alert" className="rounded-xl border border-[#fedf89] bg-[#fffaeb] px-3.5 py-2.5 text-[12px] text-[#b54708]">
+          <div role="alert" className="rounded-lg border border-status-warn-border bg-status-warn-bg px-3.5 py-2.5 text-[12px] text-status-warn">
             Batch five-truths status could not be loaded: {statusBatchError}
           </div>
         )}
@@ -432,18 +420,18 @@ export function EvidencePage({
       {/* Per-Proposal Server-Built EvidenceBundleV2 Exports */}
       <DataTableCard
         title={`Per-Proposal Server-Built Evidence Bundles (${filteredProposals.length})`}
-        subtitle="EvidenceBundleV2 (server-generated, public-key verifiable; local chain and external anchor shown separately)"
+        subtitle="Local chain integrity and external checkpoint anchoring shown separately"
         toolbar={
           <>
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#667085] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
                 aria-label="Filter evidence proposals"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter proposals…"
-                className="rounded-lg border border-[#d0d5dd] bg-white pl-8 pr-3 py-1 text-[12px] text-[#101828] w-52 focus:border-[#1d4ed8] focus:outline-none"
+                placeholder="Filter proposals"
+                className="field-input h-8 pl-8 pr-3 w-48 text-[12px]"
               />
             </div>
             <SegmentedTabs
@@ -461,7 +449,7 @@ export function EvidencePage({
         }
       >
         {loading ? (
-          <p role="status" className="p-4 text-[12px] text-[#667085]">
+          <p role="status" className="p-4 text-[12px] text-ink-muted">
             Loading proposals and batched five-truths status...
           </p>
         ) : filteredProposals.length === 0 ? (
@@ -470,15 +458,12 @@ export function EvidencePage({
               title={proposals.length === 0 ? "No proposals recorded yet" : "No proposals match this assurance filter"}
               description={
                 proposals.length === 0
-                  ? "Once an agent submits a proposal, you can download and independently verify its server-built EvidenceBundleV2 here."
+                  ? "Once an agent submits a proposal, download and verify its server-built EvidenceBundleV2 here."
                   : "Reset the search query or switch back to All to inspect every recorded proposal."
               }
               action={
                 proposals.length === 0 ? (
-                  <Link
-                    to="/actions"
-                    className="inline-flex items-center rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-                  >
+                  <Link to="/actions" className="btn-secondary">
                     Open Proposals &amp; Executions
                   </Link>
                 ) : (
@@ -488,7 +473,7 @@ export function EvidencePage({
                       setFilterTab("all");
                       setSearchQuery("");
                     }}
-                    className="rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
+                    className="btn-secondary"
                   >
                     Show all proposals
                   </button>
@@ -498,54 +483,51 @@ export function EvidencePage({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12px]">
-              <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+            <table className="w-full text-left text-[12.5px]">
+              <thead className="table-head">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium">Proposal</th>
-                  <th className="px-4 py-2.5 font-medium">Action</th>
-                  <th className="px-4 py-2.5 font-medium">Outcome</th>
-                  <th className="px-4 py-2.5 font-medium">Event Chain</th>
-                  <th className="px-4 py-2.5 font-medium">External Checkpoint</th>
-                  <th className="px-4 py-2.5 font-medium">Evidence</th>
+                  <th className="table-th">Proposal</th>
+                  <th className="table-th">Action</th>
+                  <th className="table-th">Outcome</th>
+                  <th className="table-th">Event Chain</th>
+                  <th className="table-th">External Checkpoint</th>
+                  <th className="table-th">Evidence</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#eaecf0]">
+              <tbody>
                 {filteredProposals.slice(0, 20).map((p) => {
                   const summary = statusesById[p.id];
                   const chainChip = compactChainChip(summary);
                   const anchorChip = compactAnchorChip(summary);
                   const isSelected = selectedProposalId === p.id;
                   return (
-                    <tr
-                      key={p.id}
-                      className={isSelected ? "bg-[#eff4ff]/70" : "hover:bg-[#f9fafb]"}
-                    >
-                      <td className="px-4 py-2.5 font-mono text-[#101828] whitespace-nowrap">
+                    <tr key={p.id} className={`table-row ${isSelected ? "bg-accent-soft" : ""}`}>
+                      <td className="table-td font-mono text-ink whitespace-nowrap">
                         {p.id.slice(0, 14)}
                       </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-mono text-[#101828]">{p.action_name}</div>
-                        <div className="text-[11px] font-mono text-[#667085] uppercase">{p.mode}</div>
+                      <td className="table-td">
+                        <div className="font-mono text-ink">{p.action_name}</div>
+                        <div className="text-[11px] font-mono text-ink-muted">{p.mode}</div>
                       </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
+                      <td className="table-td whitespace-nowrap">
                         <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
                       </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
+                      <td className="table-td whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${chainChip.cls}`}
                         >
                           {chainChip.text}
                         </span>
                       </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
+                      <td className="table-td whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${anchorChip.cls}`}
                         >
                           {anchorChip.text}
                         </span>
                       </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <td className="table-td whitespace-nowrap">
+                        <div className="flex flex-nowrap items-center gap-1.5">
                           <button
                             type="button"
                             disabled={downloadingId === p.id || !canExportAudit}
@@ -555,7 +537,7 @@ export function EvidencePage({
                                 : "Requires auditor, security_admin, or org_owner role"
                             }
                             onClick={() => void handleDownloadProposalBundle(p.id)}
-                            className="inline-flex items-center gap-1 rounded-md bg-[#101828] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#1d2939] disabled:opacity-50"
+                            className="btn-primary h-7 px-2 text-[11px]"
                           >
                             <Download className="w-3 h-3" aria-hidden="true" />
                             {downloadingId === p.id ? "Downloading..." : "Download bundle"}
@@ -563,13 +545,13 @@ export function EvidencePage({
                           <button
                             type="button"
                             onClick={() => setSelectedProposalId(isSelected ? null : p.id)}
-                            className="rounded-md border border-[#d0d5dd] bg-white px-2 py-1 text-[11px] font-medium text-[#344054] hover:bg-[#f9fafb]"
+                            className="btn-secondary h-7 px-2 text-[11px]"
                           >
                             {isSelected ? "Hide 5 truths" : "5 truths"}
                           </button>
                           <Link
                             to={`/actions?proposal=${encodeURIComponent(p.id)}`}
-                            className="text-[11px] font-medium text-[#1d4ed8] hover:underline"
+                            className="px-1 text-[11px] font-medium text-accent-ink hover:underline"
                           >
                             Inspect
                           </Link>
@@ -594,16 +576,15 @@ export function EvidencePage({
 
       {/* Offline Verification CLI & Local Web Crypto Bundle Verification */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <section className="console-card p-4 space-y-3">
-          <h2 className="text-[14px] font-semibold text-[#101828] flex items-center gap-1.5">
-            <FileCheck2 className="w-4 h-4 text-[#1d4ed8]" aria-hidden="true" />
+        <section className="console-card p-5 space-y-3">
+          <h2 className="text-[14px] font-semibold text-ink flex items-center gap-1.5">
+            <FileCheck2 className="w-4 h-4 text-accent-ink" aria-hidden="true" />
             Verify Offline with Handrail Verify CLI
           </h2>
-          <p className="text-[12px] text-[#475467] leading-relaxed">
-            Run the zero-network, zero-database, zero-dependency verifier against any downloaded{" "}
-            <code>EvidenceBundleV2</code> using only public keys from your out-of-band{" "}
-            <code>--trust-store</code> (no shared HMAC secret). Pass <code>--latest-tree-head</code> to verify
-            freshness against the latest independently witnessed checkpoint.
+          <p className="text-[12px] text-ink-secondary leading-relaxed">
+            Zero-network verifier using only public keys from your out-of-band{" "}
+            <code className="text-ink">--trust-store</code>. Pass{" "}
+            <code className="text-ink">--latest-tree-head</code> for witness freshness checks.
           </p>
           <CopyExample
             label="Offline v2 verifier command (public keys only)"
@@ -617,22 +598,17 @@ export function EvidencePage({
           />
         </section>
 
-        <section className="console-card p-4 space-y-3">
-          <h2 className="text-[14px] font-semibold text-[#101828] flex items-center gap-1.5">
-            <Upload className="w-4 h-4 text-[#1d4ed8]" aria-hidden="true" />
+        <section className="console-card p-5 space-y-3">
+          <h2 className="text-[14px] font-semibold text-ink flex items-center gap-1.5">
+            <Upload className="w-4 h-4 text-accent-ink" aria-hidden="true" />
             Verify a Downloaded Bundle Locally in Browser
           </h2>
-          <p className="text-[12px] text-[#475467]">
-            Select a local <code>handrail-evidence-*.json</code> file (and your separately trusted{" "}
-            <code>handrail-evidence-trust.json</code> for anchored v2 bundles) to verify via Web Crypto. Files are{" "}
-            <strong>never uploaded</strong>.
+          <p className="text-[12px] text-ink-secondary">
+            Runs strictly via Web Crypto in your browser; files are never uploaded.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <div>
-              <label
-                htmlFor="verify-bundle-file"
-                className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-              >
+              <label htmlFor="verify-bundle-file" className="btn-secondary cursor-pointer">
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                 Choose evidence bundle (.json)
               </label>
@@ -645,10 +621,7 @@ export function EvidencePage({
               />
             </div>
             <div>
-              <label
-                htmlFor="verify-trust-store-file"
-                className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-              >
+              <label htmlFor="verify-trust-store-file" className="btn-secondary cursor-pointer">
                 <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
                 Choose trust store (.json)
               </label>
@@ -663,7 +636,7 @@ export function EvidencePage({
           </div>
 
           {(bundleFileName || trustStoreFileName) && (
-            <div className="text-[11px] font-mono text-[#475467] space-y-0.5 break-all">
+            <div className="text-[11px] font-mono text-ink-muted space-y-0.5 break-all">
               {bundleFileName && <div>Bundle: {bundleFileName}</div>}
               {trustStoreFileName && <div>Trust store: {trustStoreFileName}</div>}
             </div>
@@ -672,26 +645,26 @@ export function EvidencePage({
           {verifyReport && (
             <div
               role="status"
-              className={`rounded-xl border p-3 text-[12px] space-y-2 ${
+              className={`rounded-xl border p-3.5 text-[12px] space-y-2.5 ${
                 verifyReport.overallStatus === "VERIFIED_ANCHORED"
-                  ? "border-[#abefc6] bg-[#ecfdf3] text-[#054f31]"
+                  ? "border-status-ok-border bg-status-ok-bg text-status-ok"
                   : verifyReport.overallStatus === "VALID_UNANCHORED" ||
                       verifyReport.overallStatus === "VALID_WITH_UNANCHORED_TAIL" ||
                       verifyReport.overallStatus === "ARCHIVED_UNWITNESSED" ||
                       verifyReport.overallStatus === "UNTRUSTED_KEY_BOOTSTRAP"
-                    ? "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
-                    : "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
+                    ? "border-status-warn-border bg-status-warn-bg text-status-warn"
+                    : "border-status-danger-border bg-status-danger-bg text-status-danger"
               }`}
             >
               <div className="font-semibold flex items-center gap-1.5">
                 {verifyReport.overallStatus === "VERIFIED_ANCHORED" ? (
-                  <CheckCircle2 className="w-4 h-4 text-[#067647] shrink-0" aria-hidden="true" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
                 ) : verifyReport.overallStatus === "VALID_UNANCHORED" ||
                   verifyReport.overallStatus === "VALID_WITH_UNANCHORED_TAIL" ||
                   verifyReport.overallStatus === "ARCHIVED_UNWITNESSED" ? (
-                  <Clock className="w-4 h-4 text-[#b54708] shrink-0" aria-hidden="true" />
+                  <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-[#b42318] shrink-0" aria-hidden="true" />
+                  <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
                 )}
                 <span>
                   {verifyReport.overallStatus === "VERIFIED_ANCHORED"
@@ -704,29 +677,29 @@ export function EvidencePage({
                 </span>
               </div>
 
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
                 <div>
-                  <dt className="text-[#475467]">Manifest SHA-256</dt>
-                  <dd className="font-mono font-medium uppercase">{verifyReport.manifestStatus}</dd>
+                  <dt className="text-ink-muted">Manifest SHA-256</dt>
+                  <dd className="font-mono font-medium text-ink">{verifyReport.manifestStatus}</dd>
                 </div>
                 <div>
-                  <dt className="text-[#475467]">Audit hash chain</dt>
-                  <dd className="font-mono font-medium">
+                  <dt className="text-ink-muted">Audit hash chain</dt>
+                  <dd className="font-mono font-medium text-ink">
                     {verifyReport.chainValid
                       ? `Valid (${verifyReport.eventCount} events; v2=${verifyReport.v2Events}, v1=${verifyReport.legacyV1Events})`
                       : `Broken at seq #${verifyReport.brokenAtSequence ?? "?"}`}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[#475467]">External checkpoint</dt>
-                  <dd className="font-mono font-medium">
+                  <dt className="text-ink-muted">External checkpoint</dt>
+                  <dd className="font-mono font-medium text-ink">
                     {verifyReport.checkpointStatus} ({verifyReport.anchoredEvents} anchored /{" "}
                     {verifyReport.unanchoredEvents} unanchored)
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[#475467]">Trust store &amp; Witness</dt>
-                  <dd className="font-mono font-medium break-all">
+                  <dt className="text-ink-muted">Trust store &amp; Witness</dt>
+                  <dd className="font-mono font-medium text-ink break-all">
                     {verifyReport.trustStoreVerified
                       ? `Trusted (${verifyReport.trustStoreRootFingerprint?.slice(0, 12)}...)`
                       : "Not verified"}{" "}
@@ -735,8 +708,8 @@ export function EvidencePage({
                 </div>
                 {verifyReport.archiveVersionId && (
                   <div className="sm:col-span-2">
-                    <dt className="text-[#475467]">Archive Object Lock version</dt>
-                    <dd className="font-mono break-all">
+                    <dt className="text-ink-muted">Archive Object Lock version</dt>
+                    <dd className="font-mono text-ink break-all">
                       {verifyReport.archiveVersionId} · retain until {verifyReport.archiveRetainUntil ?? "unknown"}
                     </dd>
                   </div>
@@ -744,21 +717,21 @@ export function EvidencePage({
               </dl>
 
               {verifyReport.errors.length > 0 && (
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[#b42318]">
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-status-danger">
                   {verifyReport.errors.map((e, i) => (
                     <li key={i}>{e}</li>
                   ))}
                 </ul>
               )}
               {verifyReport.warnings.length > 0 && (
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[#b54708]">
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-status-warn">
                   {verifyReport.warnings.map((w, i) => (
                     <li key={i}>{w}</li>
                   ))}
                 </ul>
               )}
               {verifyReport.limitations.map((lim, idx) => (
-                <p key={idx} className="text-[11px] opacity-85">
+                <p key={idx} className="text-[11px] text-ink-secondary">
                   {lim}
                 </p>
               ))}
@@ -767,47 +740,47 @@ export function EvidencePage({
         </section>
       </div>
 
-      {/* Signing Key History (Informational Control Plane View) */}
+      {/* Signing Key History */}
       {signingKeys.length > 0 && (
         <DataTableCard
           title={`Public Signing Key History (${signingKeys.length})`}
-          subtitle="Informational Control Plane inventory. Offline audits must verify against an independently pinned Trust Store."
+          subtitle="Informational Control Plane inventory; verify offline with a pinned Trust Store"
         >
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12px]">
-              <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+            <table className="w-full text-left text-[12.5px]">
+              <thead className="table-head">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium">Key ID (kid)</th>
-                  <th className="px-4 py-2.5 font-medium">Purpose</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 font-medium">Created</th>
-                  <th className="px-4 py-2.5 font-medium">Grace / Revocation</th>
+                  <th className="table-th">Key ID (kid)</th>
+                  <th className="table-th">Purpose</th>
+                  <th className="table-th">Status</th>
+                  <th className="table-th">Created</th>
+                  <th className="table-th">Grace / Revocation</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#eaecf0]">
+              <tbody>
                 {signingKeys.map((k) => (
-                  <tr key={k.kid} className="hover:bg-[#f9fafb]">
-                    <td className="px-4 py-2.5 font-mono font-medium text-[#101828]">{k.kid}</td>
-                    <td className="px-4 py-2.5 font-mono text-[#475467]">{k.purpose}</td>
-                    <td className="px-4 py-2.5">
+                  <tr key={k.kid} className="table-row">
+                    <td className="table-td font-mono font-medium text-ink">{k.kid}</td>
+                    <td className="table-td font-mono text-ink-secondary">{k.purpose}</td>
+                    <td className="table-td">
                       <span
                         className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                           k.status === "active"
-                            ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
+                            ? "border-status-ok-border bg-status-ok-bg text-status-ok"
                             : k.status === "grace"
-                              ? "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
+                              ? "border-status-warn-border bg-status-warn-bg text-status-warn"
                               : k.status === "revoked"
-                                ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
-                                : "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]"
+                                ? "border-status-danger-border bg-status-danger-bg text-status-danger"
+                                : "border-hairline bg-surface-subtle text-ink-muted"
                         }`}
                       >
                         {k.status}
                       </span>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-[#667085] tabular-nums whitespace-nowrap">
+                    <td className="table-td font-mono text-ink-muted tabular-nums whitespace-nowrap">
                       {k.created_at}
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-[#667085] tabular-nums">
+                    <td className="table-td font-mono text-ink-muted tabular-nums">
                       {k.revoked_at
                         ? `revoked ${k.revoked_at}`
                         : k.not_after
@@ -820,7 +793,7 @@ export function EvidencePage({
             </table>
           </div>
           {keyLimitations.length > 0 && (
-            <div className="px-4 py-2.5 border-t border-[#eaecf0] bg-[#f9fafb] text-[11px] text-[#475467]">
+            <div className="px-4 py-2.5 border-t border-hairline bg-surface-subtle text-[11.5px] text-ink-muted">
               {keyLimitations[0]}
             </div>
           )}
@@ -828,12 +801,12 @@ export function EvidencePage({
       )}
 
       {/* Tenant-Wide Audit Exports */}
-      <section className="console-card p-4 space-y-3">
+      <section className="console-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-[14px] font-semibold text-[#101828]">Tenant-Wide Redacted Audit Export</h2>
-            <p className="text-[12px] text-[#667085]">
-              Downloads all tenant-scoped hash-chained audit events for your current organization.
+            <h2 className="text-[14px] font-semibold text-ink">Tenant-Wide Redacted Audit Export</h2>
+            <p className="text-[12px] text-ink-muted">
+              Downloads tenant-scoped hash-chained audit events for this organization
             </p>
           </div>
           {canExportAudit ? (
@@ -842,7 +815,7 @@ export function EvidencePage({
                 type="button"
                 disabled={exportBusy !== null}
                 onClick={() => void runExport("jsonl")}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#101828] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#1d2939] disabled:opacity-50"
+                className="btn-primary"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 {exportBusy === "jsonl" ? "Exporting..." : "Export Redacted JSONL"}
@@ -851,34 +824,30 @@ export function EvidencePage({
                 type="button"
                 disabled={exportBusy !== null}
                 onClick={() => void runExport("csv")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+                className="btn-secondary"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 {exportBusy === "csv" ? "Exporting..." : "Export Redacted CSV"}
               </button>
             </div>
           ) : (
-            <span className="text-[12px] text-[#667085]">
+            <span className="text-[12px] text-ink-muted">
               Requires <code>auditor</code>, <code>security_admin</code>, or <code>org_owner</code>.
             </span>
           )}
         </div>
 
         {previewText && (
-          <div className="pt-2 border-t border-[#eaecf0] space-y-2">
+          <div className="pt-2.5 border-t border-hairline space-y-2">
             <button
               type="button"
               onClick={() => setShowPreview((v) => !v)}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1d4ed8] hover:underline"
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-accent-ink hover:underline"
             >
               {showPreview ? "Hide raw export preview" : "Show raw export preview"}
               {showPreview ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
-            {showPreview && (
-              <pre className="max-h-80 overflow-auto rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-3 font-mono text-[11px] text-[#101828]">
-                {previewText}
-              </pre>
-            )}
+            {showPreview && <pre className="code-block max-h-80 overflow-auto">{previewText}</pre>}
           </div>
         )}
       </section>

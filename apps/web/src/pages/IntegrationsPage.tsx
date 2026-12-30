@@ -52,11 +52,11 @@ const CATEGORY_META: Record<IntegrationCategory, { label: string; icon: typeof P
 };
 
 const HEALTH_STYLE: Record<IntegrationHealthStatus, { label: string; cls: string }> = {
-  healthy: { label: "Healthy", cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]" },
-  unverified: { label: "Unverified", cls: "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]" },
-  degraded: { label: "Degraded", cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]" },
-  error: { label: "Error", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" },
-  disconnected: { label: "Disconnected", cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]" },
+  healthy: { label: "Healthy", cls: "border-status-ok-border bg-status-ok-bg text-status-ok" },
+  unverified: { label: "Unverified", cls: "border-status-info-border bg-status-info-bg text-status-info" },
+  degraded: { label: "Degraded", cls: "border-status-warn-border bg-status-warn-bg text-status-warn" },
+  error: { label: "Error", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" },
+  disconnected: { label: "Disconnected", cls: "border-hairline bg-surface-subtle text-ink-muted" },
 };
 
 type StatusFilter = "all" | "healthy" | "unverified" | "attention" | "disconnected";
@@ -93,7 +93,6 @@ export function IntegrationsPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lastCheckById, setLastCheckById] = useState<Record<string, IntegrationHealthTestResponse>>({});
 
-  // Registration form state
   const [showRegisterForm, setShowRegisterForm] = useState(false);
   const [connectorId, setConnectorId] = useState<IntegrationConnectorId>("postgresql");
   const [envId, setEnvId] = useState("");
@@ -209,10 +208,7 @@ export function IntegrationsPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <PageHeader
-          title="Integrations"
-          subtitle="Controlled connectivity across AI agent frameworks, customer-side database Edges, and enterprise identity providers."
-        />
+        <PageHeader title="Integrations" subtitle="Connector manifests and live Edge, agent, and IdP verification" />
         <UnauthenticatedBanner />
       </div>
     );
@@ -237,28 +233,23 @@ export function IntegrationsPage({
   const formVisible = isAdmin && (showRegisterForm || (!loading && integrations.length === 0 && envs.length > 0));
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Integrations"
-        subtitle="Register connector manifests with explicit read/preview/verify capabilities. Connectors start unverified until an authenticated health check confirms live Edge, agent, or IdP readiness."
+        subtitle="Non-secret connector manifests with explicit read, preview, and verify boundaries"
         actions={
           <>
             {isAdmin && envs.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowRegisterForm((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
+                className={formVisible ? "btn-secondary" : "btn-primary"}
               >
-                <Plus className="w-3.5 h-3.5" />
+                {formVisible ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                 {formVisible ? "Close form" : "Register integration"}
               </button>
             )}
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void load()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-            >
+            <button type="button" disabled={loading} onClick={() => void load()} className="btn-secondary">
               <RefreshCw className="w-3.5 h-3.5" />
               Refresh
             </button>
@@ -272,7 +263,7 @@ export function IntegrationsPage({
           value={loading ? "—" : activeCount}
           sublabel={`${integrations.length} total registered`}
           icon={<Plug className="w-4 h-4" />}
-          iconBg="bg-[#eff4ff] text-[#1d4ed8]"
+          iconBg="bg-accent-soft text-accent-ink"
           active={statusFilter === "all"}
           onClick={() => setStatusFilter("all")}
         />
@@ -281,7 +272,7 @@ export function IntegrationsPage({
           value={loading ? "—" : healthyCount}
           sublabel="passed live health check"
           icon={<CheckCircle2 className="w-4 h-4" />}
-          iconBg={healthyCount > 0 ? "bg-[#ecfdf3] text-[#067647]" : "bg-[#f2f4f7] text-[#475467]"}
+          iconBg={healthyCount > 0 ? "bg-status-ok-bg text-status-ok" : "bg-surface-subtle text-ink-muted"}
           active={statusFilter === "healthy"}
           onClick={() => setStatusFilter("healthy")}
         />
@@ -292,10 +283,10 @@ export function IntegrationsPage({
           icon={<AlertTriangle className="w-4 h-4" />}
           iconBg={
             unverifiedCount + attentionCount > 0
-              ? "bg-[#fffaeb] text-[#b54708]"
-              : "bg-[#f2f4f7] text-[#475467]"
+              ? "bg-status-warn-bg text-status-warn"
+              : "bg-surface-subtle text-ink-muted"
           }
-          valueTone={unverifiedCount + attentionCount > 0 ? "text-[#b54708]" : "text-[#101828]"}
+          valueTone={unverifiedCount + attentionCount > 0 ? "text-status-warn" : "text-ink"}
           active={statusFilter === "unverified" || statusFilter === "attention"}
           onClick={() => setStatusFilter(attentionCount > 0 ? "attention" : "unverified")}
         />
@@ -304,33 +295,31 @@ export function IntegrationsPage({
           value="Disabled"
           sublabel="Gate G7 shadow-only beta"
           icon={<Lock className="w-4 h-4" />}
-          iconBg="bg-[#f2f4f7] text-[#475467]"
+          iconBg="bg-surface-subtle text-ink-muted"
         />
       </StatStrip>
 
-      <div className="rounded-xl border border-[#e4e7ec] bg-white px-4 py-3 text-[12.5px] text-[#475467] flex items-start gap-2.5">
-        <Lock className="w-4 h-4 text-[#1d4ed8] shrink-0 mt-0.5" aria-hidden="true" />
-        <div>
-          <strong className="text-[#101828]">Zero Control Plane target secrets:</strong> Handrail rejects raw
-          connection-string passwords, bearer tokens, and private keys. Supply only non-secret Edge pointers such as{" "}
-          <code className="text-[#101828]">edge_secret://pilot-shadow/pg-readonly</code>; credentials remain exclusively
-          inside your outbound-only Edge Gateway.
-        </div>
+      <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 text-[12px] text-ink-secondary flex items-center gap-2.5">
+        <Lock className="w-3.5 h-3.5 text-accent-ink shrink-0" aria-hidden="true" />
+        <span>
+          <strong className="text-ink">Zero Control Plane target secrets:</strong> supply only non-secret Edge pointers
+          such as <code className="text-ink">edge_secret://pilot-shadow/pg-readonly</code>.
+        </span>
       </div>
 
       {loading && (
-        <p role="status" className="text-[12px] text-[#667085]">
+        <p role="status" className="text-[12px] text-ink-muted">
           Loading registered integrations and connector catalog...
         </p>
       )}
       {msg && (
-        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-3.5 py-2.5 text-[12px] text-[#067647]">
+        <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3.5 py-2.5 text-[12.5px] text-status-ok">
           {msg}
         </div>
       )}
       {err && (
         <ErrorState
-          title="Integration request failed."
+          title="Integration request failed"
           message={err}
           onRetry={() => {
             setErr(null);
@@ -340,7 +329,7 @@ export function IntegrationsPage({
       )}
 
       {!isAdmin && (
-        <div className="rounded-xl border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12px] text-ink-secondary">
+        <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 text-[12px] text-ink-secondary">
           Read-only view: registering, testing, or disconnecting integrations requires <code>developer</code>,{" "}
           <code>security_admin</code>, or <code>org_owner</code>.
         </div>
@@ -351,38 +340,37 @@ export function IntegrationsPage({
         <form
           aria-label="Register integration manifest"
           onSubmit={(e) => void handleRegister(e)}
-          className="console-card p-4 space-y-3.5"
+          className="console-card p-5 space-y-4"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-[14px] font-semibold text-[#101828]">Register integration manifest</h2>
-              <p className="text-[12px] text-[#667085] mt-0.5">
-                New connectors begin in <strong>Unverified</strong> state with <code>mutate: false</code> until an
-                explicit health check confirms live Edge, agent, or IdP readiness.
+              <h2 className="text-[14px] font-semibold text-ink">Register integration manifest</h2>
+              <p className="text-[12px] text-ink-muted mt-0.5">
+                Starts unverified with <code className="text-ink-secondary">mutate: false</code> until health-checked
               </p>
             </div>
             {integrations.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowRegisterForm(false)}
-                className="rounded-md p-1 text-[#667085] hover:bg-[#f2f4f7]"
+                className="btn-icon h-7 w-7"
                 aria-label="Close registration form"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[12px]">
             <div>
-              <label htmlFor="int-connector" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="int-connector" className="block font-medium text-ink-secondary mb-1">
                 Connector
               </label>
               <select
                 id="int-connector"
                 value={connectorId}
                 onChange={(e) => setConnectorId(e.target.value as IntegrationConnectorId)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="field-select w-full"
               >
                 {catalog.map((m) => (
                   <option key={m.connector_id} value={m.connector_id}>
@@ -393,14 +381,14 @@ export function IntegrationsPage({
             </div>
 
             <div>
-              <label htmlFor="int-env" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="int-env" className="block font-medium text-ink-secondary mb-1">
                 Environment
               </label>
               <select
                 id="int-env"
                 value={envId}
                 onChange={(e) => setEnvId(e.target.value)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="field-select w-full"
               >
                 {envs.map((env) => (
                   <option key={env.id} value={env.id}>
@@ -411,7 +399,7 @@ export function IntegrationsPage({
             </div>
 
             <div>
-              <label htmlFor="int-display-name" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="int-display-name" className="block font-medium text-ink-secondary mb-1">
                 Display name
               </label>
               <input
@@ -423,19 +411,19 @@ export function IntegrationsPage({
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Primary CRM PostgreSQL"
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[#101828]"
+                className="field-input"
               />
             </div>
 
             <div>
-              <label htmlFor="int-classification" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="int-classification" className="block font-medium text-ink-secondary mb-1">
                 Data classification
               </label>
               <select
                 id="int-classification"
                 value={dataClassification}
                 onChange={(e) => setDataClassification(e.target.value as IntegrationDataClassification)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="field-select w-full"
               >
                 <option value="restricted_pii_redacted">Restricted (PII redacted)</option>
                 <option value="confidential">Confidential</option>
@@ -447,7 +435,7 @@ export function IntegrationsPage({
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-[12px] items-end">
             <div className="lg:col-span-2">
-              <label htmlFor="int-secret-ref" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="int-secret-ref" className="block font-medium text-ink-secondary mb-1">
                 Non-secret Edge reference pointer (optional)
               </label>
               <input
@@ -457,30 +445,23 @@ export function IntegrationsPage({
                 value={secretRef}
                 onChange={(e) => setSecretRef(e.target.value)}
                 placeholder="edge_secret://pilot-shadow/crm-pg-readonly"
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 font-mono text-[#101828]"
+                className="field-input font-mono"
               />
-              <p className="text-[11px] text-[#667085] mt-1">
-                Resolved strictly inside your customer Edge Gateway. Never paste raw passwords, tokens, or connection URIs with credentials.
-              </p>
             </div>
             <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={submitting || !envId}
-                className="rounded-lg bg-[#1d4ed8] px-4 py-2 text-[12px] font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
-              >
+              <button type="submit" disabled={submitting || !envId} className="btn-primary h-9 px-4">
                 {submitting ? "Registering..." : "Save manifest (unverified)"}
               </button>
             </div>
           </div>
 
           {selectedFormManifest && (
-            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] px-3 py-2 text-[12px] text-[#475467] flex flex-wrap items-center justify-between gap-2">
+            <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2 text-[12px] text-ink-secondary flex flex-wrap items-center justify-between gap-2">
               <span>
-                <strong className="text-[#101828]">{selectedFormManifest.vendor_protocol}</strong> · Auth:{" "}
+                <strong className="text-ink">{selectedFormManifest.vendor_protocol}</strong> · Auth:{" "}
                 {authTypeLabel(selectedFormManifest.auth_type)} · Verification: {selectedFormManifest.health_check_method}
               </span>
-              <span className="font-mono text-[11px] text-[#667085]">mutate: false</span>
+              <span className="font-mono text-[11px] text-ink-muted">mutate: false</span>
             </div>
           )}
         </form>
@@ -491,7 +472,7 @@ export function IntegrationsPage({
         <div className={selectedIntegration ? "xl:col-span-2" : ""}>
           <DataTableCard
             title={`Registered Integrations (${filteredIntegrations.length})`}
-            subtitle="Run a live health check on any connector to verify Edge heartbeat, policy sync, or scoped agent readiness."
+            subtitle="Run a live health check to verify Edge heartbeat, policy sync, or scoped agent readiness"
             toolbar={
               <SegmentedTabs
                 ariaLabel="Filter integrations by health"
@@ -524,11 +505,7 @@ export function IntegrationsPage({
                   }
                   action={
                     integrations.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => setStatusFilter("all")}
-                        className="rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
-                      >
+                      <button type="button" onClick={() => setStatusFilter("all")} className="btn-secondary">
                         Show all integrations
                       </button>
                     ) : undefined
@@ -537,17 +514,17 @@ export function IntegrationsPage({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+                <table className="w-full text-left text-[12.5px]">
+                  <thead className="table-head">
                     <tr>
-                      <th className="px-4 py-2.5 font-medium">Connector</th>
-                      <th className="px-4 py-2.5 font-medium">Environment</th>
-                      <th className="px-4 py-2.5 font-medium">Capabilities</th>
-                      <th className="px-4 py-2.5 font-medium">Health status</th>
-                      <th className="px-4 py-2.5 font-medium">Actions</th>
+                      <th className="table-th">Connector</th>
+                      <th className="table-th">Environment</th>
+                      <th className="table-th">Capabilities</th>
+                      <th className="table-th">Health status</th>
+                      <th className="table-th">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#eaecf0]">
+                  <tbody>
                     {filteredIntegrations.map((item) => {
                       const catMeta = CATEGORY_META[item.category];
                       const CatIcon = catMeta.icon;
@@ -559,51 +536,49 @@ export function IntegrationsPage({
                         <tr
                           key={item.id}
                           onClick={() => setSelectedId(isSelected ? null : item.id)}
-                          className={`cursor-pointer transition-colors ${
-                            isSelected ? "bg-[#eff4ff]/70" : "hover:bg-[#f9fafb]"
-                          }`}
+                          className={`table-row cursor-pointer ${isSelected ? "bg-accent-soft" : ""}`}
                         >
-                          <td className="px-4 py-3">
+                          <td className="table-td">
                             <div className="flex items-start gap-2.5">
-                              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#f2f4f7] text-[#344054]">
+                              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-surface-subtle text-ink-secondary">
                                 <CatIcon className="w-3.5 h-3.5" aria-hidden="true" />
                               </div>
                               <div className="min-w-0">
-                                <div className="font-medium text-[#101828]">{item.display_name}</div>
-                                <div className="text-[11px] font-mono text-[#667085]">
+                                <div className="font-medium text-ink">{item.display_name}</div>
+                                <div className="text-[11px] font-mono text-ink-muted">
                                   {item.connector_id} · v{item.version}
                                 </div>
                               </div>
                             </div>
                           </td>
-                          <td className="px-4 py-3 font-mono text-[#475467] whitespace-nowrap">
+                          <td className="table-td font-mono text-ink-secondary whitespace-nowrap">
                             {item.environment_name ??
                               envs.find((e) => e.id === item.environment_id)?.name ??
                               item.environment_id.slice(0, 8)}
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="table-td">
                             <div className="flex flex-wrap gap-1">
                               {item.capabilities.read && (
-                                <span className="rounded border border-[#e4e7ec] bg-[#f9fafb] px-1.5 py-0.5 text-[11px] text-[#344054]">
+                                <span className="rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary">
                                   Read
                                 </span>
                               )}
                               {item.capabilities.preview && (
-                                <span className="rounded border border-[#e4e7ec] bg-[#f9fafb] px-1.5 py-0.5 text-[11px] text-[#344054]">
+                                <span className="rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary">
                                   Preview
                                 </span>
                               )}
                               {item.capabilities.verify && (
-                                <span className="rounded border border-[#e4e7ec] bg-[#f9fafb] px-1.5 py-0.5 text-[11px] text-[#344054]">
+                                <span className="rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary">
                                   Verify
                                 </span>
                               )}
-                              <span className="rounded border border-[#e4e7ec] bg-white px-1.5 py-0.5 text-[11px] text-[#667085]">
+                              <span className="rounded border border-hairline bg-canvas px-1.5 py-0.5 text-[11px] text-ink-muted">
                                 Mutate: off
                               </span>
                             </div>
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="table-td">
                             <span
                               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${healthMeta.cls}`}
                             >
@@ -617,21 +592,21 @@ export function IntegrationsPage({
                               {healthMeta.label}
                             </span>
                             {item.last_health_check_at && (
-                              <div className="text-[11px] font-mono text-[#667085] mt-0.5 tabular-nums whitespace-nowrap">
+                              <div className="text-[11px] font-mono text-ink-muted mt-0.5 tabular-nums whitespace-nowrap">
                                 {item.last_health_check_at.replace("T", " ").replace(".000Z", " UTC")}
                               </div>
                             )}
                           </td>
-                          <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                          <td className="table-td" onClick={(e) => e.stopPropagation()}>
                             <div className="flex flex-wrap items-center gap-1.5">
                               {isAdmin && item.health_status !== "disconnected" && (
                                 <button
                                   type="button"
                                   disabled={isTesting}
                                   onClick={() => void handleRunHealthCheck(item)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-[#d0d5dd] bg-white px-2.5 py-1 text-[11px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+                                  className="btn-secondary h-7 px-2.5 text-[11.5px]"
                                 >
-                                  <Activity className="w-3 h-3 text-[#1d4ed8]" />
+                                  <Activity className="w-3 h-3 text-accent-ink" />
                                   {isTesting ? "Checking..." : "Run health check"}
                                 </button>
                               )}
@@ -642,7 +617,7 @@ export function IntegrationsPage({
                                     setErr(null);
                                     setDisconnectTarget(item);
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-md border border-[#fecdca] bg-white px-2 py-1 text-[11px] font-medium text-[#b42318] hover:bg-[#fef3f2]"
+                                  className="btn-danger h-7 px-2 text-[11.5px]"
                                 >
                                   <Unplug className="w-3 h-3" />
                                   Disconnect
@@ -662,13 +637,13 @@ export function IntegrationsPage({
 
         {/* Manifest Detail Inspector */}
         {selectedIntegration && (
-          <aside aria-label="Integration manifest details" className="console-card p-4 space-y-3 text-[12px]">
-            <div className="flex items-start justify-between gap-2 border-b border-[#eaecf0] pb-2.5">
+          <aside aria-label="Integration manifest details" className="console-card p-5 space-y-3.5 text-[12px]">
+            <div className="flex items-start justify-between gap-2 border-b border-hairline pb-3">
               <div className="min-w-0">
-                <div className="font-semibold text-[13px] text-[#101828] truncate">
+                <div className="font-semibold text-[13px] text-ink truncate">
                   {selectedIntegration.display_name}
                 </div>
-                <div className="text-[11px] font-mono text-[#667085] mt-0.5">
+                <div className="text-[11px] font-mono text-ink-muted mt-0.5">
                   {selectedIntegration.connector_id} · v{selectedIntegration.version}
                 </div>
               </div>
@@ -676,38 +651,38 @@ export function IntegrationsPage({
                 type="button"
                 aria-label="Close integration details"
                 onClick={() => setSelectedId(null)}
-                className="rounded-md p-1 text-[#667085] hover:bg-[#f2f4f7]"
+                className="btn-icon h-7 w-7"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
 
             {selectedIntegration.last_health_detail && (
-              <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-2.5 space-y-1">
-                <div className="font-medium text-[#101828] flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-[#1d4ed8]" />
+              <div className="rounded-lg border border-hairline bg-surface-subtle p-3 space-y-1">
+                <div className="font-medium text-ink flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-accent-ink" />
                   Latest verification detail
                 </div>
-                <p className="text-[#475467] leading-relaxed">{selectedIntegration.last_health_detail}</p>
+                <p className="text-ink-secondary leading-relaxed">{selectedIntegration.last_health_detail}</p>
               </div>
             )}
 
             {selectedLastCheck && selectedLastCheck.checks.length > 0 && (
               <div className="space-y-1.5">
-                <div className="font-medium text-[#101828]">Deterministic checks</div>
-                <ul className="space-y-1">
+                <div className="font-medium text-ink">Deterministic checks</div>
+                <ul className="space-y-1.5">
                   {selectedLastCheck.checks.map((chk) => (
                     <li
                       key={chk.name}
-                      className="rounded-lg border border-[#eaecf0] bg-white px-2.5 py-1.5 flex items-start justify-between gap-2"
+                      className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-2 flex items-start justify-between gap-2"
                     >
                       <div className="min-w-0">
-                        <div className="font-mono text-[11px] text-[#101828]">{chk.name}</div>
-                        <div className="text-[11px] text-[#667085]">{chk.detail}</div>
+                        <div className="font-mono text-[11px] text-ink">{chk.name}</div>
+                        <div className="text-[11px] text-ink-muted">{chk.detail}</div>
                       </div>
                       <span
                         className={`text-[11px] font-medium shrink-0 ${
-                          chk.ok ? "text-[#067647]" : "text-[#b54708]"
+                          chk.ok ? "text-status-ok" : "text-status-warn"
                         }`}
                       >
                         {chk.ok ? "Pass" : "Fail"}
@@ -718,37 +693,37 @@ export function IntegrationsPage({
               </div>
             )}
 
-            <dl className="grid grid-cols-2 gap-2.5 pt-1 border-t border-[#eaecf0]">
+            <dl className="grid grid-cols-2 gap-3 pt-2 border-t border-hairline">
               <div>
-                <dt className="text-[#667085]">Auth boundary</dt>
-                <dd className="text-[#101828] mt-0.5">{authTypeLabel(selectedIntegration.auth_type)}</dd>
+                <dt className="text-ink-muted">Auth boundary</dt>
+                <dd className="text-ink mt-0.5">{authTypeLabel(selectedIntegration.auth_type)}</dd>
               </div>
               <div>
-                <dt className="text-[#667085]">Data classification</dt>
-                <dd className="font-mono text-[#101828] mt-0.5">{selectedIntegration.data_classification}</dd>
+                <dt className="text-ink-muted">Data classification</dt>
+                <dd className="font-mono text-ink mt-0.5">{selectedIntegration.data_classification}</dd>
               </div>
               <div className="col-span-2">
-                <dt className="text-[#667085]">Non-secret Edge pointer</dt>
-                <dd className="font-mono text-[#101828] mt-0.5 break-all">
+                <dt className="text-ink-muted">Non-secret Edge pointer</dt>
+                <dd className="font-mono text-ink mt-0.5 break-all">
                   {selectedIntegration.secret_ref ?? "None configured"}
                 </dd>
               </div>
               <div className="col-span-2">
-                <dt className="text-[#667085]">Scopes</dt>
-                <dd className="font-mono text-[#344054] mt-0.5">
+                <dt className="text-ink-muted">Scopes</dt>
+                <dd className="font-mono text-ink-secondary mt-0.5">
                   {selectedIntegration.scopes.join(", ") || "—"}
                 </dd>
               </div>
               <div className="col-span-2">
-                <dt className="text-[#667085]">Supported operations</dt>
-                <dd className="font-mono text-[#344054] mt-0.5">
+                <dt className="text-ink-muted">Supported operations</dt>
+                <dd className="font-mono text-ink-secondary mt-0.5">
                   {selectedIntegration.supported_operations.join(", ") || "None (partner-scoped)"}
                 </dd>
               </div>
               {selectedManifest && (
                 <div className="col-span-2">
-                  <dt className="text-[#667085]">Disconnect / revocation policy</dt>
-                  <dd className="text-[#475467] mt-0.5 leading-relaxed">
+                  <dt className="text-ink-muted">Disconnect / revocation policy</dt>
+                  <dd className="text-ink-secondary mt-0.5 leading-relaxed">
                     {selectedManifest.revoke_disconnect_method}
                   </dd>
                 </div>
@@ -763,17 +738,16 @@ export function IntegrationsPage({
         <section className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
-              <h2 className="text-[15px] font-semibold text-[#101828]">Connector manifest catalog</h2>
-              <p className="text-[12px] text-[#667085]">
-                Validated shadow-only connectors for beta, plus partner-scoped extension points. All manifests enforce{" "}
-                <code>mutate: false</code>.
+              <h2 className="text-[14px] font-semibold text-ink">Connector manifest catalog</h2>
+              <p className="text-[12px] text-ink-muted">
+                All beta connectors enforce <code className="text-ink-secondary">mutate: false</code>
               </p>
             </div>
             <div className="flex items-center gap-3 text-[12px]">
-              <Link to="/agents" className="font-medium text-[#1d4ed8] hover:underline">
+              <Link to="/agents" className="font-medium text-accent-ink hover:underline">
                 Agents &amp; Edge
               </Link>
-              <Link to="/systems" className="font-medium text-[#1d4ed8] hover:underline">
+              <Link to="/systems" className="font-medium text-accent-ink hover:underline">
                 Systems &amp; Environments
               </Link>
             </div>
@@ -784,33 +758,33 @@ export function IntegrationsPage({
               const catMeta = CATEGORY_META[manifest.category];
               const CatIcon = catMeta.icon;
               return (
-                <article key={manifest.connector_id} className="console-card p-3.5 flex flex-col justify-between gap-3">
+                <article key={manifest.connector_id} className="console-card p-4 flex flex-col justify-between gap-3">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#f2f4f7] text-[#344054]">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-surface-subtle text-ink-secondary">
                         <CatIcon className="w-3.5 h-3.5" aria-hidden="true" />
                       </div>
                       <span
-                        className={`rounded-md border px-2 py-0.5 text-[10px] font-medium shrink-0 ${
+                        className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
                           manifest.beta_stage === "validated_beta"
-                            ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                            : "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]"
+                            ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                            : "border-hairline bg-surface-subtle text-ink-muted"
                         }`}
                       >
                         {manifest.beta_stage === "validated_beta" ? "Validated beta" : "Partner scoped"}
                       </span>
                     </div>
                     <div>
-                      <h3 className="text-[13px] font-semibold text-[#101828] leading-snug">
+                      <h3 className="text-[13px] font-semibold text-ink leading-snug">
                         {manifest.display_name}
                       </h3>
-                      <div className="text-[11px] text-[#667085] mt-0.5">{catMeta.label}</div>
+                      <div className="text-[11px] text-ink-muted mt-0.5">{catMeta.label}</div>
                     </div>
-                    <p className="text-[12px] text-[#475467] leading-relaxed">{manifest.description}</p>
+                    <p className="text-[12px] text-ink-secondary leading-relaxed">{manifest.description}</p>
                   </div>
 
-                  <div className="pt-2 border-t border-[#f2f4f7] flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-mono text-[#667085]">{manifest.api_compatibility}</span>
+                  <div className="pt-2.5 border-t border-hairline flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono text-ink-muted">{manifest.api_compatibility}</span>
                     {isAdmin && envs.length > 0 && (
                       <button
                         type="button"
@@ -820,7 +794,7 @@ export function IntegrationsPage({
                           setShowRegisterForm(true);
                           window.scrollTo({ top: 0, behavior: "smooth" });
                         }}
-                        className="font-medium text-[#1d4ed8] hover:underline"
+                        className="font-medium text-accent-ink hover:underline"
                       >
                         Configure
                       </button>

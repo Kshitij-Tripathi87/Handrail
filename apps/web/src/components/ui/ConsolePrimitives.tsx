@@ -114,8 +114,10 @@ export function StatCell({
     </div>
   );
 
-  const baseClass = `block w-full text-left px-5 py-4 transition-colors ${
-    active ? "bg-accent-soft" : "hover:bg-surface-hover"
+  const baseClass = `relative block w-full text-left px-5 py-4 transition-colors ${
+    active
+      ? "bg-surface-hover after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-accent"
+      : "hover:bg-surface-hover"
   }`;
 
   if (to) {

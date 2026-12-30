@@ -33,24 +33,24 @@ export function OrgMembersTable({
   onSelectStatusTarget,
 }: OrgMembersTableProps) {
   return (
-    <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-          <Users className="w-4 h-4 text-[#0b5cad]" />
+    <section className="console-card overflow-hidden">
+      <div className="px-5 py-4 border-b border-hairline flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+          <Users className="w-4 h-4 text-ink-muted" strokeWidth={1.5} />
           Members &amp; Role Bindings ({members.length})
         </h2>
-        <span className="text-xs text-slate-500">
-          Human allowlist only; suspended members are excluded from active seats and last org_owner is protected
+        <span className="text-[12px] text-ink-muted">
+          Last active org_owner is protected
         </span>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs border-collapse">
-          <thead>
-            <tr className="border-b border-slate-200 text-slate-500">
-              <th className="py-2 pr-3">Subject</th>
-              <th className="py-2 pr-3">Membership</th>
-              <th className="py-2 pr-3">Active human roles</th>
-              {isOrgAdmin && <th className="py-2 pr-3">Actions</th>}
+        <table className="w-full text-left border-collapse">
+          <thead className="table-head">
+            <tr>
+              <th className="table-th">Subject</th>
+              <th className="table-th">Membership</th>
+              <th className="table-th">Active human roles</th>
+              {isOrgAdmin && <th className="table-th text-right">Actions</th>}
             </tr>
           </thead>
           <tbody>
@@ -58,25 +58,27 @@ export function OrgMembersTable({
               const isEditing = editingMemberId === m.user_id;
               return (
                 <React.Fragment key={m.user_id}>
-                  <tr className="border-b border-slate-100">
-                    <td className="py-2 pr-3 font-mono">{m.external_subject}</td>
-                    <td className="py-2 pr-3">
+                  <tr className="table-row">
+                    <td className="table-td font-mono text-[12.5px] text-ink">{m.external_subject}</td>
+                    <td className="table-td">
                       <span
-                        className={`rounded px-2 py-0.5 text-[11px] font-medium uppercase ${
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                           m.membership_status === "active"
-                            ? "bg-emerald-100 text-emerald-900"
+                            ? "border-status-ok-border bg-status-ok-bg text-status-ok"
                             : m.membership_status === "suspended"
-                            ? "bg-amber-100 text-amber-900"
-                            : "bg-rose-100 text-rose-900"
+                            ? "border-status-warn-border bg-status-warn-bg text-status-warn"
+                            : "border-status-danger-border bg-status-danger-bg text-status-danger"
                         }`}
                       >
                         {m.membership_status}
                       </span>
                     </td>
-                    <td className="py-2 pr-3 font-mono">{m.roles.length > 0 ? m.roles.join(", ") : "none"}</td>
+                    <td className="table-td font-mono text-[12px] text-ink-secondary">
+                      {m.roles.length > 0 ? m.roles.join(", ") : "none"}
+                    </td>
                     {isOrgAdmin && (
-                      <td className="py-2 pr-3 align-middle">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <td className="table-td text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
@@ -84,7 +86,7 @@ export function OrgMembersTable({
                               setMemberDraftRoles(m.roles.length > 0 ? [...m.roles] : ["auditor"]);
                               setMemberReason("");
                             }}
-                            className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                            className="btn-secondary h-7 px-2.5 text-[12px]"
                           >
                             {isEditing ? "Cancel" : "Edit roles"}
                           </button>
@@ -92,7 +94,7 @@ export function OrgMembersTable({
                             <button
                               type="button"
                               onClick={() => onSelectStatusTarget({ member: m, nextStatus: "suspended" })}
-                              className="rounded border border-amber-300 px-2 py-0.5 text-amber-800 hover:bg-amber-50 whitespace-nowrap"
+                              className="inline-flex h-7 items-center rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 text-[12px] font-medium text-status-warn hover:opacity-90 transition-opacity whitespace-nowrap"
                             >
                               Suspend
                             </button>
@@ -100,7 +102,7 @@ export function OrgMembersTable({
                             <button
                               type="button"
                               onClick={() => onSelectStatusTarget({ member: m, nextStatus: "active" })}
-                              className="rounded border border-emerald-300 px-2 py-0.5 text-emerald-800 hover:bg-emerald-50 whitespace-nowrap"
+                              className="inline-flex h-7 items-center rounded-lg border border-status-ok-border bg-status-ok-bg px-2.5 text-[12px] font-medium text-status-ok hover:opacity-90 transition-opacity whitespace-nowrap"
                             >
                               Reactivate
                             </button>
@@ -110,13 +112,17 @@ export function OrgMembersTable({
                     )}
                   </tr>
                   {isEditing && (
-                    <tr className="border-b border-slate-200 bg-slate-50">
-                      <td colSpan={4} className="p-3 space-y-2.5">
+                    <tr className="border-b border-hairline bg-surface-subtle">
+                      <td colSpan={4} className="p-4 space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                           {HUMAN_ROLE_DEFINITIONS.map((roleDef) => (
                             <label
                               key={roleDef.key}
-                              className="flex items-start gap-2 rounded border border-slate-200 bg-white p-2 cursor-pointer"
+                              className={`flex items-start gap-2 rounded-lg border p-2.5 cursor-pointer transition-colors ${
+                                memberDraftRoles.includes(roleDef.key)
+                                  ? "border-accent-border bg-accent-soft"
+                                  : "border-hairline bg-surface hover:bg-surface-hover"
+                              }`}
                             >
                               <input
                                 type="checkbox"
@@ -125,8 +131,8 @@ export function OrgMembersTable({
                                 onChange={() => toggleRole(memberDraftRoles, setMemberDraftRoles, roleDef.key)}
                               />
                               <div className="min-w-0">
-                                <div className="font-mono font-semibold text-slate-900">{roleDef.key}</div>
-                                <div className="text-[11px] text-slate-600">{roleDef.summary}</div>
+                                <div className="font-mono text-[12px] font-medium text-ink">{roleDef.key}</div>
+                                <div className="text-[11.5px] text-ink-muted">{roleDef.summary}</div>
                               </div>
                             </label>
                           ))}
@@ -137,13 +143,13 @@ export function OrgMembersTable({
                             value={memberReason}
                             onChange={(e) => setMemberReason(e.target.value)}
                             placeholder="Audit reason for role update"
-                            className="flex-1 min-w-[200px] rounded border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                            className="field-input flex-1 min-w-[200px] h-8 text-[12.5px]"
                           />
                           <button
                             type="button"
                             disabled={busy}
                             onClick={() => void onSaveMemberRoles(m.user_id)}
-                            className="rounded bg-[#0b5cad] px-3 py-1 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+                            className="btn-primary"
                           >
                             Save roles
                           </button>

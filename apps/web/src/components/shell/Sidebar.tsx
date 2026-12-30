@@ -69,7 +69,7 @@ export function Sidebar({
       data-collapsed={railCollapsed ? "true" : "false"}
       className={`${
         mobileOpen ? "flex" : "hidden"
-      } md:flex flex-col shrink-0 border-b md:border-b-0 md:border-r border-hairline bg-sidebar transition-[width] duration-150 ${
+      } md:flex flex-col shrink-0 border-b md:border-b-0 md:border-r border-hairline bg-sidebar ${
         railCollapsed ? "w-full md:w-[60px]" : "w-full md:w-[236px]"
       }`}
     >

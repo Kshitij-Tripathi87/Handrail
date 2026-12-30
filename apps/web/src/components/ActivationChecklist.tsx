@@ -72,15 +72,15 @@ async function loadSetupSnapshot(tenantId: string): Promise<SetupSnapshot> {
 function pillClasses(tone: ChecklistStep["tone"]): string {
   switch (tone) {
     case "emerald":
-      return "bg-emerald-100 text-emerald-900 border-emerald-200";
+      return "bg-status-ok-bg text-status-ok border-status-ok-border";
     case "sky":
-      return "bg-sky-100 text-sky-900 border-sky-200";
+      return "bg-status-info-bg text-status-info border-status-info-border";
     case "amber":
-      return "bg-amber-100 text-amber-950 border-amber-200";
+      return "bg-status-warn-bg text-status-warn border-status-warn-border";
     case "rose":
-      return "bg-rose-100 text-rose-900 border-rose-200";
+      return "bg-status-danger-bg text-status-danger border-status-danger-border";
     default:
-      return "bg-slate-100 text-slate-700 border-slate-200";
+      return "bg-surface-subtle text-ink-secondary border-hairline";
   }
 }
 
@@ -346,25 +346,25 @@ export function ActivationChecklist({ session }: { session: SessionInfo }) {
       </div>
 
       {error ? (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-2.5 text-[12px] text-status-danger">
           {error}. Use Refresh setup to retry.
         </div>
       ) : loading && !data ? (
-        <p role="status" className="text-xs text-slate-500">
-          Checking organization setup...
+        <p role="status" className="text-[12.5px] text-ink-muted">
+          Checking organization setup…
         </p>
       ) : (
         <>
           {shadowEnvs.length > 1 && (
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <label htmlFor="checklist-shadow-env" className="font-medium text-slate-700">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <label htmlFor="checklist-shadow-env" className="font-medium text-ink-secondary">
                 Shadow environment
               </label>
               <select
                 id="checklist-shadow-env"
                 value={env?.id ?? ""}
                 onChange={(e) => setSelection(e.target.value)}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-800"
+                className="field-select h-8 font-mono text-[12px]"
               >
                 {shadowEnvs.map((item) => (
                   <option key={item.id} value={item.id}>
@@ -376,30 +376,30 @@ export function ActivationChecklist({ session }: { session: SessionInfo }) {
           )}
 
           {allRequiredDone && !expandedWhenDone ? (
-            <div className="rounded-md border border-emerald-200 bg-emerald-50/70 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2 text-emerald-950">
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+            <div className="rounded-lg border border-status-ok-border bg-status-ok-bg p-3.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+              <div className="flex items-center gap-2 text-status-ok">
+                <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.5} />
                 <span>
-                  Shadow observation pipeline is operational on <code>{env?.name}</code>.
+                  Shadow observation pipeline is operational on <code className="font-mono text-ink">{env?.name}</code>.
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 {inspectedShadowProposal && (
                   <Link
                     to={`/actions?proposal=${encodeURIComponent(inspectedShadowProposal.id)}`}
-                    className="font-medium text-[#0b5cad] underline"
+                    className="font-medium text-accent-ink hover:underline"
                   >
                     Inspect shadow result
                   </Link>
                 )}
-                <Link to="/organization" className="font-medium text-slate-700 underline">
+                <Link to="/organization" className="font-medium text-ink-secondary hover:text-ink hover:underline">
                   {isAdmin ? "Invite reviewers and auditors" : "View team & roles"}
                 </Link>
               </div>
             </div>
           ) : (
             <>
-              <ol className="divide-y divide-slate-100 rounded-md border border-slate-200">
+              <ol className="divide-y divide-hairline rounded-xl border border-hairline overflow-hidden">
                 {requiredSteps.map((step, index) => {
                   const isNext = nextStep?.id === step.id;
                   const effectiveTone: ChecklistStep["tone"] = step.done
@@ -421,50 +421,46 @@ export function ActivationChecklist({ session }: { session: SessionInfo }) {
                     <li
                       key={step.id}
                       className={`p-3.5 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 ${
-                        isNext ? "bg-sky-50/40" : "bg-white"
+                        isNext ? "bg-accent-soft" : "bg-surface"
                       }`}
                     >
                       <div className="flex items-start gap-2.5 min-w-0">
                         <div className="mt-0.5 shrink-0" aria-hidden="true">
                           {step.done ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                            <CheckCircle2 className="w-4 h-4 text-status-ok" strokeWidth={1.5} />
                           ) : step.blocked ? (
-                            <AlertTriangle className="w-4 h-4 text-rose-700" />
+                            <AlertTriangle className="w-4 h-4 text-status-danger" strokeWidth={1.5} />
                           ) : effectiveTone === "amber" ? (
-                            <Clock className="w-4 h-4 text-amber-700" />
+                            <Clock className="w-4 h-4 text-status-warn" strokeWidth={1.5} />
                           ) : (
-                            <Circle className="w-4 h-4 text-slate-400" />
+                            <Circle className="w-4 h-4 text-ink-muted" strokeWidth={1.5} />
                           )}
                         </div>
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-mono text-slate-400 tabular-nums">{index + 1}.</span>
-                            <Link to={step.to} className="text-sm font-medium text-slate-900 hover:text-[#0b5cad] hover:underline">
+                            <span className="text-[12px] font-mono text-ink-muted tabular-nums">{index + 1}.</span>
+                            <Link to={step.to} className="text-[13px] font-medium text-ink hover:text-accent-ink hover:underline">
                               {step.label}
                             </Link>
                             <span
-                              className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${pillClasses(
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${pillClasses(
                                 effectiveTone
                               )}`}
                             >
                               {effectiveBadge}
                             </span>
                             {step.roleHint && (
-                              <span className="text-[11px] text-amber-800 font-medium">{step.roleHint}</span>
+                              <span className="text-[11px] text-status-warn font-medium">{step.roleHint}</span>
                             )}
                           </div>
-                          <p className="text-xs text-slate-600 leading-relaxed">{step.detail}</p>
+                          <p className="text-[12px] text-ink-secondary leading-relaxed">{step.detail}</p>
                         </div>
                       </div>
 
                       <div className="sm:shrink-0 pl-6 sm:pl-0">
                         <Link
                           to={step.to}
-                          className={`inline-block rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                            isNext && !step.roleHint
-                              ? "bg-[#0b5cad] text-white hover:bg-sky-800"
-                              : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                          }`}
+                          className={isNext && !step.roleHint ? "btn-primary h-7 text-[12px]" : "btn-secondary h-7 text-[12px]"}
                         >
                           {step.actionLabel}
                         </Link>
@@ -475,17 +471,17 @@ export function ActivationChecklist({ session }: { session: SessionInfo }) {
               </ol>
 
               {/* Recommended / optional teammate step */}
-              <div className="rounded-md border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0 text-slate-700">
-                  <Users className="w-4 h-4 text-[#0b5cad] shrink-0" />
+              <div className="rounded-xl border border-hairline bg-surface-subtle px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div className="flex items-center gap-2 min-w-0 text-ink-secondary">
+                  <Users className="w-4 h-4 text-accent-ink shrink-0" strokeWidth={1.5} />
                   <span>
-                    <strong className="text-slate-900">Recommended (optional):</strong>{" "}
+                    <strong className="text-ink font-medium">Optional:</strong>{" "}
                     {teamInvited
                       ? `${data?.members.length ?? 1} member(s) and ${data?.invitations.length ?? 0} invitation(s) configured.`
-                      : "Invite separate reviewers, security administrators, and read-only auditors so governance does not depend on a single owner."}
+                      : "Invite separate reviewers, security admins, and auditors."}
                   </span>
                 </div>
-                <Link to="/organization" className="font-medium text-[#0b5cad] hover:underline shrink-0">
+                <Link to="/organization" className="font-medium text-accent-ink hover:underline shrink-0">
                   {isAdmin ? "Invite reviewers and auditors" : "View team & roles"}
                 </Link>
               </div>
