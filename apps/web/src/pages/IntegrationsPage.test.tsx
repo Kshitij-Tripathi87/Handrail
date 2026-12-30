@@ -164,7 +164,7 @@ describe("IntegrationsPage", () => {
     expect(listIntegrations).toHaveBeenCalledTimes(3);
   });
 
-  it("hides registration and disconnect controls for read-only auditors and surfaces API errors clearly", async () => {
+  it("hides mutation controls for read-only auditors and lets developers trigger health checks and surface API errors", async () => {
     vi.spyOn(consoleApi, "listIntegrations").mockResolvedValue({
       integrations: [makeIntegration({ health_status: "degraded" })],
       catalog: [...INTEGRATION_MANIFEST_CATALOG],
@@ -176,7 +176,7 @@ describe("IntegrationsPage", () => {
       new ConsoleApiError(503, "POLICY_UNAVAILABLE", "Edge registry temporarily unreachable")
     );
 
-    render(
+    const { unmount } = render(
       <MemoryRouter>
         <IntegrationsPage session={auditorSession} />
       </MemoryRouter>
@@ -187,10 +187,30 @@ describe("IntegrationsPage", () => {
       expect(screen.getByText("Primary CRM PostgreSQL")).toBeTruthy();
     });
 
+    // Read-only auditor must see ZERO mutation buttons (OWASP API5 enforcement)
     expect(screen.queryByRole("button", { name: /Register integration/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run health check" })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Disconnect$/i })).toBeNull();
 
-    // Auditor may trigger health check and sees truthful error banner on failure
+    unmount();
+
+    // Least-privilege developer MAY trigger health checks and sees truthful error banner on failure
+    const developerSession: SessionInfo = {
+      ...ownerSession,
+      id: "u-dev",
+      role: "developer",
+      roles: ["developer"],
+      subject: "dev@acme.test",
+    };
+    render(
+      <MemoryRouter>
+        <IntegrationsPage session={developerSession} />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Run health check" })).toBeTruthy();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Run health check" }));
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toContain("Edge registry temporarily unreachable");

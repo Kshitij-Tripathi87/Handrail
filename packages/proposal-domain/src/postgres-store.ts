@@ -242,6 +242,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   private recoverySchemaPromise: Promise<boolean> | null = null;
   private integrationsSchemaPromise: Promise<boolean> | null = null;
   private alertsSchemaPromise: Promise<boolean> | null = null;
+  private revokedSessionsSchemaPromise: Promise<boolean> | null = null;
+  private localDevCredentialsSchemaPromise: Promise<boolean> | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -326,6 +328,38 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.alertsSchemaPromise;
+  }
+
+  private hasRevokedSessionsSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.revokedSessionsSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.revokedSessionsSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'revoked_sessions'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.revokedSessionsSchemaPromise;
+  }
+
+  private hasLocalDevCredentialsSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.localDevCredentialsSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.localDevCredentialsSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'local_dev_credentials'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.localDevCredentialsSchemaPromise;
   }
 
   /**
@@ -6711,5 +6745,99 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       });
       return n;
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Durable Server-Side Session Revocation & Local-Dev Self-Serve Credentials
+  // ---------------------------------------------------------------------------
+  async revokeSession(params: {
+    sessionId: string;
+    tenantId?: string | null;
+    userId?: string | null;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void> {
+    if (!(await this.hasRevokedSessionsSchema())) return;
+    await this.pool.query(
+      `INSERT INTO public.revoked_sessions (session_id, tenant_id, user_id, reason, revoked_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (session_id) DO NOTHING`,
+      [
+        params.sessionId,
+        params.tenantId ?? null,
+        params.userId ?? null,
+        params.reason,
+        params.revokedAtIso,
+        params.expiresAtIso,
+      ]
+    );
+  }
+
+  async isSessionRevoked(sessionId: string, nowIso: string): Promise<boolean> {
+    if (!(await this.hasRevokedSessionsSchema())) return false;
+    const res = await this.pool.query<{ session_id: string }>(
+      `SELECT session_id FROM public.revoked_sessions WHERE session_id = $1 AND expires_at > $2 LIMIT 1`,
+      [sessionId, nowIso]
+    );
+    return Boolean(res.rows[0]?.session_id);
+  }
+
+  async purgeExpiredRevokedSessions(nowIso: string): Promise<number> {
+    if (!(await this.hasRevokedSessionsSchema())) return 0;
+    const res = await this.pool.query(`DELETE FROM public.revoked_sessions WHERE expires_at <= $1`, [nowIso]);
+    return Number(res.rowCount ?? 0);
+  }
+
+  async createLocalDevCredential(params: {
+    identityId: string;
+    emailNormalized: string;
+    passwordHash: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!(await this.hasLocalDevCredentialsSchema())) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Local credential storage is unavailable; apply db/migrations/015_developer_role_and_session_revocation.sql"
+      );
+    }
+    try {
+      await this.pool.query(
+        `INSERT INTO public.local_dev_credentials (identity_id, email_normalized, password_hash, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)`,
+        [params.identityId, params.emailNormalized.trim().toLowerCase(), params.passwordHash, params.nowIso]
+      );
+    } catch (err) {
+      if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+        throw new HandrailError("STATE_CONFLICT", "An account with this email already exists");
+      }
+      throw err;
+    }
+  }
+
+  async getLocalDevCredentialByEmail(emailNormalized: string): Promise<{
+    identity_id: string;
+    email_normalized: string;
+    password_hash: string;
+    created_at: string;
+    updated_at: string;
+  } | null> {
+    if (!(await this.hasLocalDevCredentialsSchema())) return null;
+    const res = await this.pool.query(
+      `SELECT identity_id, email_normalized, password_hash, created_at, updated_at
+       FROM public.local_dev_credentials
+       WHERE email_normalized = $1
+       LIMIT 1`,
+      [emailNormalized.trim().toLowerCase()]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      identity_id: String(row.identity_id),
+      email_normalized: String(row.email_normalized),
+      password_hash: String(row.password_hash),
+      created_at: toPgIso(row.created_at),
+      updated_at: toPgIso(row.updated_at),
+    };
   }
 }

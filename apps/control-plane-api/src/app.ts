@@ -157,6 +157,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       : false,
   });
 
+  const isProdBoot = process.env.NODE_ENV === "production";
   await app.register(helmet, {
     contentSecurityPolicy: {
       directives: {
@@ -167,12 +168,94 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         formAction: ["'self'"],
         scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
+        fontSrc: ["'self'"],
         imgSrc: ["'self'", "data:"],
         connectSrc: ["'self'"],
-        upgradeInsecureRequests: process.env.NODE_ENV === "production" ? [] : null,
+        upgradeInsecureRequests: isProdBoot ? [] : null,
       },
     },
+    frameguard: { action: "deny" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    crossOriginOpenerPolicy: { policy: "same-origin" },
+    crossOriginResourcePolicy: { policy: "same-origin" },
+    permittedCrossDomainPolicies: { permittedPolicies: "none" },
+    hsts: isProdBoot ? { maxAge: 31536000, includeSubDomains: true, preload: true } : false,
   });
+
+  // In-memory bounded revocation cache layered with durable store `revoked_sessions`
+  // so logout and session rotation invalidate replayed cookies immediately.
+  const revokedSessionCache = new Map<string, number>();
+  const authRateBuckets = new Map<string, number[]>();
+
+  async function revokeHumanSession(session: HumanSession | undefined, reason: string): Promise<void> {
+    const sid = session?.sessionId;
+    if (!sid || typeof sid !== "string" || sid.trim().length === 0) return;
+    const nowMs = clockNow();
+    const expiresAtMs =
+      typeof session.expiresAtMs === "number" && Number.isSafeInteger(session.expiresAtMs) && session.expiresAtMs > nowMs
+        ? session.expiresAtMs
+        : nowMs + 30 * 60 * 1000;
+    revokedSessionCache.set(sid, expiresAtMs);
+    if (revokedSessionCache.size > 4096) {
+      for (const [key, exp] of revokedSessionCache.entries()) {
+        if (exp <= nowMs) revokedSessionCache.delete(key);
+      }
+    }
+    if (opts.store.revokeSession) {
+      await opts.store.revokeSession({
+        sessionId: sid,
+        tenantId: session.tenantId ?? null,
+        userId: session.userId ?? session.subject ?? null,
+        reason,
+        revokedAtIso: new Date(nowMs).toISOString(),
+        expiresAtIso: new Date(expiresAtMs).toISOString(),
+      });
+    }
+  }
+
+  async function isHumanSessionRevoked(sessionId: string | undefined): Promise<boolean> {
+    if (!sessionId || typeof sessionId !== "string") return false;
+    const nowMs = clockNow();
+    const cachedExp = revokedSessionCache.get(sessionId);
+    if (cachedExp !== undefined) {
+      if (cachedExp > nowMs) return true;
+      revokedSessionCache.delete(sessionId);
+    }
+    if (opts.store.isSessionRevoked) {
+      const revoked = await opts.store.isSessionRevoked(sessionId, new Date(nowMs).toISOString());
+      if (revoked) {
+        revokedSessionCache.set(sessionId, nowMs + 30 * 60 * 1000);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function assertAuthRateLimit(bucketKey: string, maxRequests: number, windowMs: number): void {
+    const nowMs = clockNow();
+    const cutoff = nowMs - windowMs;
+    const existing = authRateBuckets.get(bucketKey) ?? [];
+    const recent = existing.filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      const oldest = recent[0] ?? nowMs;
+      const retryAfterMs = Math.max(1_000, oldest + windowMs - nowMs);
+      authRateBuckets.set(bucketKey, recent);
+      throw new HandrailError(
+        "RATE_LIMITED",
+        "Too many authentication attempts; please wait before retrying",
+        { retry_after_ms: retryAfterMs }
+      );
+    }
+    recent.push(nowMs);
+    authRateBuckets.set(bucketKey, recent);
+    if (authRateBuckets.size > 10_000) {
+      for (const [key, timestamps] of authRateBuckets.entries()) {
+        if (timestamps.length === 0 || (timestamps[timestamps.length - 1] ?? 0) <= cutoff) {
+          authRateBuckets.delete(key);
+        }
+      }
+    }
+  }
   const csrfUserInfo = (req: FastifyRequest): string =>
     req.cpSession?.identityId ?? req.cpSession?.subject ?? req.cpSession?.userId ?? "anonymous";
 
@@ -225,6 +308,21 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     const incomingTp = typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined;
     req.cpTrace = createTraceContext(parseTraceparent(incomingTp));
 
+    // Fetch Metadata CSRF defense-in-depth for cookie-authenticated browser mutations.
+    // External webhook deliveries and Bearer-authenticated machine calls are unaffected.
+    const method = req.method.toUpperCase();
+    const urlPath = req.url.split("?")[0] ?? "";
+    const isMutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+    const isProtectedApi = urlPath.startsWith("/auth/") || urlPath.startsWith("/v1/");
+    const isWebhook = urlPath.startsWith("/v1/billing/webhooks/");
+    const isBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
+    if (isMutating && isProtectedApi && !isWebhook && !isBearer) {
+      const secFetchSite = req.headers["sec-fetch-site"];
+      if (typeof secFetchSite === "string" && secFetchSite.toLowerCase() === "cross-site") {
+        throw new HandrailError("FORBIDDEN", "Cross-site browser mutations are blocked by Fetch Metadata policy");
+      }
+    }
+
     const raw = req.cookies?.["handrail_cp_session"];
     let parsed: HumanSession = {};
     if (raw) {
@@ -243,6 +341,18 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   app.addHook("onSend", async (req, reply, payload) => {
     if (req.cpTrace) {
       reply.header("traceparent", formatTraceparent(req.cpTrace));
+    }
+    if (!reply.getHeader("permissions-policy")) {
+      reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+    }
+    const urlPath = req.url.split("?")[0] ?? "";
+    if (urlPath.startsWith("/auth/") || urlPath.startsWith("/v1/")) {
+      if (!reply.getHeader("cache-control")) {
+        reply.header("Cache-Control", "private, no-store, max-age=0");
+      }
+      if (!reply.getHeader("pragma")) {
+        reply.header("Pragma", "no-cache");
+      }
     }
     return payload;
   });
@@ -284,6 +394,9 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       (sess.issuedAtMs ?? Number.MAX_SAFE_INTEGER) > nowMs + 60_000
     ) {
       throw new HandrailError("UNAUTHENTICATED", "Human session is expired or invalid");
+    }
+    if (await isHumanSessionRevoked(sess.sessionId)) {
+      throw new HandrailError("UNAUTHENTICATED", "Human session has been revoked; please sign in again");
     }
 
     if (isProd) {
@@ -433,7 +546,21 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     let roles: RbacRole[] = [user.role as RbacRole];
     if (opts.store.getMemberById) {
       const m = await opts.store.getMemberById(sess.tenantId, user.id, new Date(nowMs).toISOString());
-      if (m && m.roles.length > 0) roles = m.roles;
+      if (m) {
+        if (m.membership_status !== "active") {
+          throw new HandrailError("UNAUTHENTICATED", "Tenant membership is inactive or revoked");
+        }
+        if (m.roles.length > 0) {
+          roles = m.roles;
+        } else if (m.membership_id !== null) {
+          throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+        } else if (opts.store.listMemberRoles) {
+          const historicalBindings = await opts.store.listMemberRoles(sess.tenantId, user.id);
+          if (historicalBindings.length > 0) {
+            throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+          }
+        }
+      }
     }
     const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => roles.includes(r)) ?? (user.role as RbacRole);
     const human: AuthenticatedHuman = {
@@ -471,10 +598,21 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     ) {
       throw new HandrailError("UNAUTHENTICATED", "No active authenticated identity session");
     }
-    if (process.env.NODE_ENV === "production" && (sess.authMethod !== "oidc" || !opts.oidc)) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "Production identity access requires federated OIDC authentication");
+    if (await isHumanSessionRevoked(sess.sessionId)) {
+      throw new HandrailError("UNAUTHENTICATED", "Identity session has been revoked; please sign in again");
     }
-    const issuer = opts.oidc?.issuer ?? sess.issuer ?? null;
+    if (process.env.NODE_ENV === "production") {
+      if (sess.authMethod !== "oidc" || !opts.oidc) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "Production identity access requires federated OIDC authentication");
+      }
+      if (sess.issuer && sess.issuer !== opts.oidc.issuer) {
+        throw new HandrailError("UNAUTHENTICATED", "Session identity issuer does not match configured OIDC provider");
+      }
+    }
+    const issuer =
+      process.env.NODE_ENV === "production"
+        ? (opts.oidc?.issuer ?? null)
+        : (sess.issuer ?? opts.oidc?.issuer ?? null);
     if (issuer && opts.store.findActiveFederatedIdentityId) {
       const identityId = await opts.store.findActiveFederatedIdentityId(issuer, sess.subject);
       if (!identityId) {
@@ -483,13 +621,15 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       const verifiedEmail = opts.store.getIdentityVerifiedEmail
         ? await opts.store.getIdentityVerifiedEmail(identityId)
         : (sess.verifiedEmail ?? null);
+      const localDevMfa =
+        process.env.NODE_ENV !== "production" && sess.authMethod === "local_dev" && Boolean(sess.mfaVerified);
       return {
         identityId,
         subject: sess.subject,
         issuer,
         verifiedEmail,
-        mfaVerifiedViaIdp: Boolean(sess.mfaVerifiedViaIdp),
-        mfaVerifiedAtMs: sess.mfaVerifiedAtMs,
+        mfaVerifiedViaIdp: Boolean(sess.mfaVerifiedViaIdp) || localDevMfa,
+        mfaVerifiedAtMs: sess.mfaVerifiedAtMs ?? (localDevMfa ? sess.issuedAtMs : undefined),
       };
     }
     if (process.env.NODE_ENV !== "production" && sess.authMethod === "local_dev" && sess.userId && sess.tenantId) {
@@ -616,6 +756,9 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     requireFederatedIdentity,
     requireCsrf,
     csrfUserInfo,
+    revokeHumanSession,
+    isHumanSessionRevoked,
+    assertAuthRateLimit,
     requireEdge,
     recordUsageEventSafe,
   };

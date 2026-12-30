@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, LockKeyhole, Moon, Sun } from "lucide-react";
 import {
   consoleApi,
   ConsoleApiError,
   type AuthConfigInfo,
   type DemoStatusInfo,
+  type LocalAuthResponse,
   type SessionInfo,
 } from "../api";
 import { useTheme } from "../lib/theme";
@@ -23,20 +24,42 @@ function HandrailMark({ className = "h-4 w-4" }: { className?: string }) {
   );
 }
 
+function buildSafeOidcStartHref(pathname: string, search: string): string {
+  const candidate = `${pathname}${search}`;
+  if (
+    candidate.length > 1 &&
+    candidate.length <= 256 &&
+    candidate.startsWith("/") &&
+    !candidate.startsWith("//") &&
+    !candidate.startsWith("/auth/") &&
+    !candidate.includes("\\")
+  ) {
+    return `/auth/oidc/start?return_to=${encodeURIComponent(candidate)}`;
+  }
+  return "/auth/oidc/start";
+}
+
 export function SignInPage({
   demoStatus,
   onSessionChange,
+  onRefreshIdentity,
 }: {
   demoStatus: DemoStatusInfo | null;
   onSessionChange: (session: SessionInfo | null) => void;
+  onRefreshIdentity?: () => Promise<void>;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { theme, toggleTheme } = useTheme();
   const [authConfig, setAuthConfig] = useState<AuthConfigInfo | null>(null);
   const [authConfigError, setAuthConfigError] = useState<string | null>(null);
   const [tenantId, setTenantId] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [registerEmail, setRegisterEmail] = useState("");
+  const [registerPassword, setRegisterPassword] = useState("");
+  const [registerConfirm, setRegisterConfirm] = useState("");
+  const [localTab, setLocalTab] = useState<"signin" | "register">("signin");
   const [busyPersona, setBusyPersona] = useState<string | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
@@ -69,8 +92,26 @@ export function SignInPage({
     }
   }, [demoStatus, tenantId]);
 
-  const completeLogin = (session: SessionInfo) => {
-    onSessionChange(session);
+  const completeAuth = async (res: LocalAuthResponse) => {
+    if (res.tenant_id && res.id && res.role) {
+      onSessionChange({
+        authenticated: true,
+        id: res.id,
+        tenant_id: res.tenant_id,
+        role: res.role,
+        roles: res.roles,
+        permissions: res.permissions,
+        mfa_verified: res.mfa_verified,
+        synthetic_demo_mfa: res.synthetic_demo_mfa,
+        auth_method: res.auth_method,
+        subject: res.subject,
+      });
+      navigate("/", { replace: true });
+      return;
+    }
+    if (onRefreshIdentity) {
+      await onRefreshIdentity();
+    }
     navigate("/", { replace: true });
   };
 
@@ -79,7 +120,7 @@ export function SignInPage({
     setError(null);
     try {
       const session = await consoleApi.login(orgTenantId, email, secret);
-      completeLogin(session);
+      await completeAuth(session);
     } catch (err: unknown) {
       setError(
         err instanceof ConsoleApiError
@@ -96,8 +137,8 @@ export function SignInPage({
     setManualBusy(true);
     setError(null);
     try {
-      const session = await consoleApi.login(tenantId.trim(), username.trim(), password);
-      completeLogin(session);
+      const session = await consoleApi.login(tenantId.trim() || undefined, username.trim(), password);
+      await completeAuth(session);
     } catch (err: unknown) {
       setError(
         err instanceof ConsoleApiError
@@ -109,8 +150,32 @@ export function SignInPage({
     }
   };
 
+  const submitLocalRegister = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (registerPassword !== registerConfirm) {
+      setError("Passwords do not match.");
+      return;
+    }
+    setManualBusy(true);
+    setError(null);
+    try {
+      const res = await consoleApi.registerLocal(registerEmail.trim(), registerPassword);
+      await completeAuth(res);
+    } catch (err: unknown) {
+      setError(
+        err instanceof ConsoleApiError
+          ? `[${err.code}] ${err.message}`
+          : "Registration failed. Check the password requirements and try again."
+      );
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
   const canUseLocalLogin = authConfig?.local_login_enabled === true && authConfig.production_mode === false;
+  const canUseLocalRegister = canUseLocalLogin && authConfig?.local_registration_enabled !== false;
   const personas = demoStatus?.enabled && canUseLocalLogin ? demoStatus.personas : [];
+  const oidcHref = buildSafeOidcStartHref(location.pathname, location.search);
 
   return (
     <div className="min-h-screen bg-canvas text-ink flex flex-col">
@@ -159,7 +224,7 @@ export function SignInPage({
 
             {authConfig?.oidc_enabled ? (
               <a
-                href="/auth/oidc/start"
+                href={oidcHref}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-[13.5px] font-medium text-white transition-colors hover:bg-accent-hover"
               >
                 <LockKeyhole className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
@@ -228,48 +293,133 @@ export function SignInPage({
                   <span>Use local credentials</span>
                   <span className="text-[11.5px] text-ink-muted">{manualOpen ? "Hide" : "Show"}</span>
                 </summary>
-                <form onSubmit={(event) => void submitManualLogin(event)} className="mt-3.5 space-y-3">
-                  <label className="block text-[12px] font-medium text-ink-secondary">
-                    Organisation / tenant ID
-                    <input
-                      value={tenantId}
-                      onChange={(event) => setTenantId(event.target.value)}
-                      required
-                      className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
-                      placeholder="Tenant UUID"
-                    />
-                  </label>
-                  <label className="block text-[12px] font-medium text-ink-secondary">
-                    Username
-                    <input
-                      value={username}
-                      onChange={(event) => setUsername(event.target.value)}
-                      autoComplete="username"
-                      required
-                      className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
-                      placeholder="operator@example.com"
-                    />
-                  </label>
-                  <label className="block text-[12px] font-medium text-ink-secondary">
-                    Password
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                      autoComplete="current-password"
-                      required
-                      className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
-                      placeholder="Password"
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    disabled={manualBusy || busyPersona !== null}
-                    className="w-full rounded-lg bg-accent px-4 py-2 text-[13px] font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
-                  >
-                    {manualBusy ? "Signing in…" : "Sign in"}
-                  </button>
-                </form>
+
+                {canUseLocalRegister && (
+                  <div className="mt-3 inline-flex w-full rounded-lg border border-hairline bg-surface-subtle p-0.5 text-[12px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalTab("signin");
+                        setError(null);
+                      }}
+                      className={`flex-1 rounded-md py-1.5 font-medium transition-colors ${
+                        localTab === "signin"
+                          ? "bg-surface text-ink shadow-xs"
+                          : "text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      Sign in
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalTab("register");
+                        setError(null);
+                      }}
+                      className={`flex-1 rounded-md py-1.5 font-medium transition-colors ${
+                        localTab === "register"
+                          ? "bg-surface text-ink shadow-xs"
+                          : "text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      Create account
+                    </button>
+                  </div>
+                )}
+
+                {localTab === "signin" ? (
+                  <form onSubmit={(event) => void submitManualLogin(event)} className="mt-3.5 space-y-3">
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Organisation / tenant ID
+                      <input
+                        value={tenantId}
+                        onChange={(event) => setTenantId(event.target.value)}
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="Optional for email accounts"
+                      />
+                    </label>
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Username or email
+                      <input
+                        value={username}
+                        onChange={(event) => setUsername(event.target.value)}
+                        autoComplete="username"
+                        required
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="operator@example.com"
+                      />
+                    </label>
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Password
+                      <input
+                        type="password"
+                        value={password}
+                        onChange={(event) => setPassword(event.target.value)}
+                        autoComplete="current-password"
+                        required
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="Password"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={manualBusy || busyPersona !== null}
+                      className="w-full rounded-lg bg-accent px-4 py-2 text-[13px] font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
+                    >
+                      {manualBusy ? "Signing in…" : "Sign in"}
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={(event) => void submitLocalRegister(event)} className="mt-3.5 space-y-3">
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Work email
+                      <input
+                        type="email"
+                        value={registerEmail}
+                        onChange={(event) => setRegisterEmail(event.target.value)}
+                        autoComplete="email"
+                        required
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="you@company.com"
+                      />
+                    </label>
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Password
+                      <input
+                        type="password"
+                        value={registerPassword}
+                        onChange={(event) => setRegisterPassword(event.target.value)}
+                        autoComplete="new-password"
+                        minLength={12}
+                        maxLength={128}
+                        required
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="12+ chars, upper, lower, number, symbol"
+                      />
+                    </label>
+                    <label className="block text-[12px] font-medium text-ink-secondary">
+                      Confirm password
+                      <input
+                        type="password"
+                        value={registerConfirm}
+                        onChange={(event) => setRegisterConfirm(event.target.value)}
+                        autoComplete="new-password"
+                        minLength={12}
+                        maxLength={128}
+                        required
+                        className="mt-1 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                        placeholder="Re-enter password"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={manualBusy || busyPersona !== null}
+                      className="w-full rounded-lg bg-accent px-4 py-2 text-[13px] font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
+                    >
+                      {manualBusy ? "Creating account…" : "Create local account"}
+                    </button>
+                  </form>
+                )}
               </details>
             )}
 

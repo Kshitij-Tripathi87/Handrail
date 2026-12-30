@@ -3,7 +3,7 @@ import { MailPlus } from "lucide-react";
 import type { NotificationDeliveryInfo, OrganizationInvitationInfo } from "../../api";
 import { HUMAN_ROLE_DEFINITIONS } from "../../lib/roles";
 
-const HUMAN_ROLE_OPTIONS = ["auditor", "reviewer", "policy_admin", "security_admin", "org_owner"] as const;
+const HUMAN_ROLE_OPTIONS = ["auditor", "developer", "reviewer", "policy_admin", "security_admin", "org_owner"] as const;
 
 function inviteStatusBadge(status: OrganizationInvitationInfo["status"]): string {
   switch (status) {

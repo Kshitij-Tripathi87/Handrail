@@ -369,30 +369,38 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     });
 
     try {
-      // Auth config advertises OIDC enabled and local login disabled
+      // Auth config advertises OIDC enabled and local login/registration disabled
       const cfgRes = await prodApp.inject({ method: "GET", url: "/auth/config" });
       expect(cfgRes.statusCode).toBe(200);
       expect(cfgRes.json()).toEqual({
         oidc_enabled: true,
         local_login_enabled: false,
+        local_registration_enabled: false,
         production_mode: true,
         production_approvals_enabled: false,
         organization_membership_roles_enabled: false,
       });
 
-      // Local password login remains blocked in production. The request includes
-      // a valid browser CSRF token so the assertion exercises the production auth policy.
+      // Local password login and self-serve registration remain blocked in production.
       const anonymousCsrf = await prodApp.inject({ method: "GET", url: "/auth/csrf" });
+      const anonHeaders = {
+        cookie: extractCookieHeader(anonymousCsrf.headers["set-cookie"]),
+        "x-csrf-token": (anonymousCsrf.json() as { csrfToken: string }).csrfToken,
+      };
       const localLogin = await prodApp.inject({
         method: "POST",
         url: "/auth/login",
-        headers: {
-          cookie: extractCookieHeader(anonymousCsrf.headers["set-cookie"]),
-          "x-csrf-token": (anonymousCsrf.json() as { csrfToken: string }).csrfToken,
-        },
+        headers: anonHeaders,
         payload: { tenant_id: h.tenantAId, username: "reviewer", password: "correct-horse-battery" },
       });
       expect(localLogin.statusCode).toBe(503);
+      const localRegister = await prodApp.inject({
+        method: "POST",
+        url: "/auth/register",
+        headers: anonHeaders,
+        payload: { email: "newuser@partner.test", password: "StrongPassword!2026#" },
+      });
+      expect(localRegister.statusCode).toBe(503);
 
       // Step 1: OIDC start sets PKCE cookie and redirects to IdP
       const startRes = await prodApp.inject({ method: "GET", url: "/auth/oidc/start" });
@@ -712,8 +720,10 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       "/metrics",
       "/auth/config",
       "/auth/oidc/start",
+      "/auth/oidc/step-up",
       "/auth/oidc/callback",
       "/auth/me",
+      "/auth/register",
       "/v1/allowed-actions",
       "/v1/change-proposals",
       "/v1/change-proposals/{id}",
@@ -755,6 +765,8 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     }
 
     const requiredOperations: Array<[string, "get" | "post" | "put" | "patch" | "delete"]> = [
+      ["/auth/oidc/step-up", "get"],
+      ["/auth/register", "post"],
       ["/auth/login", "post"],
       ["/v1/agents/{id}/revoke", "post"],
       ["/v1/environments/{id}/kill-switch", "post"],

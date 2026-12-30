@@ -41,7 +41,7 @@ import {
   StatCell,
   StatStrip,
 } from "../components/ui/ConsolePrimitives";
-import { canManageSecurity } from "../lib/rbac";
+import { canManageIntegrations } from "../lib/rbac";
 
 const CATEGORY_META: Record<IntegrationCategory, { label: string; icon: typeof Plug }> = {
   agent_framework_mcp: { label: "Agent Frameworks & MCP", icon: Bot },
@@ -218,7 +218,7 @@ export function IntegrationsPage({
     );
   }
 
-  const isAdmin = canManageSecurity(session);
+  const isAdmin = canManageIntegrations(session);
   const activeCount = integrations.filter((i) => i.health_status !== "disconnected").length;
   const healthyCount = integrations.filter((i) => i.health_status === "healthy").length;
   const unverifiedCount = integrations.filter((i) => i.health_status === "unverified").length;
@@ -340,9 +340,9 @@ export function IntegrationsPage({
       )}
 
       {!isAdmin && (
-        <div className="rounded-xl border border-[#e4e7ec] bg-[#f9fafb] px-3.5 py-2.5 text-[12px] text-[#475467]">
-          Read-only view: registering or disconnecting integrations requires <code>security_admin</code> or{" "}
-          <code>org_owner</code> with fresh MFA. Any authenticated member may run a read-only health check.
+        <div className="rounded-xl border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12px] text-ink-secondary">
+          Read-only view: registering, testing, or disconnecting integrations requires <code>developer</code>,{" "}
+          <code>security_admin</code>, or <code>org_owner</code>.
         </div>
       )}
 
@@ -624,7 +624,7 @@ export function IntegrationsPage({
                           </td>
                           <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {item.health_status !== "disconnected" && (
+                              {isAdmin && item.health_status !== "disconnected" && (
                                 <button
                                   type="button"
                                   disabled={isTesting}

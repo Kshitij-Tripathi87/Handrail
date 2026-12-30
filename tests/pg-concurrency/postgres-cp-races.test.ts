@@ -117,6 +117,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig013);
     const mig014 = readFileSync(resolve(ROOT, "db/migrations/014_alerts_and_incidents.sql"), "utf8");
     await adminPool.query(mig014);
+    const mig015 = readFileSync(resolve(ROOT, "db/migrations/015_developer_role_and_session_revocation.sql"), "utf8");
+    await adminPool.query(mig015);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(

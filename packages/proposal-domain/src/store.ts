@@ -1621,6 +1621,31 @@ export interface ControlPlaneStore {
     actorId: string;
     actorRole: string;
   }): Promise<IncidentTimelineNoteRow | null>;
+
+  // Durable server-side session revocation & local-dev self-serve credentials
+  revokeSession?(params: {
+    sessionId: string;
+    tenantId?: string | null;
+    userId?: string | null;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void>;
+  isSessionRevoked?(sessionId: string, nowIso: string): Promise<boolean>;
+  purgeExpiredRevokedSessions?(nowIso: string): Promise<number>;
+  createLocalDevCredential?(params: {
+    identityId: string;
+    emailNormalized: string;
+    passwordHash: string;
+    nowIso: string;
+  }): Promise<void>;
+  getLocalDevCredentialByEmail?(emailNormalized: string): Promise<{
+    identity_id: string;
+    email_normalized: string;
+    password_hash: string;
+    created_at: string;
+    updated_at: string;
+  } | null>;
 }
 
 export interface AlertRuleRow {

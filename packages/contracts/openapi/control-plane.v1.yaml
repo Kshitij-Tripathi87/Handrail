@@ -154,12 +154,20 @@ components:
         duplicate: { type: boolean }
     LocalLoginRequest:
       type: object
-      required: [tenant_id, username, password]
+      required: [username, password]
       properties:
-        tenant_id: { type: string, minLength: 1 }
+        tenant_id: { type: string, format: uuid }
         username: { type: string, minLength: 1 }
         password: { type: string, format: password, writeOnly: true }
       description: Local development login only; this endpoint is disabled in production.
+    LocalRegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        password: { type: string, format: password, minLength: 12, maxLength: 128, writeOnly: true }
+      description: Local development self-serve account registration; strictly disabled in production.
     LocalLoginResponse:
       type: object
       required: [id, tenant_id, role, mfa_verified, subject]
@@ -249,9 +257,30 @@ paths:
   /auth/oidc/start:
     get:
       summary: Initiate OIDC Authorization Code + PKCE (S256) login
+      parameters:
+        - name: return_to
+          in: query
+          required: false
+          schema: { type: string, maxLength: 256 }
+          description: Optional relative in-app return path (sanitized against open redirects).
       responses:
         "302":
           description: Redirect to configured OIDC issuer authorization endpoint
+        "429":
+          description: Authentication rate limit exceeded
+  /auth/oidc/step-up:
+    get:
+      summary: Initiate fresh IdP MFA step-up ceremony (prompt=login, max_age=0)
+      parameters:
+        - name: return_to
+          in: query
+          required: false
+          schema: { type: string, maxLength: 256 }
+      responses:
+        "302":
+          description: Redirect to configured OIDC issuer authorization endpoint with fresh login/MFA
+        "429":
+          description: Authentication rate limit exceeded
   /auth/oidc/callback:
     get:
       summary: Complete OIDC callback and issue a session bound to the configured tenant identity
@@ -271,6 +300,22 @@ paths:
           description: Session established and redirected to /
         "401":
           description: Invalid state, nonce, issuer, audience, expiry, or signature
+  /auth/register:
+    post:
+      summary: Register a local development identity account (disabled in production)
+      description: Strictly disabled in NODE_ENV=production. Requires CSRF token and strong password.
+      security: [{ CsrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LocalRegisterRequest" }
+      responses:
+        "201": { description: Local development identity created and unbound session established }
+        "400": { description: Invalid email or password fails strength policy }
+        "409": { description: Account with this email already exists }
+        "429": { description: Registration rate limit exceeded }
+        "503": { description: Local registration disabled in production }
   /auth/login:
     post:
       summary: Authenticate a local development user and issue a signed human session cookie

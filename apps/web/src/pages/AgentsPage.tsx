@@ -36,7 +36,7 @@ import {
   StatStrip,
 } from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection, type EdgeConnectionAssessment } from "../lib/edgeStatus";
-import { canManageSecurity } from "../lib/rbac";
+import { canManageAgents, canManageSecurity } from "../lib/rbac";
 import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart } from "../lib/sdkSnippets";
 
 function edgeBadgeClass(tone: EdgeConnectionAssessment["tone"]): string {
@@ -209,6 +209,7 @@ export function AgentsPage({
   }
 
   const isAdmin = canManageSecurity(session);
+  const canManageAgentCreds = canManageAgents(session);
   const selectedEnv = envs.find((e) => e.id === envId) ?? envs[0];
   const origin =
     typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://handrail.example";
@@ -436,7 +437,7 @@ export function AgentsPage({
       ) : (
         <>
           {/* Register Scoped Agent Identity */}
-          {isAdmin ? (
+          {canManageAgentCreds ? (
             envs.length > 0 ? (
               <form
                 onSubmit={(e) => void handleRegister(e)}
@@ -594,9 +595,9 @@ export function AgentsPage({
                     <EmptyState
                       title="No registered agents yet"
                       description={
-                        isAdmin
+                        canManageAgentCreds
                           ? "Use the registration form above to create a scoped identity for your first AI agent."
-                          : "Ask an organization owner or security administrator to register an agent."
+                          : "Ask a developer, security administrator, or organization owner to register an agent."
                       }
                     />
                   </div>
@@ -642,7 +643,7 @@ export function AgentsPage({
                                   <span className="rounded-md border border-[#fedf89] bg-[#fffaeb] px-2 py-0.5 text-[11px] font-medium text-[#b54708]">
                                     Expired
                                   </span>
-                                ) : isAdmin ? (
+                                ) : canManageAgentCreds ? (
                                   <div className="flex items-center gap-2">
                                     <span className="rounded-md border border-[#abefc6] bg-[#ecfdf3] px-2 py-0.5 text-[11px] font-medium text-[#067647]">
                                       Active

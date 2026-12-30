@@ -43,9 +43,25 @@ export function SettingsPage({
     setBusy(true);
     setErr(null);
     try {
-      const s = await consoleApi.login(tenantId.trim(), username.trim(), password);
-      onSessionChange(s);
-      setMsg(`Signed in as ${s.subject} (${s.role})`);
+      const s = await consoleApi.login(tenantId.trim() || undefined, username.trim(), password);
+      if (s.id && s.tenant_id && s.role) {
+        onSessionChange({
+          authenticated: true,
+          id: s.id,
+          tenant_id: s.tenant_id,
+          role: s.role,
+          roles: s.roles,
+          permissions: s.permissions,
+          mfa_verified: s.mfa_verified,
+          synthetic_demo_mfa: s.synthetic_demo_mfa,
+          auth_method: s.auth_method,
+          subject: s.subject,
+        });
+        setMsg(`Signed in as ${s.subject} (${s.role})`);
+      } else {
+        onSessionChange(null);
+        setMsg(`Signed in as ${s.subject} — select or create an organization to continue.`);
+      }
     } catch (error: unknown) {
       setErr(error instanceof ConsoleApiError ? `[${error.code}] ${error.message}` : "Login failed");
     } finally {
@@ -58,8 +74,21 @@ export function SettingsPage({
     setErr(null);
     try {
       const s = await consoleApi.login(tId, user, pw);
-      onSessionChange(s);
-      setMsg(`Signed in as ${s.subject} (${s.role})`);
+      if (s.id && s.tenant_id && s.role) {
+        onSessionChange({
+          authenticated: true,
+          id: s.id,
+          tenant_id: s.tenant_id,
+          role: s.role,
+          roles: s.roles,
+          permissions: s.permissions,
+          mfa_verified: s.mfa_verified,
+          synthetic_demo_mfa: s.synthetic_demo_mfa,
+          auth_method: s.auth_method,
+          subject: s.subject,
+        });
+        setMsg(`Signed in as ${s.subject} (${s.role})`);
+      }
     } catch (error: unknown) {
       setErr(error instanceof ConsoleApiError ? `[${error.code}] ${error.message}` : "Demo sign-in failed");
     } finally {

@@ -68,6 +68,7 @@ export interface OidcPkceTransaction {
   nonce: string;
   codeVerifier: string;
   codeChallenge: string;
+  returnTo?: string;
   issuedAtMs: number;
   expiresAtMs: number;
 }
@@ -88,6 +89,26 @@ const MAX_PKCE_TRANSACTION_TTL_MS = 10 * 60 * 1000;
 const PKCE_NONCE_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 const PKCE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
 const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Strictly sanitize a post-login redirect path to eliminate open-redirect attacks.
+ * Only relative in-app paths starting with a single '/' (excluding '/auth/*' loops,
+ * protocol-relative '//', backslashes, schemes, and control chars) are accepted.
+ */
+export function sanitizeReturnToPath(raw: unknown): string {
+  if (typeof raw !== "string") return "/";
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return "/";
+  if (!trimmed.startsWith("/")) return "/";
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return "/";
+  if (trimmed.includes("\\") || trimmed.includes("://")) return "/";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return "/";
+  }
+  if (trimmed === "/auth" || trimmed.startsWith("/auth/")) return "/";
+  return trimmed;
+}
 
 /**
  * Validate the shape and cryptographic relationship of the signed browser transaction.
@@ -129,10 +150,17 @@ export function isValidOidcPkceTransaction(
   const expectedChallenge = createHash("sha256")
     .update(tx.codeVerifier, "ascii")
     .digest("base64url");
+  if (tx.returnTo !== undefined && sanitizeReturnToPath(tx.returnTo) !== tx.returnTo) {
+    return false;
+  }
   return expectedChallenge === tx.codeChallenge;
 }
 
-export function createPkceTransaction(nowMs = Date.now(), ttlMs = MAX_PKCE_TRANSACTION_TTL_MS): OidcPkceTransaction {
+export function createPkceTransaction(
+  nowMs = Date.now(),
+  ttlMs = MAX_PKCE_TRANSACTION_TTL_MS,
+  returnTo?: unknown
+): OidcPkceTransaction {
   if (!Number.isSafeInteger(nowMs) || !Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > MAX_PKCE_TRANSACTION_TTL_MS) {
     throw new Error("OIDC PKCE transaction clock and TTL must be safe integers within the 10-minute limit");
   }
@@ -143,6 +171,7 @@ export function createPkceTransaction(nowMs = Date.now(), ttlMs = MAX_PKCE_TRANS
     nonce: randomBytes(24).toString("base64url"),
     codeVerifier,
     codeChallenge,
+    returnTo: sanitizeReturnToPath(returnTo),
     issuedAtMs: nowMs,
     expiresAtMs: nowMs + ttlMs,
   };
@@ -232,7 +261,10 @@ export class OidcClient {
     return this.discoveryCache;
   }
 
-  async buildAuthorizationUrl(tx: OidcPkceTransaction): Promise<string> {
+  async buildAuthorizationUrl(
+    tx: OidcPkceTransaction,
+    options?: { prompt?: "login"; maxAge?: number }
+  ): Promise<string> {
     const endpoints = await this.resolveEndpoints();
     const url = new URL(endpoints.authorization_endpoint);
     url.searchParams.set("response_type", "code");
@@ -243,6 +275,12 @@ export class OidcClient {
     url.searchParams.set("nonce", tx.nonce);
     url.searchParams.set("code_challenge", tx.codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
+    if (options?.prompt) {
+      url.searchParams.set("prompt", options.prompt);
+    }
+    if (typeof options?.maxAge === "number" && Number.isSafeInteger(options.maxAge) && options.maxAge >= 0) {
+      url.searchParams.set("max_age", String(options.maxAge));
+    }
     return url.toString();
   }
 

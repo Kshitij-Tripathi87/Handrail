@@ -340,6 +340,14 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
         .filter(Boolean)
         .join("; ");
 
+      // Session rotation on org switch revokes the old pre-switch cookie immediately
+      const replayedPreSwitch = await env.app.inject({
+        method: "GET",
+        url: "/auth/me",
+        headers: { cookie: aliceTenantACookie },
+      });
+      expect(replayedPreSwitch.statusCode).toBe(401);
+
       const meInB = await env.app.inject({ method: "GET", url: "/auth/me", headers: { cookie: aliceTenantBCookie } });
       expect(meInB.statusCode).toBe(200);
       expect(meInB.json().tenant_id).toBe(h.tenantBId);
@@ -355,9 +363,27 @@ describe("Hosted Commercial Control Plane MVP — Gates G1, G2, G3, G4, G5 (Mast
       });
       expect(setRolesRes.statusCode).toBe(200);
 
+      // Establish a fresh active session bound to tenantA before expiry
+      const aliceActiveSessionA = await env.oidcLogin({
+        sub: "alice-sub",
+        email: "alice@partner.example",
+        emailVerified: true,
+        withMfa: true,
+      });
+      const preExpiryMeA = await env.app.inject({
+        method: "GET",
+        url: "/auth/me",
+        headers: { cookie: aliceActiveSessionA.cookie },
+      });
+      expect(preExpiryMeA.statusCode).toBe(200);
+
       // Advance clock past role expiry (still inside 15-min MFA & 30-min session window)
       h.clock.advanceByMs(120_000);
-      const expiredMeA = await env.app.inject({ method: "GET", url: "/auth/me", headers: { cookie: aliceTenantACookie } });
+      const expiredMeA = await env.app.inject({
+        method: "GET",
+        url: "/auth/me",
+        headers: { cookie: aliceActiveSessionA.cookie },
+      });
       expect(expiredMeA.statusCode).toBe(403);
 
       const suspendSeat = await env.app.inject({

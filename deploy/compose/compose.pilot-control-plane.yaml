@@ -31,6 +31,7 @@ services:
       - ../../db/migrations/012_durable_restart_recovery.sql:/docker-entrypoint-initdb.d/012_durable_restart_recovery.sql:ro
       - ../../db/migrations/013_integrations_registry.sql:/docker-entrypoint-initdb.d/013_integrations_registry.sql:ro
       - ../../db/migrations/014_alerts_and_incidents.sql:/docker-entrypoint-initdb.d/014_alerts_and_incidents.sql:ro
+      - ../../db/migrations/015_developer_role_and_session_revocation.sql:/docker-entrypoint-initdb.d/015_developer_role_and_session_revocation.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/999_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]

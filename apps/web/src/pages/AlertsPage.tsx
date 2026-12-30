@@ -39,7 +39,7 @@ import {
 } from "../components/ui/ConsolePrimitives";
 import { RowActionMenu, type RowActionItem } from "../components/ui/RowActionMenu";
 import { cleanOperationalTitle, formatActorName, initialsForActor } from "../lib/formatters";
-import { canManageSecurity, hasAnyRole } from "../lib/rbac";
+import { canManageSecurity, canRespondToAlerts } from "../lib/rbac";
 
 const RULE_TYPE_LABELS: Record<AlertRuleType, string> = {
   edge_offline: "Edge offline or stale heartbeat",
@@ -267,7 +267,7 @@ export function AlertsPage({
   }
 
   const isAdmin = canManageSecurity(session);
-  const canRespond = hasAnyRole(session, "reviewer", "security_admin", "org_owner");
+  const canRespond = canRespondToAlerts(session);
   const summary = data?.summary;
   const rules = data?.rules ?? [];
 
@@ -278,15 +278,17 @@ export function AlertsPage({
         meta={summary ? <span className="tabular-nums">{summary.enabled_rules_count} active rule(s)</span> : undefined}
         actions={
           <>
-            <button
-              type="button"
-              disabled={evaluating || loading}
-              onClick={() => void handleEvaluate()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors"
-            >
-              <Play className="w-3.5 h-3.5 text-accent-ink" strokeWidth={1.5} />
-              <span>{evaluating ? "Evaluating…" : "Evaluate rules"}</span>
-            </button>
+            {canRespond && (
+              <button
+                type="button"
+                disabled={evaluating || loading}
+                onClick={() => void handleEvaluate()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors"
+              >
+                <Play className="w-3.5 h-3.5 text-accent-ink" strokeWidth={1.5} />
+                <span>{evaluating ? "Evaluating…" : "Evaluate rules"}</span>
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"

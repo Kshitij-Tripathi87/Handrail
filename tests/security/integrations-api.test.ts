@@ -76,11 +76,19 @@ describe("Integration Manifest & Connector Health Registry API (Slice 4 security
     expect(pgRec.capabilities.verify).toBe(true);
     expect(pgRec.secret_ref).toBe("edge_secret://staging/crm-pg-readonly");
 
-    // 4. Health check BEFORE any Edge heartbeat -> truthfully DEGRADED (never falsely healthy!)
-    const preHbTest = await h.app.inject({
+    // 4. Read-only auditor is FORBIDDEN from mutating connector health checks (OWASP API5)
+    const auditorTest = await h.app.inject({
       method: "POST",
       url: `/v1/integrations/${pgRec.id}/test`,
       headers: { cookie: auditor.cookieHeader, "x-csrf-token": auditor.csrfToken },
+    });
+    expect(auditorTest.statusCode).toBe(403);
+
+    // 4b. Authorized health check BEFORE any Edge heartbeat -> truthfully DEGRADED (never falsely healthy!)
+    const preHbTest = await h.app.inject({
+      method: "POST",
+      url: `/v1/integrations/${pgRec.id}/test`,
+      headers: { cookie: owner.cookieHeader, "x-csrf-token": owner.csrfToken },
     });
     expect(preHbTest.statusCode).toBe(200);
     expect(preHbTest.json().health_status).toBe("degraded");

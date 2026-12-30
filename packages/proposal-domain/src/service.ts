@@ -23,6 +23,7 @@ import {
   EnrollEdgeRequestSchema,
   getIntegrationManifest,
   HandrailError,
+  hasHumanPermission,
   HumanRbacRole,
   INTEGRATION_MANIFEST_CATALOG,
   ReconcileProposalRequestSchema,
@@ -46,6 +47,7 @@ import {
   type AgentRunUsage,
   type EdgeTaskAssignment,
   type EvidenceBundleV2,
+  type HumanPermission,
   type ProposalEvidenceStatusSummary,
   type ProposalState,
   type RbacRole,
@@ -150,6 +152,10 @@ export interface AuthenticatedHuman {
 
 export function hasAuthenticatedHumanRole(human: AuthenticatedHuman, ...allowed: RbacRole[]): boolean {
   return allowed.some((role) => human.roles?.includes(role) ?? human.role === role);
+}
+
+export function hasAuthenticatedHumanPermission(human: AuthenticatedHuman, permission: HumanPermission): boolean {
+  return hasHumanPermission(human.roles ?? [human.role], permission);
 }
 
 export class ControlPlaneService {
@@ -1418,9 +1424,7 @@ export class ControlPlaneService {
   }
 
   async revokeAgent(human: AuthenticatedHuman, agentId: string) {
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke agent tokens");
-    }
+    this.assertHumanPermissionForAction(human, "agents.manage", "revoke agent tokens");
     const nowIso = this.now().toISOString();
     const ok = await this.store.revokeAgent(human.tenantId, agentId, nowIso);
     if (!ok) throw new HandrailError("NOT_FOUND", "Agent not found");
@@ -3280,6 +3284,23 @@ export class ControlPlaneService {
     }
   }
 
+  private assertHumanPermissionForAction(
+    human: AuthenticatedHuman,
+    permission: HumanPermission,
+    actionLabel: string,
+    options: { requireFreshMfa?: boolean } = {}
+  ): void {
+    if (!hasAuthenticatedHumanPermission(human, permission)) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Insufficient permissions (${permission}) to ${actionLabel}`
+      );
+    }
+    if (options.requireFreshMfa && !human.mfaVerified) {
+      throw new HandrailError("FORBIDDEN", `Fresh MFA verification is required to ${actionLabel}`);
+    }
+  }
+
   async listIdentityOrganizations(identityId: string) {
     if (!this.store.listIdentityOrganizations) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Identity discovery storage is unavailable");
@@ -3844,7 +3865,7 @@ export class ControlPlaneService {
   }
 
   async registerAgent(human: AuthenticatedHuman, rawBody: unknown) {
-    this.assertOrgAdminWithFreshMfa(human, "register agent identities");
+    this.assertHumanPermissionForAction(human, "agents.manage", "register agent identities", { requireFreshMfa: true });
     await this.assertOrganizationActiveForOperations(human.tenantId, "register agent identities");
     const parsed = RegisterAgentRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -4253,7 +4274,7 @@ export class ControlPlaneService {
   }
 
   async createIntegration(human: AuthenticatedHuman, rawBody: unknown) {
-    this.assertOrgAdminWithFreshMfa(human, "register integrations");
+    this.assertHumanPermissionForAction(human, "integrations.manage", "register integrations", { requireFreshMfa: true });
     await this.assertOrganizationActiveForOperations(human.tenantId, "register integrations");
     const parsed = CreateIntegrationRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -4325,6 +4346,7 @@ export class ControlPlaneService {
   }
 
   async testIntegrationHealth(human: AuthenticatedHuman, integrationId: string) {
+    this.assertHumanPermissionForAction(human, "integrations.manage", "run integration health checks");
     if (!this.store.getIntegrationById || !this.store.recordIntegrationHealthCheckAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
     }
@@ -4369,7 +4391,7 @@ export class ControlPlaneService {
   }
 
   async disconnectIntegration(human: AuthenticatedHuman, integrationId: string, rawBody: unknown) {
-    this.assertOrgAdminWithFreshMfa(human, "disconnect integrations");
+    this.assertHumanPermissionForAction(human, "integrations.manage", "disconnect integrations", { requireFreshMfa: true });
     const parsed = DisconnectIntegrationRequestSchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid disconnect payload");
@@ -4399,12 +4421,7 @@ export class ControlPlaneService {
   // Deterministic Alerts & Auditable Incidents (Slice 6)
   // ---------------------------------------------------------------------------
   private assertOperationalResponder(human: AuthenticatedHuman, actionLabel: string): void {
-    if (!hasAuthenticatedHumanRole(human, "reviewer", "security_admin", "org_owner")) {
-      throw new HandrailError(
-        "FORBIDDEN",
-        `Only reviewer, security_admin, or org_owner can ${actionLabel}`
-      );
-    }
+    this.assertHumanPermissionForAction(human, "alerts.respond", actionLabel);
   }
 
   async getAlertsOverview(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
@@ -4490,6 +4507,7 @@ export class ControlPlaneService {
   }
 
   async evaluateAlertRules(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    this.assertHumanPermissionForAction(human, "alerts.respond", "evaluate alert rules");
     if (options.environmentId) {
       const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
       if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");

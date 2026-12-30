@@ -131,6 +131,7 @@ export class ConsoleApiError extends Error {
 export interface AuthConfigInfo {
   oidc_enabled: boolean;
   local_login_enabled: boolean;
+  local_registration_enabled?: boolean;
   production_mode: boolean;
   production_approvals_enabled: boolean;
   organization_membership_roles_enabled: boolean;
@@ -142,6 +143,22 @@ export interface SessionInfo {
   tenant_id: string;
   role: string;
   roles?: string[];
+  permissions?: string[];
+  mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
+  auth_method?: "local_dev" | "oidc";
+  subject: string;
+}
+
+export interface LocalAuthResponse {
+  authenticated: boolean;
+  id: string | null;
+  identity_id?: string | null;
+  tenant_id: string | null;
+  role: string | null;
+  roles?: string[];
+  permissions?: string[];
+  verified_email?: string;
   mfa_verified: boolean;
   synthetic_demo_mfa?: boolean;
   auth_method?: "local_dev" | "oidc";
@@ -529,7 +546,7 @@ export interface DemoStatusInfo {
 }
 
 async function fetchCsrfToken(): Promise<string> {
-  const res = await fetch("/auth/csrf", { credentials: "include" });
+  const res = await fetch("/auth/csrf", { credentials: "same-origin" });
   if (!res.ok) throw new ConsoleApiError(res.status, "INTERNAL_ERROR", "Failed to fetch CSRF token");
   const json = (await res.json()) as { csrfToken: string };
   return json.csrfToken;
@@ -552,7 +569,7 @@ async function requestJson<T>(
 
   const res = await fetch(url, {
     method,
-    credentials: "include",
+    credentials: "same-origin",
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -576,8 +593,17 @@ export const consoleApi = {
   authConfig: () => requestJson<AuthConfigInfo>("GET", "/auth/config"),
   identity: () => requestJson<IdentitySessionInfo>("GET", "/auth/identity"),
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
-  login: (tenantId: string, username: string, password: string) =>
-    requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }, true),
+  login: (tenantId: string | undefined, username: string, password: string) =>
+    requestJson<LocalAuthResponse>(
+      "POST",
+      "/auth/login",
+      tenantId && tenantId.trim().length > 0
+        ? { tenant_id: tenantId.trim(), username, password }
+        : { username, password },
+      true
+    ),
+  registerLocal: (email: string, password: string) =>
+    requestJson<LocalAuthResponse>("POST", "/auth/register", { email, password }, true),
   logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
   listProposals: (status?: ProposalState, environmentId?: string) => {
     const params = new URLSearchParams();
@@ -1013,7 +1039,7 @@ export const consoleApi = {
     ),
   getDemoStatus: async (): Promise<DemoStatusInfo | null> => {
     try {
-      const res = await fetch("/demo/status", { credentials: "include" });
+      const res = await fetch("/demo/status", { credentials: "same-origin" });
       if (!res.ok) return null;
       return (await res.json()) as DemoStatusInfo;
     } catch {

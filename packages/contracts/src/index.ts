@@ -143,6 +143,7 @@ export * from "./errors.js";
 export * from "./change-proposal.js";
 export * from "./agent-run.js";
 export * from "./organizations.js";
+export * from "./permissions.js";
 export * from "./checkpoint.js";
 export * from "./console.js";
 export * from "./integrations.js";

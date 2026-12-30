@@ -11,6 +11,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
+    "clean": "node scripts/clean-caches.mjs",
     "demo:live": "pnpm --filter @handrail/tests demo:live"
   },
   "devDependencies": {

@@ -1,5 +1,5 @@
 export interface RoleDefinition {
-  key: "org_owner" | "security_admin" | "policy_admin" | "reviewer" | "auditor";
+  key: "org_owner" | "security_admin" | "policy_admin" | "reviewer" | "developer" | "auditor";
   label: string;
   summary: string;
   capabilities: string;
@@ -11,6 +11,12 @@ export const HUMAN_ROLE_DEFINITIONS: readonly RoleDefinition[] = [
     label: "Auditor",
     summary: "Read-only governance and evidence viewer",
     capabilities: "Inspect proposals, policies, Edges, audit trails, and export evidence bundles. Zero write or approval rights.",
+  },
+  {
+    key: "developer",
+    label: "Developer",
+    summary: "Agent and integration builder (least-privilege)",
+    capabilities: "Register/revoke agent identities, manage integration manifests, and simulate policies. Cannot approve proposals, change policies, export audit logs, or manage billing/members.",
   },
   {
     key: "reviewer",
@@ -34,7 +40,7 @@ export const HUMAN_ROLE_DEFINITIONS: readonly RoleDefinition[] = [
     key: "org_owner",
     label: "Organization Owner",
     summary: "Full organization lifecycle and role governance",
-    capabilities: "All security and policy administration plus organization lifecycle (suspend/close) and granting/revoking org_owner roles.",
+    capabilities: "All security and policy administration plus organization lifecycle (suspend/close), billing, and granting/revoking org_owner roles.",
   },
 ] as const;
 

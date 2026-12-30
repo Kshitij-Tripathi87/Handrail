@@ -3,7 +3,7 @@ import {
   BillingCancelRequestSchema,
   BillingCheckoutRequestSchema,
 } from "@handrail/billing-contracts";
-import { HandrailError } from "@handrail/contracts";
+import { assertHumanPermission, HandrailError } from "@handrail/contracts";
 import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
 import type { ControlPlaneRouteContext } from "./context.js";
 
@@ -16,6 +16,7 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
   // ---------------------------------------------------------------------------
   app.get("/v1/organizations/:id/usage", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "billing.read", "view organization usage");
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
     const nowIso = new Date(clockNow()).toISOString();
@@ -72,6 +73,7 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
 
   app.get("/v1/organizations/:id/subscription", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "billing.read", "view organization subscription");
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
     const nowIso = new Date(clockNow()).toISOString();

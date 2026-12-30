@@ -250,6 +250,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasRecoverySchema: boolean;
   private readonly hasIntegrationsSchema: boolean;
   private readonly hasAlertsSchema: boolean;
+  private readonly hasRevokedSessionsSchema: boolean;
+  private readonly hasLocalDevCredentialsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -281,6 +283,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       hasTable("alert_instances") &&
       hasTable("incidents") &&
       hasTable("incident_timeline_notes");
+    this.hasRevokedSessionsSchema = hasTable("revoked_sessions");
+    this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -6931,5 +6935,107 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       return n;
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Durable Server-Side Session Revocation & Local-Dev Self-Serve Credentials
+  // ---------------------------------------------------------------------------
+  async revokeSession(params: {
+    sessionId: string;
+    tenantId?: string | null;
+    userId?: string | null;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void> {
+    if (!this.hasRevokedSessionsSchema) return;
+    this.db
+      .prepare(
+        `INSERT INTO revoked_sessions (session_id, tenant_id, user_id, reason, revoked_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (session_id) DO NOTHING`
+      )
+      .run(
+        params.sessionId,
+        params.tenantId ?? null,
+        params.userId ?? null,
+        params.reason,
+        params.revokedAtIso,
+        params.expiresAtIso
+      );
+  }
+
+  async isSessionRevoked(sessionId: string, nowIso: string): Promise<boolean> {
+    if (!this.hasRevokedSessionsSchema) return false;
+    const row = this.db
+      .prepare(`SELECT session_id FROM revoked_sessions WHERE session_id = ? AND expires_at > ? LIMIT 1`)
+      .get(sessionId, nowIso) as { session_id?: string } | undefined;
+    return Boolean(row?.session_id);
+  }
+
+  async purgeExpiredRevokedSessions(nowIso: string): Promise<number> {
+    if (!this.hasRevokedSessionsSchema) return 0;
+    const res = this.db.prepare(`DELETE FROM revoked_sessions WHERE expires_at <= ?`).run(nowIso);
+    return Number(res.changes);
+  }
+
+  async createLocalDevCredential(params: {
+    identityId: string;
+    emailNormalized: string;
+    passwordHash: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasLocalDevCredentialsSchema) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Local credential storage is unavailable; apply db/sqlite/013_developer_role_and_session_revocation.sql"
+      );
+    }
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO local_dev_credentials (identity_id, email_normalized, password_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.identityId,
+          params.emailNormalized.trim().toLowerCase(),
+          params.passwordHash,
+          params.nowIso,
+          params.nowIso
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        throw new HandrailError("STATE_CONFLICT", "An account with this email already exists");
+      }
+      throw err;
+    }
+  }
+
+  async getLocalDevCredentialByEmail(emailNormalized: string): Promise<{
+    identity_id: string;
+    email_normalized: string;
+    password_hash: string;
+    created_at: string;
+    updated_at: string;
+  } | null> {
+    if (!this.hasLocalDevCredentialsSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT identity_id, email_normalized, password_hash, created_at, updated_at
+         FROM local_dev_credentials
+         WHERE email_normalized = ?
+         LIMIT 1`
+      )
+      .get(emailNormalized.trim().toLowerCase()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      identity_id: String(row.identity_id),
+      email_normalized: String(row.email_normalized),
+      password_hash: String(row.password_hash),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
   }
 }

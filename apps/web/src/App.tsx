@@ -213,7 +213,13 @@ function ConsoleShell({
     );
   }
   if (!session && !unboundIdentity) {
-    return <SignInPage demoStatus={demoStatus} onSessionChange={onSessionChange} />;
+    return (
+      <SignInPage
+        demoStatus={demoStatus}
+        onSessionChange={onSessionChange}
+        onRefreshIdentity={onRefreshIdentity}
+      />
+    );
   }
 
   return (
