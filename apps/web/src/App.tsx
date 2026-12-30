@@ -308,7 +308,10 @@ function ConsoleShell({
                   />
                 }
               />
-              <Route path="/policies" element={<PoliciesPage session={session} />} />
+              <Route
+                path="/policies"
+                element={<PoliciesPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
               <Route
                 path="/systems"
                 element={<SystemsPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
@@ -334,7 +337,10 @@ function ConsoleShell({
                 element={<OrganizationPage session={session} onSessionChange={onSessionChange} />}
               />
               <Route path="/billing" element={<BillingPage session={session} />} />
-              <Route path="/evidence" element={<EvidencePage session={session} />} />
+              <Route
+                path="/evidence"
+                element={<EvidencePage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
               <Route
                 path="/settings"
                 element={

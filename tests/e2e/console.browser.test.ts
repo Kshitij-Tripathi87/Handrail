@@ -634,12 +634,16 @@ describe("real Chromium shadow observer console", () => {
         local.close();
       }
 
-      // 4. Deterministic Policy Simulation on /policies
+      // 4. Deterministic Policy Simulation & Version History / Diff on /policies (Slice 5)
       await nav.getByRole("link", { name: "Policies", exact: true }).click();
       await page.getByRole("button", { name: /Simulate policy/i }).click();
       await page.getByText(/Decision: REQUIRE_APPROVAL/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "policies-editor-simulator.png"), fullPage: true });
+      await page.getByRole("button", { name: /Version History & Diff/i }).click();
+      await page.getByText(/Signed Policy Version History/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "policies-version-history.png"), fullPage: true });
 
-      // 5. Usage & Billing clarity + Evidence + Team & Access Console & Gate G7 boundary verification
+      // 5. Usage & Billing clarity + Evidence & Verification (Slice 5) + Team & Access Console & Gate G7 boundary verification
       await nav.getByRole("link", { name: "Usage & Billing", exact: true }).click();
       await page.getByRole("heading", { name: /Usage & Billing/i }).waitFor({ state: "visible", timeout: 10_000 });
       await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
@@ -647,6 +651,9 @@ describe("real Chromium shadow observer console", () => {
       await nav.getByRole("link", { name: "Evidence & Verification", exact: true }).click();
       await page.getByText(/Verification Boundary & Public-Key Trust Bootstrap/i).waitFor({ state: "visible", timeout: 10_000 });
       expect(await page.getByText(/--hmac-secret-file/i).count()).toBe(0);
+      await page.getByRole("button", { name: "5 truths" }).first().click();
+      await page.getByText("Evidence Assurance — Five Separate Truths").waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "evidence-verification.png"), fullPage: true });
 
       await nav.getByRole("link", { name: "Team & Access", exact: true }).click();
       await page.getByText("Veridian Labs").first().waitFor({ state: "visible", timeout: 10_000 });

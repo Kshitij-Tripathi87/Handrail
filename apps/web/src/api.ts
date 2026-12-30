@@ -36,6 +36,44 @@ export type {
   IntegrationRecord,
 };
 
+export interface PolicyVersionHistoryItem {
+  id: string;
+  environment_id: string;
+  version: number;
+  digest: string;
+  kid: string;
+  valid_until: string;
+  published_by: string;
+  published_at: string;
+  rules: Record<string, unknown>;
+}
+
+export interface PolicyVersionsResponse {
+  environment_id: string;
+  environment_name: string;
+  write_enabled: boolean;
+  active_version: number | null;
+  versions: PolicyVersionHistoryItem[];
+}
+
+export interface EvidenceSigningKeyInfo {
+  kid: string;
+  public_key_pem: string;
+  purpose: string;
+  status: string;
+  not_before: string | null;
+  not_after: string | null;
+  revoked_at: string | null;
+  compromised_at: string | null;
+  revocation_reason: string | null;
+  created_at: string;
+}
+
+export interface EvidenceKeysResponse {
+  keys: EvidenceSigningKeyInfo[];
+  limitations: string[];
+}
+
 export interface IntegrationListResponse {
   integrations: IntegrationRecord[];
   catalog: IntegrationManifest[];
@@ -877,6 +915,9 @@ export const consoleApi = {
         opts.forensic ? "?forensic=true" : ""
       }`
     ),
+  listPolicyVersions: (environmentId: string) =>
+    requestJson<PolicyVersionsResponse>("GET", `/v1/policies/${encodeURIComponent(environmentId)}/versions`),
+  listEvidenceKeys: () => requestJson<EvidenceKeysResponse>("GET", "/v1/evidence/keys"),
   getEvidenceStatusBatch: (proposalIds: string[]) =>
     requestJson<{ statuses: Record<string, ProposalEvidenceStatusSummary> }>(
       "GET",

@@ -286,21 +286,21 @@ export function EvidenceAssurancePanel({
   return (
     <section
       aria-label="Evidence assurance dimensions"
-      className="rounded-md border border-slate-200 bg-white p-4 space-y-3"
+      className="console-card p-4 space-y-3"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+          <h3 className="text-[13px] font-semibold text-[#101828] flex items-center gap-1.5">
             {truths?.event_chain.state === "INVALID" ||
             truths?.witness_freshness.state === "FORK_DETECTED" ||
             truths?.witness_freshness.state === "ROLLBACK_DETECTED" ? (
-              <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" aria-hidden="true" />
+              <ShieldAlert className="w-4 h-4 text-[#b42318] shrink-0" aria-hidden="true" />
             ) : (
-              <ShieldCheck className="w-4 h-4 text-[#0b5cad] shrink-0" aria-hidden="true" />
+              <ShieldCheck className="w-4 h-4 text-[#1d4ed8] shrink-0" aria-hidden="true" />
             )}
             Evidence Assurance — Five Separate Truths
           </h3>
-          <p className="text-[11px] text-slate-600 mt-0.5">
+          <p className="text-[12px] text-[#667085] mt-0.5">
             Each dimension below is verified independently by the server. A target receipt does not prove readback, and
             an internal hash chain does not prove external checkpointing or witness freshness.
           </p>
@@ -310,7 +310,7 @@ export function EvidenceAssurancePanel({
             type="button"
             disabled={loading}
             onClick={onRefresh}
-            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1 text-[11px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
           >
             <RefreshCw className="w-3 h-3" aria-hidden="true" />
             {loading ? "Refreshing..." : "Refresh evidence status"}

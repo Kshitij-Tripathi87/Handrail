@@ -3890,6 +3890,31 @@ export class ControlPlaneService {
     };
   }
 
+  async listPolicyVersions(human: AuthenticatedHuman, environmentId: string) {
+    const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Environment not found");
+    }
+    const rows = await this.store.listPolicyVersions(human.tenantId, env.id);
+    return {
+      environment_id: env.id,
+      environment_name: env.name,
+      write_enabled: env.write_enabled,
+      active_version: rows[0]?.version ?? null,
+      versions: rows.map((r) => ({
+        id: r.id,
+        environment_id: r.environment_id,
+        version: r.version,
+        digest: r.digest,
+        kid: r.kid,
+        valid_until: r.valid_until,
+        published_by: r.published_by,
+        published_at: r.published_at,
+        rules: r.rules,
+      })),
+    };
+  }
+
   async simulatePolicy(human: AuthenticatedHuman, environmentId: string, rawBody: unknown) {
     const parsed = SimulatePolicyRequestSchema.safeParse(rawBody);
     if (!parsed.success) {

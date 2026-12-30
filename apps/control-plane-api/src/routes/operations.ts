@@ -29,6 +29,16 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     }
   );
 
+  app.get("/v1/policies/:id/versions", async (req, reply) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    if (!id || id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid environment identifier");
+    }
+    reply.header("cache-control", "private, no-store");
+    return opts.service.listPolicyVersions(human, id);
+  });
+
   app.post(
     "/v1/policies/:id/publish",
     { preHandler: app.csrfProtection },

@@ -1099,6 +1099,19 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Organization provisioned and bound to active session }
+  /v1/policies/{id}/versions:
+    get:
+      summary: List immutable signed policy versions for a tenant-scoped environment (newest first)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Signed policy version history and rulesets }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
   /v1/policies/{id}/publish:
     post:
       summary: Validate, sign, and publish the next deterministic policy version
