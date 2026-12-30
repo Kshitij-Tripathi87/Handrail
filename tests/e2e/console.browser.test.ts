@@ -466,6 +466,8 @@ describe("real Chromium shadow observer console", () => {
       await page.clock.setFixedTime(harness.clock.nowDate());
       await page.goto(`${baseUrl}/settings`);
       await page.getByRole("heading", { name: "Sign in to Handrail" }).waitFor({ state: "visible" });
+      mkdirSync(join(ROOT, "test-results"), { recursive: true });
+      await page.screenshot({ path: join(ROOT, "test-results", "sign-in-minimal-dark.png"), fullPage: true });
       await page.getByRole("link", { name: /Continue with Single Sign-On/i }).click();
       await page.getByRole("link", { name: "Continue as founder" }).click();
 

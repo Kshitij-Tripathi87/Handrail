@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronUp, Cloud, Lock, Server } from "lucide-react";
+import { ChevronDown, ChevronUp, Lock } from "lucide-react";
 
 export function DeploymentBoundaryBanner({
   defaultExpanded = false,
@@ -13,67 +13,47 @@ export function DeploymentBoundaryBanner({
   return (
     <section
       aria-label="Deployment and data boundary"
-      className="rounded-lg border border-[#dce3ec] bg-white px-4 py-3.5"
+      className="border-t border-dotted border-dotted-rule pt-4 text-[12px] text-ink-muted"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <Lock className="w-4 h-4 text-[#0b5cad] shrink-0" />
-          <div className="text-xs sm:text-sm font-medium text-[#0f1c2e]">
-            Deployment boundary: Control Plane holds zero target database credentials
-          </div>
+          <Lock className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.5} aria-hidden="true" />
+          <span className="truncate">
+            Control Plane holds zero target database credentials
+            {isDemo ? " · Synthetic local demo" : ""}
+          </span>
         </div>
         <button
           type="button"
           aria-expanded={expanded}
           onClick={() => setExpanded((prev) => !prev)}
-          className="inline-flex items-center gap-1 text-xs font-medium text-[#0b5cad] hover:underline"
+          className="inline-flex items-center gap-1 text-[12px] font-medium text-ink-secondary hover:text-ink transition-colors"
         >
-          {expanded ? "Hide boundary details" : "How Control Plane and Edge separate access"}
+          <span>{expanded ? "Hide details" : "Architecture boundary"}</span>
           {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
         </button>
       </div>
 
       {expanded && (
-        <div className="mt-3 pt-3 border-t border-slate-100 space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <div className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-1">
-              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                <Cloud className="w-3.5 h-3.5 text-[#0b5cad]" />
-                Handrail Control Plane (Hosted)
-              </div>
-              <p className="text-slate-600 leading-relaxed">
-                Hosts tenant identity, versioned policies, approval bindings, redacted proposal previews, and
-                hash-chained audit metadata. Never stores customer target DB credentials.
-              </p>
-            </div>
-            <div className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-1">
-              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                <Server className="w-3.5 h-3.5 text-emerald-700" />
-                Handrail Edge (Your Network)
-              </div>
-              <p className="text-slate-600 leading-relaxed">
-                Runs inside your infrastructure, connects outbound-only over HTTPS, and holds local read-only target
-                database connectivity with CA-verified TLS.
-              </p>
-            </div>
-            <div className="rounded-md border border-sky-200 bg-sky-50/60 p-3 space-y-1">
-              <div className="font-semibold text-sky-950 flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-sky-700" />
-                Shadow-Only Customer Default
-              </div>
-              <p className="text-sky-900 leading-relaxed">
-                New customer environments are server-locked to shadow mode: Handrail previews diffs and evaluates
-                policy with zero mutations to customer records. Gate G7 remains disabled.
-              </p>
-            </div>
+        <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-[12px]">
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3 space-y-1">
+            <div className="font-medium text-ink">Hosted Control Plane</div>
+            <p className="text-ink-secondary leading-relaxed">
+              Identity, policy, approvals, redacted previews, and hash-chained audit logs. Zero target DB secrets.
+            </p>
           </div>
-          {isDemo && (
-            <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-              <strong>Synthetic local demo active:</strong> Write-enabled scenarios in this local session run strictly
-              against disposable local SQLite rows (<code>cus_101</code>–<code>cus_105</code>), never against a
-              customer target database.
-            </div>
-          )}
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3 space-y-1">
+            <div className="font-medium text-ink">Outbound-Only Edge</div>
+            <p className="text-ink-secondary leading-relaxed">
+              Runs inside your network and keeps local target database credentials strictly inside your perimeter.
+            </p>
+          </div>
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3 space-y-1">
+            <div className="font-medium text-ink">Shadow-Only Default</div>
+            <p className="text-ink-secondary leading-relaxed">
+              Zero customer mutations until separate Gate G7 authorization.
+            </p>
+          </div>
         </div>
       )}
     </section>

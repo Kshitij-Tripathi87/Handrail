@@ -184,7 +184,7 @@ export function CommandPalette({
                         className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors ${
                           highlighted
                             ? "bg-surface-hover text-ink"
-                            : "text-ink-secondary hover:bg-surface-hover/70 hover:text-ink"
+                            : "text-ink-secondary hover:bg-surface-hover hover:text-ink"
                         }`}
                       >
                         <span className="flex items-center gap-2.5 min-w-0">

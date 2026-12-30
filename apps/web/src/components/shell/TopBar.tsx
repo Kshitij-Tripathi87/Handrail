@@ -89,7 +89,7 @@ export function TopBar({
   const attentionCritical = attention?.critical_count ?? 0;
 
   return (
-    <header className="sticky top-0 z-30 h-[52px] border-b border-hairline bg-canvas/90 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between gap-3 shrink-0">
+    <header className="sticky top-0 z-30 h-[52px] border-b border-hairline bg-canvas px-3 sm:px-6 flex items-center justify-between gap-3 shrink-0">
       {/* Left: mobile menu + breadcrumb + observer posture badge when applicable */}
       <div className="flex items-center gap-2.5 min-w-0">
         <button
@@ -107,7 +107,7 @@ export function TopBar({
           {activeNav ? (
             <>
               <span className="text-ink-muted hidden sm:inline truncate">{activeNav.section}</span>
-              <span className="text-ink-muted/60 hidden sm:inline" aria-hidden="true">
+              <span className="text-ink-muted opacity-60 hidden sm:inline" aria-hidden="true">
                 /
               </span>
               <span className="font-medium text-ink truncate">

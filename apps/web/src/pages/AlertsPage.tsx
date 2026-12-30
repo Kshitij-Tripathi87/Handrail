@@ -4,12 +4,14 @@ import {
   AlertTriangle,
   Bell,
   BellOff,
+  Check,
   CheckCircle2,
   Flame,
   Play,
   Plus,
   RefreshCw,
   ShieldAlert,
+  Siren,
   X,
 } from "lucide-react";
 import {
@@ -35,6 +37,8 @@ import {
   StatCell,
   StatStrip,
 } from "../components/ui/ConsolePrimitives";
+import { RowActionMenu, type RowActionItem } from "../components/ui/RowActionMenu";
+import { cleanOperationalTitle, formatActorName, initialsForActor } from "../lib/formatters";
 import { canManageSecurity, hasAnyRole } from "../lib/rbac";
 
 const RULE_TYPE_LABELS: Record<AlertRuleType, string> = {
@@ -50,11 +54,11 @@ const RULE_TYPE_LABELS: Record<AlertRuleType, string> = {
 function severityBadge(sev: AlertSeverity): { label: string; cls: string } {
   switch (sev) {
     case "critical":
-      return { label: "Critical", cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]" };
+      return { label: "Critical", cls: "border-status-danger-border bg-status-danger-bg text-status-danger" };
     case "warning":
-      return { label: "Warning", cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]" };
+      return { label: "Warning", cls: "border-status-warn-border bg-status-warn-bg text-status-warn" };
     default:
-      return { label: "Info", cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]" };
+      return { label: "Info", cls: "border-hairline bg-surface-subtle text-ink-secondary" };
   }
 }
 
@@ -73,11 +77,6 @@ function formatDurationSince(iso: string, endIso?: string | null): string {
   return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
 }
 
-function formatActorLabel(actor: string, session: SessionInfo | null): string {
-  if (session && actor === session.id) return session.subject;
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actor) ? `${actor.slice(0, 8)}…` : actor;
-}
-
 type AlertViewTab = "active" | "silenced" | "resolved" | "rules";
 
 export function AlertsPage({
@@ -93,7 +92,6 @@ export function AlertsPage({
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [tab, setTab] = useState<AlertViewTab>("active");
 
-  // New alert rule form
   const [showNewRule, setShowNewRule] = useState(false);
   const [ruleName, setRuleName] = useState("");
   const [ruleType, setRuleType] = useState<AlertRuleType>("edge_offline");
@@ -155,7 +153,7 @@ export function AlertsPage({
       });
       setRuleName("");
       setShowNewRule(false);
-      setMsg(`Created deterministic alert rule '${res.rule.name}'. Click Evaluate rules to test live telemetry.`);
+      setMsg(`Rule '${res.rule.name}' created.`);
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to create alert rule");
@@ -178,7 +176,7 @@ export function AlertsPage({
         noisiest_rules: res.noisiest_rules,
       });
       setMsg(
-        `Evaluated ${res.evaluation.evaluated_rules} enabled rule(s): ${res.evaluation.firing_upserted} firing condition(s), ${res.evaluation.auto_resolved} auto-resolved.`
+        `Evaluated ${res.evaluation.evaluated_rules} rule(s) · ${res.evaluation.firing_upserted} firing · ${res.evaluation.auto_resolved} resolved`
       );
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Rule evaluation failed");
@@ -192,7 +190,7 @@ export function AlertsPage({
     setErr(null);
     try {
       await consoleApi.acknowledgeAlert(alert.id, "Acknowledged in Alerts console");
-      setMsg(`Acknowledged alert '${alert.title}'.`);
+      setMsg(`Acknowledged '${alert.title}'.`);
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Acknowledge failed");
@@ -206,7 +204,7 @@ export function AlertsPage({
     setErr(null);
     try {
       await consoleApi.resolveAlert(alert.id, "Resolved in Alerts console");
-      setMsg(`Resolved alert '${alert.title}'.`);
+      setMsg(`Resolved '${alert.title}'.`);
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Resolve failed");
@@ -228,7 +226,7 @@ export function AlertsPage({
         linked_alert_id: alert.id,
         linked_proposal_id: alert.linked_proposal_id,
       });
-      setMsg(`Promoted alert to incident '${res.incident.title}'.`);
+      setMsg(`Promoted to incident '${res.incident.title}'.`);
       navigate(`/incidents?incident=${encodeURIComponent(res.incident.id)}`);
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to promote alert to incident");
@@ -242,7 +240,7 @@ export function AlertsPage({
     setErr(null);
     try {
       await consoleApi.updateAlertRule(ruleId, { enabled });
-      setMsg(enabled ? "Alert rule enabled." : "Alert rule paused.");
+      setMsg(enabled ? "Rule enabled." : "Rule paused.");
       await load();
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to update alert rule");
@@ -262,7 +260,7 @@ export function AlertsPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <PageHeader title="Alerts" subtitle="Deterministic alert rules, deduplicated alert instances, and routing." />
+        <PageHeader title="Alerts" />
         <UnauthenticatedBanner />
       </div>
     );
@@ -274,124 +272,113 @@ export function AlertsPage({
   const rules = data?.rules ?? [];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Alerts"
-        subtitle={
-          summary
-            ? `${summary.enabled_rules_count} active alert rule(s) · deterministic evaluation against live Control Plane telemetry`
-            : "Deterministic alert rules, deduplicated alert instances, and auditable incident escalation."
-        }
+        meta={summary ? <span className="tabular-nums">{summary.enabled_rules_count} active rule(s)</span> : undefined}
         actions={
           <>
             <button
               type="button"
               disabled={evaluating || loading}
               onClick={() => void handleEvaluate()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors"
             >
-              <Play className="w-3.5 h-3.5 text-[#1d4ed8]" />
-              {evaluating ? "Evaluating…" : "Evaluate rules"}
+              <Play className="w-3.5 h-3.5 text-accent-ink" strokeWidth={1.5} />
+              <span>{evaluating ? "Evaluating…" : "Evaluate rules"}</span>
             </button>
             {isAdmin && (
               <button
                 type="button"
                 onClick={() => setShowNewRule((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-white hover:bg-accent-hover transition-colors"
               >
-                <Plus className="w-3.5 h-3.5" />
-                New alert rule
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <span>New alert rule</span>
               </button>
             )}
             <button
               type="button"
               disabled={loading}
               onClick={() => void load()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+              aria-label="Refresh alerts"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Refresh
+              <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
             </button>
           </>
         }
       />
 
-      {/* 4-cell KPI Strip matching Enterprise Console visual system */}
       <StatStrip columns={4}>
         <StatCell
           label="Active alerts"
           value={loading && !summary ? "—" : (summary?.active_count ?? 0)}
-          sublabel={`${summary?.firing_count ?? 0} firing now`}
-          icon={<Bell className="w-4 h-4" />}
-          iconBg="bg-[#f2f4f7] text-[#344054]"
+          sublabel={`${summary?.firing_count ?? 0} firing`}
+          icon={<Bell className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-surface-subtle text-ink-secondary border border-hairline"
           active={tab === "active"}
           onClick={() => setTab("active")}
         />
         <StatCell
           label="Critical"
           value={loading && !summary ? "—" : (summary?.critical_active ?? 0)}
-          sublabel={summary?.critical_active ? "immediate attention" : "clear"}
-          icon={<ShieldAlert className="w-4 h-4" />}
-          iconBg="bg-[#fef3f2] text-[#d92d20]"
-          valueTone={(summary?.critical_active ?? 0) > 0 ? "text-[#b42318]" : "text-[#101828]"}
+          sublabel={summary?.critical_active ? "attention" : "clear"}
+          icon={<ShieldAlert className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-danger-bg text-status-danger border border-status-danger-border"
+          valueTone={(summary?.critical_active ?? 0) > 0 ? "text-status-danger" : "text-ink"}
         />
         <StatCell
           label="Warning"
           value={loading && !summary ? "—" : (summary?.warning_active ?? 0)}
           sublabel={`${summary?.silenced_count ?? 0} silenced`}
-          icon={<AlertTriangle className="w-4 h-4" />}
-          iconBg="bg-[#fffaeb] text-[#dc6803]"
-          valueTone={(summary?.warning_active ?? 0) > 0 ? "text-[#b54708]" : "text-[#101828]"}
+          icon={<AlertTriangle className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-warn-bg text-status-warn border border-status-warn-border"
+          valueTone={(summary?.warning_active ?? 0) > 0 ? "text-status-warn" : "text-ink"}
         />
         <StatCell
           label="Resolved · 24h"
           value={loading && !summary ? "—" : (summary?.resolved_24h ?? 0)}
           sublabel={
             summary?.median_resolve_minutes_24h !== null && summary?.median_resolve_minutes_24h !== undefined
-              ? `median ${summary.median_resolve_minutes_24h}m to resolve`
-              : "no resolutions in 24h"
+              ? `median ${summary.median_resolve_minutes_24h}m`
+              : "24h"
           }
-          icon={<CheckCircle2 className="w-4 h-4" />}
-          iconBg="bg-[#ecfdf3] text-[#067647]"
+          icon={<CheckCircle2 className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-ok-bg text-status-ok border border-status-ok-border"
           active={tab === "resolved"}
           onClick={() => setTab("resolved")}
         />
       </StatStrip>
 
       {msg && (
-        <div role="status" className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-3.5 py-2.5 text-[12px] text-[#067647]">
+        <div role="status" className="rounded-xl border border-status-ok-border bg-status-ok-bg px-4 py-2.5 text-[12.5px] text-status-ok">
           {msg}
         </div>
       )}
       {err && <ErrorState title="Alert operation failed." message={err} onRetry={() => void load()} />}
 
-      {/* Create Alert Rule Form */}
       {isAdmin && showNewRule && (
         <form
           aria-label="Create deterministic alert rule"
           onSubmit={(e) => void handleCreateRule(e)}
-          className="console-card p-4 space-y-3.5"
+          className="console-card p-5 space-y-4"
         >
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <h2 className="text-[14px] font-semibold text-[#101828]">Create deterministic alert rule</h2>
-              <p className="text-[12px] text-[#667085] mt-0.5">
-                Rules evaluate live persisted Control Plane state and deduplicate active incidents by tenant and scope.
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[14px] font-medium text-ink">New alert rule</h2>
             <button
               type="button"
               aria-label="Close new alert rule form"
               onClick={() => setShowNewRule(false)}
-              className="rounded-md p-1 text-[#667085] hover:bg-[#f2f4f7]"
+              className="rounded-md p-1 text-ink-muted hover:bg-surface-hover hover:text-ink"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[12px]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[12.5px]">
             <div className="sm:col-span-2">
-              <label htmlFor="alert-rule-name" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="alert-rule-name" className="block font-medium text-ink-secondary mb-1">
                 Rule name
               </label>
               <input
@@ -403,18 +390,18 @@ export function AlertsPage({
                 value={ruleName}
                 onChange={(e) => setRuleName(e.target.value)}
                 placeholder="Edge gateway offline > 5m"
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-1.5 text-ink"
               />
             </div>
             <div>
-              <label htmlFor="alert-rule-type" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="alert-rule-type" className="block font-medium text-ink-secondary mb-1">
                 Condition
               </label>
               <select
                 id="alert-rule-type"
                 value={ruleType}
                 onChange={(e) => setRuleType(e.target.value as AlertRuleType)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-2.5 py-1.5 text-ink"
               >
                 {(Object.keys(RULE_TYPE_LABELS) as AlertRuleType[]).map((rt) => (
                   <option key={rt} value={rt}>
@@ -424,30 +411,29 @@ export function AlertsPage({
               </select>
             </div>
             <div>
-              <label htmlFor="alert-rule-severity" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="alert-rule-severity" className="block font-medium text-ink-secondary mb-1">
                 Severity
               </label>
               <select
                 id="alert-rule-severity"
                 value={ruleSeverity}
                 onChange={(e) => setRuleSeverity(e.target.value as AlertSeverity)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-2.5 py-1.5 text-ink"
               >
                 <option value="critical">Critical</option>
                 <option value="warning">Warning</option>
                 <option value="info">Info</option>
               </select>
             </div>
-
             <div>
-              <label htmlFor="alert-rule-env" className="block font-medium text-[#344054] mb-1">
-                Environment scope
+              <label htmlFor="alert-rule-env" className="block font-medium text-ink-secondary mb-1">
+                Environment
               </label>
               <select
                 id="alert-rule-env"
                 value={ruleEnvId}
                 onChange={(e) => setRuleEnvId(e.target.value)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-2.5 py-1.5 text-ink"
               >
                 <option value="ALL">All environments</option>
                 {envs.map((env) => (
@@ -458,7 +444,7 @@ export function AlertsPage({
               </select>
             </div>
             <div>
-              <label htmlFor="alert-rule-threshold" className="block font-medium text-[#344054] mb-1">
+              <label htmlFor="alert-rule-threshold" className="block font-medium text-ink-secondary mb-1">
                 Threshold
               </label>
               <input
@@ -468,12 +454,12 @@ export function AlertsPage({
                 max={100000}
                 value={ruleThreshold}
                 onChange={(e) => setRuleThreshold(e.target.value)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-1.5 text-ink"
               />
             </div>
             <div>
-              <label htmlFor="alert-rule-window" className="block font-medium text-[#344054] mb-1">
-                Window (minutes)
+              <label htmlFor="alert-rule-window" className="block font-medium text-ink-secondary mb-1">
+                Window (min)
               </label>
               <input
                 id="alert-rule-window"
@@ -482,12 +468,12 @@ export function AlertsPage({
                 max={10080}
                 value={ruleWindow}
                 onChange={(e) => setRuleWindow(e.target.value)}
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-1.5 text-ink"
               />
             </div>
             <div>
-              <label htmlFor="alert-rule-channel" className="block font-medium text-[#344054] mb-1">
-                Routing channel
+              <label htmlFor="alert-rule-channel" className="block font-medium text-ink-secondary mb-1">
+                Channel
               </label>
               <input
                 id="alert-rule-channel"
@@ -495,7 +481,7 @@ export function AlertsPage({
                 value={ruleChannel}
                 onChange={(e) => setRuleChannel(e.target.value)}
                 placeholder="console_inbox"
-                className="w-full rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 font-mono text-[#101828]"
+                className="w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-1.5 font-mono text-ink"
               />
             </div>
           </div>
@@ -504,14 +490,14 @@ export function AlertsPage({
             <button
               type="button"
               onClick={() => setShowNewRule(false)}
-              className="rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb]"
+              className="rounded-lg border border-hairline bg-surface-subtle px-3 py-1.5 text-[12.5px] font-medium text-ink-secondary hover:text-ink"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-lg bg-[#1d4ed8] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
+              className="rounded-lg bg-accent px-4 py-1.5 text-[12.5px] font-medium text-white hover:bg-accent-hover disabled:opacity-50"
             >
               {submitting ? "Saving…" : "Create alert rule"}
             </button>
@@ -519,52 +505,40 @@ export function AlertsPage({
         </form>
       )}
 
-      {/* 2-Column Visual Insight Row (Alert Volume + Noisiest Rules) */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <section className="console-card p-4 lg:col-span-2">
+      {/* 2-column Alert Volume + Noisiest Rules */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <section className="console-card p-5 lg:col-span-2">
           <AlertVolumeChart buckets={data?.hourly_volume ?? []} />
         </section>
 
-        <section className="console-card p-4 flex flex-col justify-between gap-3">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#101828]">Noisiest rules</h2>
-            <p className="text-[12px] text-[#667085]">Ranked by persisted trigger count</p>
-          </div>
+        <section className="console-card p-5 flex flex-col gap-3">
+          <h2 className="text-[14px] font-medium text-ink">Noisiest rules</h2>
 
           {!data || data.noisiest_rules.length === 0 ? (
-            <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] p-4 text-[12px] text-[#667085]">
-              No rules have triggered yet. Create a rule and click <strong>Evaluate rules</strong> to inspect live telemetry.
+            <div className="rounded-lg border border-hairline bg-surface-subtle p-5 text-[12px] text-ink-muted text-center">
+              No triggers recorded
             </div>
           ) : (
-            <ul className="divide-y divide-[#eaecf0]">
+            <ul className="divide-y divide-hairline">
               {data.noisiest_rules.map((nr) => (
                 <li key={`${nr.rule_id ?? nr.rule_name}`} className="py-2.5 flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-[12.5px] font-medium text-[#101828] truncate">{nr.rule_name}</div>
-                    <div className="text-[11px] font-mono text-[#667085] truncate">{nr.environment_name}</div>
+                    <div className="text-[13px] font-medium text-ink truncate">{nr.rule_name}</div>
+                    <div className="text-[11.5px] font-mono text-ink-muted truncate">{nr.environment_name}</div>
                   </div>
-                  <span className="font-mono text-[12.5px] font-semibold text-[#101828] tabular-nums shrink-0">
+                  <span className="font-mono text-[13px] font-semibold text-ink tabular-nums shrink-0">
                     {nr.trigger_count}×
                   </span>
                 </li>
               ))}
             </ul>
           )}
-
-          <div className="text-[11px] text-[#667085] border-t border-[#f2f4f7] pt-2">
-            Deduplicated by tenant and rule scope — never inflates duplicate alert storms.
-          </div>
         </section>
       </div>
 
-      {/* Main Alerts & Rules Table */}
+      {/* Main Alerts & Rules Table — 56px Kestrel rows, clean overflow menu */}
       <DataTableCard
-        title={tab === "rules" ? `Deterministic Alert Rules (${rules.length})` : `Alerts (${visibleAlerts.length})`}
-        subtitle={
-          tab === "rules"
-            ? "Enable, pause, or evaluate rules against real persisted Control Plane state."
-            : "Sorted by most recent trigger. Acknowledge, silence, resolve, or promote directly into an auditable incident."
-        }
+        title={tab === "rules" ? `Rules (${rules.length})` : `Active alerts (${visibleAlerts.length})`}
         toolbar={
           <SegmentedTabs
             ariaLabel="Alert lifecycle view"
@@ -581,20 +555,16 @@ export function AlertsPage({
       >
         {tab === "rules" ? (
           rules.length === 0 ? (
-            <div className="p-4">
+            <div className="p-5">
               <EmptyState
-                title="No alert rules configured yet"
-                description={
-                  isAdmin
-                    ? "Create a deterministic rule (such as Edge offline, Dead-letter non-empty, or Checkpoint backlog) to monitor your tenant continuously."
-                    : "Ask an organization owner or security administrator to configure alert rules."
-                }
+                title="No alert rules"
+                description="Create a rule to monitor Edge health, dead-letter queues, or reconciliation."
                 action={
                   isAdmin ? (
                     <button
                       type="button"
                       onClick={() => setShowNewRule(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-white hover:bg-accent-hover"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       New alert rule
@@ -605,47 +575,39 @@ export function AlertsPage({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12px]">
-                <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
+              <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-hairline bg-surface-subtle text-[12px] text-ink-muted">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">Rule</th>
-                    <th className="px-4 py-2.5 font-medium">Condition</th>
+                    <th className="px-5 py-2.5 font-medium">Rule</th>
                     <th className="px-4 py-2.5 font-medium">Scope</th>
                     <th className="px-4 py-2.5 font-medium">Severity</th>
-                    <th className="px-4 py-2.5 font-medium">Routing</th>
-                    <th className="px-4 py-2.5 font-medium">Status</th>
+                    <th className="px-4 py-2.5 font-medium">Channel</th>
+                    <th className="px-5 py-2.5 font-medium text-right">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#eaecf0]">
+                <tbody className="divide-y divide-hairline">
                   {rules.map((r) => {
                     const sev = severityBadge(r.severity);
                     return (
-                      <tr key={r.id} className="hover:bg-[#f9fafb]">
-                        <td className="px-4 py-3 font-medium text-[#101828]">{r.name}</td>
-                        <td className="px-4 py-3 text-[#475467]">
-                          <div>{RULE_TYPE_LABELS[r.rule_type]}</div>
-                          <div className="text-[11px] font-mono text-[#667085]">
-                            threshold &ge; {r.threshold} · window {r.window_minutes}m
+                      <tr key={r.id} className="hover:bg-surface-hover transition-colors">
+                        <td className="px-5 py-3.5">
+                          <div className="font-medium text-ink">{r.name}</div>
+                          <div className="text-[11.5px] text-ink-muted mt-0.5">
+                            {RULE_TYPE_LABELS[r.rule_type]} · &ge;{r.threshold} / {r.window_minutes}m
                           </div>
                         </td>
-                        <td className="px-4 py-3 font-mono text-[#475467]">
+                        <td className="px-4 py-3.5 font-mono text-[12px] text-ink-secondary">
                           {r.environment_name ?? "all environments"}
                         </td>
-                        <td className="px-4 py-3">
-                          <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${sev.cls}`}>
+                        <td className="px-4 py-3.5">
+                          <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${sev.cls}`}>
                             {sev.label}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-mono text-[#667085]">{r.routing_channel}</td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                                r.enabled
-                                  ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                                  : "border-[#e4e7ec] bg-[#f9fafb] text-[#667085]"
-                              }`}
-                            >
+                        <td className="px-4 py-3.5 font-mono text-[12px] text-ink-muted">{r.routing_channel}</td>
+                        <td className="px-5 py-3.5 text-right">
+                          <div className="inline-flex items-center gap-2.5">
+                            <span className={`text-[12px] font-medium ${r.enabled ? "text-status-ok" : "text-ink-muted"}`}>
                               {r.enabled ? "Enabled" : "Paused"}
                             </span>
                             {isAdmin && (
@@ -653,7 +615,7 @@ export function AlertsPage({
                                 type="button"
                                 disabled={busyId === r.id}
                                 onClick={() => void handleToggleRule(r.id, !r.enabled)}
-                                className="text-[11px] font-medium text-[#1d4ed8] hover:underline disabled:opacity-50"
+                                className="text-[12px] font-medium text-accent-ink hover:underline disabled:opacity-50"
                               >
                                 {r.enabled ? "Pause" : "Enable"}
                               </button>
@@ -668,119 +630,128 @@ export function AlertsPage({
             </div>
           )
         ) : visibleAlerts.length === 0 ? (
-          <div className="p-4">
-            <EmptyState
-              title={`No ${tab} alerts`}
-              description={
-                tab === "active"
-                  ? "No deterministic alert rules are currently firing. Create rules or click Evaluate rules to re-check live telemetry."
-                  : `No alerts are currently in the ${tab} state.`
-              }
-            />
+          <div className="p-5">
+            <EmptyState title={`No ${tab} alerts`} description="All monitored signals are clear." />
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12px]">
-              <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[#667085]">
-                <tr>
-                  <th className="px-4 py-2.5 font-medium">Alert</th>
-                  <th className="px-4 py-2.5 font-medium">Scope</th>
-                  <th className="px-4 py-2.5 font-medium">Severity</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 font-medium">Triggered</th>
-                  <th className="px-4 py-2.5 font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#eaecf0]">
+            <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-hairline bg-surface-subtle text-[12px] text-ink-muted">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">Alert</th>
+                    <th className="px-3 py-2.5 font-medium">Scope</th>
+                    <th className="px-3 py-2.5 font-medium">Severity</th>
+                    <th className="px-3 py-2.5 font-medium">Status</th>
+                    <th className="px-3 py-2.5 font-medium">Duration</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+              <tbody className="divide-y divide-hairline">
                 {visibleAlerts.map((alert) => {
                   const sev = severityBadge(alert.severity);
                   const isBusy = busyId === alert.id;
+                  const ackLabel = alert.acknowledged_by ? formatActorName(alert.acknowledged_by, session) : null;
+
+                  const menuItems: RowActionItem[] = [];
+                  if (isAdmin && (alert.status === "firing" || alert.status === "acknowledged")) {
+                    menuItems.push({
+                      id: "silence",
+                      label: "Silence for 60m",
+                      icon: <BellOff className="w-3.5 h-3.5" />,
+                      disabled: isBusy,
+                      onSelect: () => setSilenceTarget(alert),
+                    });
+                  }
+                  if (canRespond && !alert.linked_incident_id && alert.status === "firing") {
+                    menuItems.push({
+                      id: "promote",
+                      label: "Promote to incident",
+                      icon: <Siren className="w-3.5 h-3.5" />,
+                      disabled: isBusy,
+                      onSelect: () => void handlePromoteToIncident(alert),
+                    });
+                  }
+                  if (canRespond && alert.status !== "resolved") {
+                    menuItems.push({
+                      id: "resolve",
+                      label: "Mark resolved",
+                      icon: <Check className="w-3.5 h-3.5" />,
+                      dividerBefore: menuItems.length > 0,
+                      disabled: isBusy,
+                      onSelect: () => void handleResolve(alert),
+                    });
+                  }
+
                   return (
-                    <tr key={alert.id} className="hover:bg-[#f9fafb]">
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-[#101828] flex items-center gap-1.5">
-                          <span>{alert.title}</span>
+                    <tr key={alert.id} className="hover:bg-surface-hover transition-colors">
+                      <td className="px-4 py-3.5 max-w-[280px]">
+                        <div className="font-medium text-ink flex items-center gap-1.5">
+                          <span className="truncate">{alert.title}</span>
                           {alert.firing_count > 1 && (
-                            <span className="font-mono text-[11px] text-[#667085]">({alert.firing_count}×)</span>
+                            <span className="font-mono text-[11px] text-ink-muted shrink-0">({alert.firing_count}×)</span>
                           )}
                         </div>
-                        <div className="text-[11.5px] text-[#667085] mt-0.5 max-w-md">{alert.summary}</div>
+                        <div className="text-[12px] text-ink-muted mt-0.5 truncate">{alert.summary}</div>
                       </td>
-                      <td className="px-4 py-3 font-mono text-[#475467] whitespace-nowrap">
+                      <td className="px-3 py-3.5 font-mono text-[12px] text-ink-secondary whitespace-nowrap">
                         {alert.environment_name ?? "all environments"}
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${sev.cls}`}>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${sev.cls}`}>
                           {sev.label}
                         </span>
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
+                      <td className="px-3 py-3.5 whitespace-nowrap">
                         {alert.status === "firing" ? (
-                          <span className="inline-flex items-center gap-1 text-[#b42318] font-medium">
-                            <Flame className="w-3.5 h-3.5" />
-                            Firing
+                          <span className="inline-flex items-center gap-1.5 text-status-danger font-medium text-[12.5px]">
+                            <Flame className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            <span>Firing</span>
                           </span>
                         ) : alert.status === "acknowledged" ? (
-                          <div>
-                            <span className="text-[#101828] font-medium">Acknowledged</span>
-                            {alert.acknowledged_by && (
-                              <div className="text-[11px] text-[#667085]">
-                                {formatActorLabel(alert.acknowledged_by, session)}
-                              </div>
-                            )}
+                          <div className="flex items-center gap-2">
+                            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-surface-subtle border border-hairline text-[10px] font-semibold text-ink-secondary">
+                              {initialsForActor(ackLabel)}
+                            </span>
+                            <div>
+                              <span className="text-ink font-medium text-[12.5px]">Acknowledged</span>
+                              {ackLabel && <div className="text-[11px] text-ink-muted">{ackLabel}</div>}
+                            </div>
                           </div>
                         ) : alert.status === "silenced" ? (
-                          <div>
-                            <span className="inline-flex items-center gap-1 text-[#475467] font-medium">
-                              <BellOff className="w-3 h-3" />
-                              Silenced
-                            </span>
-                            {alert.silenced_until && (
-                              <div className="text-[11px] font-mono text-[#667085]">
-                                until {formatUtcShort(alert.silenced_until)}
-                              </div>
-                            )}
-                          </div>
+                          <span className="inline-flex items-center gap-1.5 text-ink-secondary font-medium text-[12.5px]">
+                            <BellOff className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            <span>Silenced</span>
+                          </span>
                         ) : (
-                          <span className="text-[#067647] font-medium">Resolved</span>
+                          <span className="text-status-ok font-medium text-[12.5px]">Resolved</span>
                         )}
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="font-mono text-[11px] text-[#475467] tabular-nums">
-                          {formatUtcShort(alert.last_triggered_at)}
-                        </div>
-                        <div className="text-[11px] text-[#667085] tabular-nums">
+                      <td className="px-3 py-3.5 whitespace-nowrap tabular-nums">
+                        <div className="text-[12.5px] font-medium text-ink">
                           {formatDurationSince(alert.first_triggered_at, alert.resolved_at)}
                         </div>
+                        <div className="font-mono text-[11px] text-ink-muted">
+                          {formatUtcShort(alert.last_triggered_at)}
+                        </div>
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <td className="px-4 py-3.5 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
                           {canRespond && alert.status === "firing" && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleAck(alert)}
-                              className="rounded-md border border-[#d0d5dd] bg-white px-2 py-1 text-[11px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+                              className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50 transition-colors"
                             >
                               Acknowledge
                             </button>
                           )}
-                          {isAdmin && (alert.status === "firing" || alert.status === "acknowledged") && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => setSilenceTarget(alert)}
-                              className="rounded-md border border-[#d0d5dd] bg-white px-2 py-1 text-[11px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-                            >
-                              Silence
-                            </button>
-                          )}
-                          {canRespond && !alert.linked_incident_id && alert.status !== "resolved" && (
+                          {canRespond && alert.status === "acknowledged" && !alert.linked_incident_id && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handlePromoteToIncident(alert)}
-                              className="rounded-md border border-[#b2ddff] bg-[#eff8ff] px-2 py-1 text-[11px] font-medium text-[#175cd3] hover:bg-[#d1e9ff] disabled:opacity-50"
+                              className="rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[12px] font-medium text-accent-ink hover:opacity-90 disabled:opacity-50 transition-colors"
                             >
                               Promote to incident
                             </button>
@@ -788,21 +759,12 @@ export function AlertsPage({
                           {alert.linked_incident_id && (
                             <Link
                               to={`/incidents?incident=${encodeURIComponent(alert.linked_incident_id)}`}
-                              className="text-[11px] font-medium text-[#1d4ed8] hover:underline"
+                              className="text-[12px] font-medium text-accent-ink hover:underline px-1.5"
                             >
                               Open incident
                             </Link>
                           )}
-                          {canRespond && alert.status !== "resolved" && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleResolve(alert)}
-                              className="rounded-md border border-[#abefc6] bg-[#ecfdf3] px-2 py-1 text-[11px] font-medium text-[#067647] hover:bg-[#d1fadf] disabled:opacity-50"
-                            >
-                              Resolve
-                            </button>
-                          )}
+                          <RowActionMenu label={`Actions for ${alert.title}`} items={menuItems} />
                         </div>
                       </td>
                     </tr>
@@ -814,21 +776,17 @@ export function AlertsPage({
         )}
       </DataTableCard>
 
-      {/* Live Unruled Attention Signals (never hides unruled operational hazards) */}
       {attention && attention.items.length > 0 && (
-        <DataTableCard
-          title={`Live Control Plane Attention Signals (${attention.items.length})`}
-          subtitle="Direct real-time signals from Edge heartbeats, reconciliation tasks, and evidence verification."
-        >
-          <div className="divide-y divide-[#eaecf0]">
-            {attention.items.slice(0, 5).map((item) => (
-              <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-[12px]">
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium text-[#101828]">{item.title}</span>
-                  <span className="text-[#667085] ml-2">{item.detail}</span>
+        <DataTableCard title={`Live telemetry signals (${attention.items.length})`}>
+          <div className="divide-y divide-hairline">
+            {attention.items.slice(0, 4).map((item) => (
+              <div key={item.id} className="px-5 py-3 flex items-center justify-between gap-4 text-[12.5px]">
+                <div className="min-w-0 flex-1 flex items-center gap-2">
+                  <span className="font-medium text-ink shrink-0">{cleanOperationalTitle(item.title)}</span>
+                  <span className="text-ink-muted truncate">{item.detail}</span>
                 </div>
-                <Link to={item.link_to} className="font-medium text-[#1d4ed8] hover:underline shrink-0">
-                  Open record
+                <Link to={item.link_to} className="font-medium text-accent-ink hover:underline shrink-0 whitespace-nowrap">
+                  Open
                 </Link>
               </div>
             ))}
@@ -838,9 +796,9 @@ export function AlertsPage({
 
       <ConfirmationDialog
         open={silenceTarget !== null}
-        title="Silence Alert for 60 Minutes"
-        description={`Temporarily suppress '${silenceTarget?.title ?? ""}' for 60 minutes. Suppression is recorded in the immutable tenant audit log.`}
-        confirmLabel="Silence Alert"
+        title="Silence alert for 60 minutes"
+        description={`Suppress '${silenceTarget?.title ?? ""}' for 60 minutes. Logged in the tenant audit trail.`}
+        confirmLabel="Silence alert"
         busy={busyId !== null}
         error={err}
         onCancel={() => setSilenceTarget(null)}

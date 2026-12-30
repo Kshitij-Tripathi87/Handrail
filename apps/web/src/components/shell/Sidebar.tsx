@@ -171,7 +171,7 @@ export function Sidebar({
                           className={`relative mx-auto flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
                             active
                               ? "bg-surface-hover text-ink"
-                              : "text-ink-muted hover:bg-surface-hover/70 hover:text-ink"
+                              : "text-ink-muted hover:bg-surface-hover hover:text-ink"
                           }`}
                         >
                           <Icon className="h-[17px] w-[17px]" strokeWidth={1.5} aria-hidden="true" />
@@ -195,7 +195,7 @@ export function Sidebar({
                         className={`flex h-[34px] items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                           active
                             ? "bg-surface-hover text-ink"
-                            : "text-ink-secondary hover:bg-surface-hover/60 hover:text-ink"
+                            : "text-ink-secondary hover:bg-surface-hover hover:text-ink"
                         }`}
                       >
                         <span className="flex items-center gap-2.5 min-w-0">
@@ -234,7 +234,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenHelp}
-              className="flex h-[32px] w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[12px] text-ink-muted hover:bg-surface-hover/60 hover:text-ink-secondary transition-colors"
+              className="flex h-[32px] w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[12px] text-ink-muted hover:bg-surface-hover hover:text-ink-secondary transition-colors"
             >
               <span className="flex items-center gap-2 min-w-0">
                 <Lock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
@@ -248,7 +248,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenHelp}
-              className="flex h-[32px] w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-secondary hover:bg-surface-hover/60 hover:text-ink transition-colors"
+              className="flex h-[32px] w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
             >
               <HelpCircle className="h-4 w-4 text-ink-muted shrink-0" strokeWidth={1.5} aria-hidden="true" />
               <span>Docs &amp; support</span>
@@ -287,7 +287,7 @@ export function Sidebar({
               </button>
             </div>
           ) : (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-subtle/70 px-2.5 py-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-subtle px-2.5 py-2">
               <Link to="/settings" className="flex items-center gap-2.5 min-w-0 flex-1 group">
                 <span
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-ink border border-accent-border text-[11px] font-semibold"

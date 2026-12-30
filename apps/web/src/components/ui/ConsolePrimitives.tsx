@@ -115,7 +115,7 @@ export function StatCell({
   );
 
   const baseClass = `block w-full text-left px-5 py-4 transition-colors ${
-    active ? "bg-accent-soft" : "hover:bg-surface-hover/60"
+    active ? "bg-accent-soft" : "hover:bg-surface-hover"
   }`;
 
   if (to) {

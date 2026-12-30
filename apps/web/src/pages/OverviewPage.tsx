@@ -40,6 +40,7 @@ import {
   StatStrip,
 } from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection } from "../lib/edgeStatus";
+import { cleanOperationalTitle, formatActionTitle } from "../lib/formatters";
 import { canTriggerDemo } from "../lib/rbac";
 
 const VALID_RANGES: readonly ConsoleTimeRange[] = ["24h", "7d", "30d", "all"];
@@ -161,7 +162,6 @@ export function OverviewPage({
   const [demoBusy, setDemoBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  // Monotonic sequence guard ensures stale responses can never overwrite newer refreshes
   const requestSeqRef = useRef(0);
 
   const setRange = (nextRange: ConsoleTimeRange) => {
@@ -221,7 +221,6 @@ export function OverviewPage({
         setHasEdgeInventory(true);
         setEdgeInventoryError(false);
       } else {
-        // Keep the last known Edge inventory, never present it as freshly checked or zero
         setEdgeInventoryError(true);
       }
 
@@ -257,7 +256,7 @@ export function OverviewPage({
     setErr(null);
     try {
       const res = await consoleApi.triggerDemoScenario(scenario);
-      setDemoNotice(`${res.summary} (Proposal ${res.proposal_id.slice(0, 8)} — ${res.status})`);
+      setDemoNotice(`${res.summary} (${res.proposal_id.slice(0, 8)} · ${res.status})`);
       await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
     } catch (e: unknown) {
       setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Demo scenario failed");
@@ -272,9 +271,7 @@ export function OverviewPage({
     setErr(null);
     try {
       const res = await consoleApi.resetDemoTarget();
-      setDemoNotice(
-        `Reset ${res.customer_count} synthetic customers (cus_101–cus_105); cleared ${res.receipts_cleared} receipt(s). Digest: ${res.dataset_digest.slice(0, 12)}`
-      );
+      setDemoNotice(`Reset ${res.customer_count} rows · cleared ${res.receipts_cleared} receipt(s)`);
       await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
     } catch (e: unknown) {
       setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Target reset failed");
@@ -284,10 +281,7 @@ export function OverviewPage({
   };
 
   const scopedEnvs = useMemo(
-    () =>
-      effectiveEnvId && effectiveEnvId !== "ALL"
-        ? envs.filter((e) => e.id === effectiveEnvId)
-        : envs,
+    () => (effectiveEnvId && effectiveEnvId !== "ALL" ? envs.filter((e) => e.id === effectiveEnvId) : envs),
     [envs, effectiveEnvId]
   );
 
@@ -298,7 +292,6 @@ export function OverviewPage({
 
   const countStatus = (st: ProposalState) => windowProposals.filter((p) => p.status === st).length;
 
-  // Authoritative KPIs: reconcile against server overview when available, and NEVER fabricate verified counts
   const proposalsObserved = overviewData ? overviewData.kpis.proposals_observed : windowProposals.length;
   const shadowCount = overviewData
     ? overviewData.kpis.shadow_evaluated
@@ -314,7 +307,6 @@ export function OverviewPage({
     ? overviewData.kpis.operator_intervention_required
     : windowProposals.filter((p) => Boolean(p.operator_intervention_required)).length;
 
-  // Independent readback verification requires server overview evidence — never equate APPLIED with verified
   const verifiedMetric: React.ReactNode = !session
     ? "--"
     : overviewData
@@ -362,30 +354,24 @@ export function OverviewPage({
   const envQuerySuffix = effectiveEnvId && effectiveEnvId !== "ALL" ? `&env=${encodeURIComponent(effectiveEnvId)}` : "";
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Overview"
-        subtitle="Agent execution activity, human approval posture, Edge heartbeats, and independent evidence assurance."
         meta={
           <>
             <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
               <span
-                className={`h-2 w-2 rounded-full ${
-                  health === "ok" ? "bg-[#12b76a]" : health === "checking" ? "bg-[#98a2b3]" : "bg-[#f04438]"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  health === "ok" ? "bg-status-ok" : health === "checking" ? "bg-ink-muted" : "bg-status-danger"
                 }`}
                 aria-hidden="true"
               />
-              Health: <strong className={health === "ok" ? "text-[#067647]" : "text-[#b54708]"}>{health}</strong>
+              <span>{health}</span>
             </span>
-            {lastRefreshed && (
-              <span className="font-mono tabular-nums">Refreshed {lastRefreshed.slice(11, 19)}Z</span>
-            )}
+            {lastRefreshed && <span className="font-mono tabular-nums">{lastRefreshed.slice(11, 16)} UTC</span>}
             {effectiveEnvId && effectiveEnvId !== "ALL" && (
-              <span>
-                Environment:{" "}
-                <strong className="font-mono text-[#101828]">
-                  {envs.find((e) => e.id === effectiveEnvId)?.name ?? effectiveEnvId.slice(0, 8)}
-                </strong>
+              <span className="font-mono text-ink">
+                {envs.find((e) => e.id === effectiveEnvId)?.name ?? effectiveEnvId.slice(0, 8)}
               </span>
             )}
           </>
@@ -411,10 +397,10 @@ export function OverviewPage({
                   void loadOverview();
                   void onRefreshShell?.();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Refresh
+                <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>Refresh</span>
               </button>
             </>
           ) : undefined
@@ -424,7 +410,7 @@ export function OverviewPage({
       {authChecked && !session && <UnauthenticatedBanner />}
 
       {session && !hasLoaded && loading && (
-        <div role="status" className="console-card px-4 py-3 text-[12.5px] text-[#475467]">
+        <div role="status" className="console-card px-4 py-3 text-[12.5px] text-ink-secondary">
           Loading overview data…
         </div>
       )}
@@ -436,14 +422,14 @@ export function OverviewPage({
               ? "Refresh failed. Showing the last successfully loaded snapshot."
               : "Overview data is unavailable."
           }
-          message={`${err} ${hasLoaded ? "Refresh the page to retry." : "Refresh to retry."}`}
+          message={err}
           onRetry={() => void loadOverview()}
         />
       )}
 
       {session && hasLoaded && overviewUnavailable && !err && (
         <PartialFailureNotice
-          message="Authoritative readback verification and Five-Truths evidence aggregate are unavailable. Do not assume readback or external checkpointing succeeded."
+          message="Authoritative readback verification and Five-Truths evidence aggregate are unavailable."
           onRetry={() => void loadOverview()}
         />
       )}
@@ -451,116 +437,107 @@ export function OverviewPage({
       {demoNotice && (
         <div
           role="status"
-          className="rounded-xl border border-[#abefc6] bg-[#ecfdf3] px-4 py-2.5 text-[12.5px] text-[#067647]"
+          className="rounded-xl border border-status-ok-border bg-status-ok-bg px-4 py-2.5 text-[12.5px] text-status-ok"
         >
           {demoNotice}
         </div>
       )}
 
-      {/* Primary Segmented KPI Strip — strictly separating Observed, Awaiting Approval, Executing, Reconciliation, and Independently Verified */}
+      {/* Single merged KPI strip — strict separation of Observed, Approval, Executing, Reconciliation, Verified */}
       <StatStrip columns={5}>
         <StatCell
-          label="Proposals observed"
+          label="Proposals"
           value={metricValue(proposalsObserved)}
           sublabel={hasLoaded ? `${shadowCount} shadow` : undefined}
-          icon={<Activity className="w-4 h-4" />}
-          iconBg="bg-[#eff8ff] text-[#175cd3]"
-          to={`/actions?range=${range}${envQuerySuffix}`}
+          icon={<Activity className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-info-bg text-status-info border border-status-info-border"
+          to={`/proposals?range=${range}${envQuerySuffix}`}
           testId="kpi-proposals-observed"
         />
         <StatCell
           label="Awaiting approval"
           value={metricValue(awaitingApproval)}
-          sublabel="human review"
-          icon={<Clock className="w-4 h-4" />}
-          iconBg="bg-[#fffaeb] text-[#b54708]"
-          valueTone={hasLoaded && awaitingApproval > 0 ? "text-[#b54708]" : "text-[#101828]"}
+          sublabel="review"
+          icon={<Clock className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-warn-bg text-status-warn border border-status-warn-border"
+          valueTone={hasLoaded && awaitingApproval > 0 ? "text-status-warn" : "text-ink"}
           to="/approvals"
           testId="kpi-awaiting-approval"
         />
         <StatCell
-          label="Dispatched / executing"
+          label="Executing"
           value={metricValue(dispatchedExecuting)}
           sublabel="in flight"
-          icon={<RefreshCw className="w-4 h-4" />}
-          iconBg="bg-[#eef4ff] text-[#1d4ed8]"
-          to={`/actions?status=APPLYING${envQuerySuffix}`}
+          icon={<RefreshCw className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-accent-soft text-accent-ink border border-accent-border"
+          to={`/proposals?status=APPLYING${envQuerySuffix}`}
           testId="kpi-dispatched-executing"
         />
         <StatCell
-          label="Reconciliation required"
+          label="Reconciliation"
           value={metricValue(reconCount)}
-          sublabel={
-            hasLoaded && operatorInterventionCount > 0
-              ? `${operatorInterventionCount} escalated`
-              : "uncertain outcomes"
+          sublabel={hasLoaded && operatorInterventionCount > 0 ? `${operatorInterventionCount} escalated` : "uncertain"}
+          icon={<AlertTriangle className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg={
+            hasLoaded && reconCount > 0
+              ? "bg-status-danger-bg text-status-danger border border-status-danger-border"
+              : "bg-surface-subtle text-ink-muted border border-hairline"
           }
-          icon={<AlertTriangle className="w-4 h-4" />}
-          iconBg={hasLoaded && reconCount > 0 ? "bg-[#fef3f2] text-[#d92d20]" : "bg-[#f2f4f7] text-[#475467]"}
-          valueTone={hasLoaded && reconCount > 0 ? "text-[#b42318]" : "text-[#101828]"}
-          to={`/actions?outcome=reconciliation_required${envQuerySuffix}`}
+          valueTone={hasLoaded && reconCount > 0 ? "text-status-danger" : "text-ink"}
+          to={`/proposals?outcome=reconciliation_required${envQuerySuffix}`}
           testId="kpi-reconciliation-required"
         />
         <StatCell
-          label="Independently verified"
+          label="Verified"
           value={verifiedMetric}
           sublabel={
             executedUnverifiedCount && executedUnverifiedCount > 0
               ? `${executedUnverifiedCount} receipt unverified`
-              : "readback confirmed"
+              : "readback"
           }
-          icon={<CheckCircle2 className="w-4 h-4" />}
-          iconBg="bg-[#ecfdf3] text-[#067647]"
-          valueTone={overviewData && overviewData.kpis.independently_verified > 0 ? "text-[#067647]" : "text-[#101828]"}
-          to={`/actions?status=APPLIED${envQuerySuffix}`}
+          icon={<CheckCircle2 className="w-4 h-4" strokeWidth={1.5} />}
+          iconBg="bg-status-ok-bg text-status-ok border border-status-ok-border"
+          valueTone={overviewData && overviewData.kpis.independently_verified > 0 ? "text-status-ok" : "text-ink"}
+          to={`/proposals?status=APPLIED${envQuerySuffix}`}
           testId="kpi-independently-verified"
         />
       </StatStrip>
 
-      {/* Explicit failures & denials breakdown bar */}
-      {session && hasLoaded && (
-        <div className="console-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-          <span className="font-medium text-[#475467]">
-            Non-applied &amp; failure breakdown ({range}):
-          </span>
-          <div className="flex flex-wrap items-center gap-2 tabular-nums">
-            <Link
-              to={`/actions?outcome=policy_denied${envQuerySuffix}`}
-              className="rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2 py-0.5 text-[#344054] hover:border-[#d0d5dd]"
-            >
-              Policy denied: <strong>{failuresBreakdown.policy_denied}</strong>
+      {/* Non-applied failures strip — shown ONLY when failures or denials exist */}
+      {session && hasLoaded && failuresBreakdown.total > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-ink-muted tabular-nums">
+          <span>Exceptions ({range}):</span>
+          {failuresBreakdown.policy_denied > 0 && (
+            <Link to={`/proposals?outcome=policy_denied${envQuerySuffix}`} className="rounded-md border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink">
+              Denied <strong className="text-ink">{failuresBreakdown.policy_denied}</strong>
             </Link>
-            <Link
-              to={`/actions?status=STALE${envQuerySuffix}`}
-              className="rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2 py-0.5 text-[#344054] hover:border-[#d0d5dd]"
-            >
-              Stale: <strong>{failuresBreakdown.stale}</strong>
+          )}
+          {failuresBreakdown.stale > 0 && (
+            <Link to={`/proposals?status=STALE${envQuerySuffix}`} className="rounded-md border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink">
+              Stale <strong className="text-ink">{failuresBreakdown.stale}</strong>
             </Link>
-            <Link
-              to={`/actions?status=FAILED${envQuerySuffix}`}
-              className="rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2 py-0.5 text-[#344054] hover:border-[#d0d5dd]"
-            >
-              Failed: <strong>{failuresBreakdown.failed}</strong>
+          )}
+          {failuresBreakdown.failed > 0 && (
+            <Link to={`/proposals?status=FAILED${envQuerySuffix}`} className="rounded-md border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink">
+              Failed <strong className="text-status-danger">{failuresBreakdown.failed}</strong>
             </Link>
-            <Link
-              to={`/actions?status=UNDO_BLOCKED${envQuerySuffix}`}
-              className="rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2 py-0.5 text-[#344054] hover:border-[#d0d5dd]"
-            >
-              Undo blocked: <strong>{failuresBreakdown.undo_blocked}</strong>
+          )}
+          {failuresBreakdown.undo_blocked > 0 && (
+            <Link to={`/proposals?status=UNDO_BLOCKED${envQuerySuffix}`} className="rounded-md border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink">
+              Undo blocked <strong className="text-ink">{failuresBreakdown.undo_blocked}</strong>
             </Link>
-            <Link
-              to={`/actions?status=EXPIRED${envQuerySuffix}`}
-              className="rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2 py-0.5 text-[#344054] hover:border-[#d0d5dd]"
-            >
-              Expired: <strong>{failuresBreakdown.expired}</strong>
+          )}
+          {failuresBreakdown.expired > 0 && (
+            <Link to={`/proposals?status=EXPIRED${envQuerySuffix}`} className="rounded-md border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink">
+              Expired <strong className="text-ink">{failuresBreakdown.expired}</strong>
             </Link>
-          </div>
+          )}
         </div>
       )}
 
-      {/* Main 2-column command grid: Execution activity chart (left) + Needs attention panel (right) */}
+      {/* Hero 2-column row: Activity Chart (left) + Needs Attention (right) */}
       {session && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-8">
             <ActivityChart
               series={activitySeries}
@@ -568,66 +545,57 @@ export function OverviewPage({
               loading={loading && !hasLoaded}
               unavailable={Boolean(err && !hasLoaded)}
               onSelectCategory={(cat) => {
-                if (cat === "failed") navigate(`/actions?outcome=failed_or_denied${envQuerySuffix}`);
-                else if (cat === "verified") navigate(`/actions?status=APPLIED${envQuerySuffix}`);
-                else navigate(`/actions?range=${range}${envQuerySuffix}`);
+                if (cat === "failed") navigate(`/proposals?outcome=failed_or_denied${envQuerySuffix}`);
+                else if (cat === "verified") navigate(`/proposals?status=APPLIED${envQuerySuffix}`);
+                else navigate(`/proposals?range=${range}${envQuerySuffix}`);
               }}
             />
           </div>
 
-          <section aria-label="Needs attention" className="lg:col-span-4 console-card p-4 flex flex-col justify-between gap-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-[14px] font-semibold text-[#101828]">Needs attention</h2>
-                <p className="text-[12px] text-[#667085] mt-0.5">
-                  Prioritized deterministic risks &amp; escalations
-                </p>
-              </div>
-              <Link to="/alerts" className="text-[12px] font-medium text-[#1d4ed8] hover:underline shrink-0">
-                All signals
+          <section aria-label="Needs attention" className="lg:col-span-4 console-card p-5 flex flex-col justify-between gap-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[14px] font-medium text-ink">Needs attention</h2>
+              <Link to="/alerts" className="text-[12px] font-medium text-accent-ink hover:underline">
+                Alerts
               </Link>
             </div>
 
             {!hasLoaded && loading ? (
-              <div role="status" className="py-8 text-center text-[12px] text-[#667085]">
-                Evaluating operational risks…
+              <div role="status" className="py-8 text-center text-[12px] text-ink-muted">
+                Checking…
               </div>
             ) : overviewUnavailable ? (
-              <div role="status" className="rounded-lg border border-[#fedf89] bg-[#fffaeb] p-3 text-[12px] text-[#b54708]">
-                Attention queue is temporarily unavailable. Check Approvals and Systems directly.
+              <div role="status" className="rounded-lg border border-status-warn-border bg-status-warn-bg p-3 text-[12px] text-status-warn">
+                Attention queue unavailable
               </div>
             ) : attentionItems.length === 0 ? (
-              <div className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-4 text-center space-y-1">
-                <CheckCircle2 className="w-5 h-5 text-[#067647] mx-auto" aria-hidden="true" />
-                <div className="text-[12.5px] font-medium text-[#101828]">No urgent risks detected</div>
-                <p className="text-[11.5px] text-[#667085]">
-                  No unresolved reconciliation tasks, stale Edges, or broken audit chains.
-                </p>
+              <div className="rounded-lg border border-hairline bg-surface-subtle py-7 px-4 text-center space-y-1.5">
+                <CheckCircle2 className="w-5 h-5 text-status-ok mx-auto" strokeWidth={1.5} aria-hidden="true" />
+                <div className="text-[13px] font-medium text-ink">All clear</div>
               </div>
             ) : (
-              <ul className="divide-y divide-[#f2f4f7] -mx-1">
-                {attentionItems.slice(0, 5).map((item) => (
+              <ul className="divide-y divide-hairline -mx-1">
+                {attentionItems.slice(0, 4).map((item) => (
                   <li key={item.id}>
                     <Link
                       to={item.link_to}
-                      className="flex items-start justify-between gap-2.5 rounded-lg px-2 py-2 hover:bg-[#f9fafb]"
+                      className="flex items-center justify-between gap-2.5 rounded-lg px-2 py-2.5 hover:bg-surface-hover transition-colors"
                     >
-                      <div className="min-w-0">
-                        <div className="text-[12.5px] font-medium text-[#101828] truncate flex items-center gap-1.5">
-                          {item.severity === "critical" ? (
-                            <ShieldAlert className="w-3.5 h-3.5 text-[#d92d20] shrink-0" aria-hidden="true" />
-                          ) : (
-                            <AlertTriangle className="w-3.5 h-3.5 text-[#dc6803] shrink-0" aria-hidden="true" />
-                          )}
-                          <span className="truncate">{item.title}</span>
-                        </div>
-                        <div className="text-[11.5px] text-[#667085] truncate mt-0.5">{item.detail}</div>
+                      <div className="min-w-0 flex items-center gap-2">
+                        {item.severity === "critical" ? (
+                          <ShieldAlert className="w-3.5 h-3.5 text-status-danger shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-status-warn shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                        )}
+                        <span className="text-[12.5px] font-medium text-ink truncate">
+                          {cleanOperationalTitle(item.title)}
+                        </span>
                       </div>
                       <span
-                        className={`rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium shrink-0 ${
+                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
                           item.severity === "critical"
-                            ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
-                            : "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
+                            ? "bg-status-danger-bg text-status-danger"
+                            : "bg-status-warn-bg text-status-warn"
                         }`}
                       >
                         {item.severity === "critical" ? "Critical" : "Warning"}
@@ -638,25 +606,24 @@ export function OverviewPage({
               </ul>
             )}
 
-            <div className="pt-2 border-t border-[#f2f4f7] flex items-center justify-between text-[11.5px] text-[#667085]">
-              <span>{attentionItems.length} active signal(s)</span>
-              <Link to="/incidents" className="font-medium text-[#475467] hover:text-[#101828]">
-                Recovery queue
+            <div className="pt-2 border-t border-hairline flex items-center justify-between text-[11.5px] text-ink-muted tabular-nums">
+              <span>{attentionItems.length} active</span>
+              <Link to="/incidents" className="text-ink-secondary hover:text-ink transition-colors">
+                Incidents
               </Link>
             </div>
           </section>
         </div>
       )}
 
-      {/* Three-column Operational Health, Evidence Assurance & Recurring Control Signals */}
+      {/* Compact Posture & Evidence Row (2 columns when no recurring signals, 3 columns when active) */}
       {session && hasLoaded && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {/* 1. Protected Environments & Edge Posture */}
-          <section aria-label="Protected environments and Edge posture" className="console-card p-4 space-y-3">
+        <div className={`grid grid-cols-1 gap-5 ${recurringSignals.length > 0 ? "lg:grid-cols-3" : "lg:grid-cols-2"}`}>
+          <section aria-label="Protected environments and Edge posture" className="console-card p-5 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[14px] font-semibold text-[#101828]">Protected Environments &amp; Edge Posture</h2>
-              <Link to="/systems" className="text-[12px] font-medium text-[#1d4ed8] hover:underline shrink-0">
-                Manage systems
+              <h2 className="text-[14px] font-medium text-ink">Environments</h2>
+              <Link to="/systems" className="text-[12px] font-medium text-accent-ink hover:underline">
+                Manage
               </Link>
             </div>
 
@@ -664,24 +631,21 @@ export function OverviewPage({
               <PartialFailureNotice
                 message={
                   hasEdgeInventory
-                    ? "Edge inventory refresh failed. Showing the last successfully loaded Edge snapshot. Refresh to retry."
-                    : "Edge inventory is unavailable. Edge health is unknown until it can be loaded. Refresh to retry."
+                    ? "Edge inventory refresh failed. Showing last known snapshot."
+                    : "Edge inventory is unavailable."
                 }
               />
             )}
 
             {scopedEnvs.length === 0 ? (
-              <div className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-3.5 text-[12px] text-[#475467] space-y-1.5">
-                <p>
-                  No protected environments are configured for this organization yet. Create a shadow-only environment in
-                  Systems to begin safely.
-                </p>
-                <Link to="/systems" className="inline-block font-medium text-[#1d4ed8] hover:underline">
-                  Open Systems
+              <div className="rounded-lg border border-hairline bg-surface-subtle p-4 text-[12.5px] text-ink-secondary flex items-center justify-between gap-3">
+                <span>No environments configured</span>
+                <Link to="/systems" className="font-medium text-accent-ink hover:underline shrink-0">
+                  Create
                 </Link>
               </div>
             ) : (
-              <div className="space-y-2.5">
+              <div className="divide-y divide-hairline rounded-lg border border-hairline">
                 {scopedEnvs.map((env) => {
                   const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
                   const healthyCount = envEdges.filter((gw) => {
@@ -694,41 +658,35 @@ export function OverviewPage({
                   }).length;
 
                   return (
-                    <div key={env.id} className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb]/60 p-3 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div key={env.id} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
                         <Link
                           to={`/systems?environment=${encodeURIComponent(env.id)}`}
-                          className="font-mono text-[12.5px] font-semibold text-[#101828] hover:text-[#1d4ed8] hover:underline"
+                          className="font-mono text-[13px] font-medium text-ink hover:text-accent-ink hover:underline"
                         >
                           {env.name}
                         </Link>
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span
-                            className={`px-1.5 py-0.5 rounded border text-[10.5px] font-medium ${
-                              env.write_enabled
-                                ? "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
-                                : "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]"
-                            }`}
-                          >
-                            {env.write_enabled ? "WRITE-ENABLED" : "SHADOW-ONLY (ZERO WRITES)"}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded border text-[10.5px] font-medium ${
-                              env.kill_switch_state
-                                ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
-                                : "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                            }`}
-                          >
-                            {env.kill_switch_state ? "KILL SWITCH ACTIVE" : "Stop inactive"}
-                          </span>
+                        <div className="text-[11.5px] text-ink-muted tabular-nums mt-0.5">
+                          Policy v{env.active_policy_version ?? "--"} ·{" "}
+                          {hasEdgeInventory
+                            ? `Recent-heartbeat Edges: ${healthyCount} / ${envEdges.length} registered`
+                            : "Edge inventory unavailable"}
                         </div>
                       </div>
-                      <div className="text-[12px] text-[#475467] tabular-nums">
-                        Policy v{env.active_policy_version ?? "--"} ·{" "}
-                        {hasEdgeInventory ? (
-                          <>Recent-heartbeat Edges: {healthyCount} / {envEdges.length} registered</>
-                        ) : (
-                          "Edge inventory unavailable"
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                            env.write_enabled
+                              ? "border-status-warn-border bg-status-warn-bg text-status-warn"
+                              : "border-status-info-border bg-status-info-bg text-status-info"
+                          }`}
+                        >
+                          {env.write_enabled ? "Write-enabled" : "Shadow-only"}
+                        </span>
+                        {env.kill_switch_state && (
+                          <span className="rounded-full border border-status-danger-border bg-status-danger-bg px-2 py-0.5 text-[10.5px] font-medium text-status-danger">
+                            Kill switch
+                          </span>
                         )}
                       </div>
                     </div>
@@ -738,45 +696,36 @@ export function OverviewPage({
             )}
           </section>
 
-          {/* 2. Evidence Assurance (Three cryptographic/external dimensions, never collapsed) */}
-          <section aria-label="Evidence assurance summary" className="console-card p-4 space-y-3">
+          <section aria-label="Evidence assurance summary" className="console-card p-5 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[14px] font-semibold text-[#101828] flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-[#1d4ed8]" aria-hidden="true" />
-                Evidence assurance
+              <h2 className="text-[14px] font-medium text-ink flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-ink-muted" strokeWidth={1.5} aria-hidden="true" />
+                <span>Evidence assurance</span>
               </h2>
-              <Link to="/evidence" className="text-[12px] font-medium text-[#1d4ed8] hover:underline shrink-0">
-                Verify offline
+              <Link to="/evidence" className="text-[12px] font-medium text-accent-ink hover:underline">
+                Verify
               </Link>
             </div>
 
             {!evidenceAssurance ? (
-              <div role="status" className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-3.5 text-[12px] text-[#667085]">
-                Server-verified evidence assurance summary is unavailable. Inspect proposals directly in Evidence &amp;
-                Verification.
+              <div role="status" className="rounded-lg border border-hairline bg-surface-subtle p-4 text-[12px] text-ink-muted">
+                Evidence summary unavailable
               </div>
             ) : evidenceAssurance.evaluated_proposals === 0 ? (
-              <div className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-3.5 text-[12px] text-[#667085]">
-                No proposals in this window to verify yet. Once proposals are recorded, event-chain, checkpoint archive,
-                and witness states appear independently here.
+              <div className="rounded-lg border border-hairline bg-surface-subtle p-4 text-[12px] text-ink-muted">
+                No proposals evaluated in this window
               </div>
             ) : (
-              <div className="divide-y divide-[#eaecf0] rounded-lg border border-[#e4e7ec] text-[12px]">
-                <div className="px-3 py-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-[#101828]">Event chain</div>
-                    <div className="text-[11px] text-[#667085] tabular-nums">
-                      {evidenceAssurance.event_chain.v2_valid} v2 valid · {evidenceAssurance.event_chain.v1_legacy_valid}{" "}
-                      legacy
-                    </div>
-                  </div>
+              <div className="divide-y divide-hairline rounded-lg border border-hairline text-[12.5px]">
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-ink-secondary">Event chain</span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                       evidenceAssurance.event_chain.invalid > 0
-                        ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
+                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
                         : evidenceAssurance.event_chain.v2_valid > 0
-                        ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                        : "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]"
+                        ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                        : "border-hairline bg-surface-subtle text-ink-muted"
                     }`}
                   >
                     {evidenceAssurance.event_chain.invalid > 0
@@ -787,22 +736,15 @@ export function OverviewPage({
                   </span>
                 </div>
 
-                <div className="px-3 py-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-[#101828]">External checkpoint / archive</div>
-                    <div className="text-[11px] text-[#667085] tabular-nums">
-                      {evidenceAssurance.external_checkpoint.anchored} anchored ·{" "}
-                      {evidenceAssurance.external_checkpoint.pending + evidenceAssurance.external_checkpoint.not_submitted}{" "}
-                      pending/local
-                    </div>
-                  </div>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-ink-secondary">External checkpoint</span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                       evidenceAssurance.external_checkpoint.failed > 0
-                        ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
+                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
                         : evidenceAssurance.external_checkpoint.anchored === evidenceAssurance.evaluated_proposals
-                        ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                        : "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
+                        ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                        : "border-status-warn-border bg-status-warn-bg text-status-warn"
                     }`}
                   >
                     {evidenceAssurance.external_checkpoint.failed > 0
@@ -813,22 +755,16 @@ export function OverviewPage({
                   </span>
                 </div>
 
-                <div className="px-3 py-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-[#101828]">Independent witness</div>
-                    <div className="text-[11px] text-[#667085] tabular-nums">
-                      {evidenceAssurance.witness_freshness.consistent_independent} external ·{" "}
-                      {evidenceAssurance.witness_freshness.pending_or_unavailable} pending
-                    </div>
-                  </div>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-ink-secondary">Independent witness</span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                       evidenceAssurance.witness_freshness.fork_or_rollback > 0
-                        ? "border-[#fecdca] bg-[#fef3f2] text-[#b42318]"
+                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
                         : evidenceAssurance.witness_freshness.consistent_independent ===
                           evidenceAssurance.evaluated_proposals
-                        ? "border-[#abefc6] bg-[#ecfdf3] text-[#067647]"
-                        : "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]"
+                        ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                        : "border-hairline bg-surface-subtle text-ink-muted"
                     }`}
                   >
                     {evidenceAssurance.witness_freshness.fork_or_rollback > 0
@@ -836,215 +772,154 @@ export function OverviewPage({
                       : evidenceAssurance.witness_freshness.consistent_independent ===
                         evidenceAssurance.evaluated_proposals
                       ? "Current"
-                      : "Unwitnessed / Local"}
+                      : "Local"}
                   </span>
                 </div>
               </div>
             )}
           </section>
 
-          {/* 3. Recurring Control Signals */}
-          <section aria-label="Recurring control signals" className="console-card p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[14px] font-semibold text-[#101828]">Recurring control signals</h2>
-              <Link to="/activity" className="text-[12px] font-medium text-[#1d4ed8] hover:underline shrink-0">
-                Audit log
-              </Link>
-            </div>
-
-            {recurringSignals.length === 0 ? (
-              <div className="rounded-lg border border-[#e4e7ec] bg-[#f9fafb] p-3.5 text-[12px] text-[#667085]">
-                No repeated policy denials, reconciliation loops, or Edge drift signals recorded in this window.
+          {recurringSignals.length > 0 && (
+            <section aria-label="Recurring control signals" className="console-card p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[14px] font-medium text-ink">Control signals</h2>
+                <Link to="/activity" className="text-[12px] font-medium text-accent-ink hover:underline">
+                  Audit log
+                </Link>
               </div>
-            ) : (
-              <ul className="divide-y divide-[#f2f4f7]">
-                {recurringSignals.map((sig) => (
+              <ul className="divide-y divide-hairline">
+                {recurringSignals.slice(0, 4).map((sig) => (
                   <li key={sig.id}>
                     <Link
                       to={sig.link_to}
-                      className="flex items-start justify-between gap-3 py-2 hover:bg-[#f9fafb] rounded px-1.5 -mx-1.5"
+                      className="flex items-center justify-between gap-3 py-2.5 hover:bg-surface-hover rounded-lg px-2 -mx-2 transition-colors"
                     >
-                      <div className="min-w-0">
-                        <div className="text-[12.5px] font-medium text-[#101828] truncate">{sig.label}</div>
-                        <div className="text-[11.5px] text-[#667085] line-clamp-2">{sig.detail}</div>
-                      </div>
-                      <span className="font-mono text-[13px] font-semibold text-[#101828] tabular-nums shrink-0">
+                      <span className="text-[12.5px] font-medium text-ink truncate">{sig.label}</span>
+                      <span className="font-mono text-[12.5px] font-semibold text-ink tabular-nums shrink-0">
                         {sig.count}×
                       </span>
                     </Link>
                   </li>
                 ))}
               </ul>
-            )}
-          </section>
+            </section>
+          )}
         </div>
       )}
 
-      {/* Interactive Synthetic Demo Runner (strictly local demo mode only) */}
+      {/* Synthetic Demo Runner (local demo mode only) */}
       {session && demoStatus?.enabled && canTriggerDemo(session) && (
-        <section className="rounded-xl border border-[#fedf89] bg-[#fffaeb]/80 p-4 space-y-3">
+        <section className="console-card p-4 space-y-3 border-status-warn-border">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-[13.5px] font-semibold text-[#101828] flex items-center gap-1.5">
-                <Play className="w-4 h-4 text-[#b54708]" />
-                Interactive Synthetic Demo Runner (Disposable Local Target)
-              </h2>
-              <p className="text-[12px] text-[#475467]">
-                Triggers real scoped agent HTTP proposals through the local synthetic Edge Gateway against disposable
-                local SQLite customer rows. Separate from shadow-only customer pilots.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("shadow")}
-                className="rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
-              >
-                Send shadow proposal
+            <h2 className="text-[13px] font-medium text-ink flex items-center gap-2">
+              <Play className="w-3.5 h-3.5 text-status-warn" strokeWidth={1.5} />
+              <span>Synthetic Demo Runner</span>
+            </h2>
+            <div className="flex flex-wrap gap-1.5">
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("shadow")} className="rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white hover:bg-accent-hover disabled:opacity-50">
+                Shadow
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("live_approval")}
-                className="rounded-lg bg-[#067647] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#05603a] disabled:opacity-50"
-              >
-                Send synthetic review proposal
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("live_approval")} className="rounded-lg border border-status-ok-border bg-status-ok-bg px-2.5 py-1 text-[12px] font-medium text-status-ok disabled:opacity-50">
+                Review
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("stale_version")}
-                className="rounded-lg border border-[#fedf89] bg-white px-3 py-1.5 text-[12px] font-medium text-[#b54708] hover:bg-[#fffaeb] disabled:opacity-50"
-              >
-                Prepare stale version
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("stale_version")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
+                Stale
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("lost_ack")}
-                className="rounded-lg border border-[#fedf89] bg-white px-3 py-1.5 text-[12px] font-medium text-[#b54708] hover:bg-[#fffaeb] disabled:opacity-50"
-              >
-                Prepare lost acknowledgement
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("lost_ack")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
+                Lost ack
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("policy_deny")}
-                className="rounded-lg border border-[#fecdca] bg-white px-3 py-1.5 text-[12px] font-medium text-[#b42318] hover:bg-[#fef3f2] disabled:opacity-50"
-              >
-                Trigger policy deny
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("policy_deny")} className="rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-[12px] font-medium text-status-danger disabled:opacity-50">
+                Policy deny
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void runDemoScenario("no_op")}
-                className="rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
-              >
-                Send no-op proposal
+              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("no_op")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
+                No-op
               </button>
-              <button
-                type="button"
-                disabled={demoBusy}
-                onClick={() => void resetSyntheticDemoTarget()}
-                className="rounded-lg border border-[#fedf89] bg-[#fef0c7]/60 px-3 py-1.5 text-[12px] font-medium text-[#b54708] hover:bg-[#fef0c7] disabled:opacity-50"
-              >
-                Reset synthetic target
+              <button type="button" disabled={demoBusy} onClick={() => void resetSyntheticDemoTarget()} className="rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 py-1 text-[12px] font-medium text-status-warn disabled:opacity-50">
+                Reset
               </button>
             </div>
           </div>
           {demoStatus.target_customers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-[12px] font-mono text-[#101828]">
-              <span className="text-[#475467] font-sans font-medium">Disposable target rows:</span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono text-ink-secondary">
               {demoStatus.target_customers.map((c) => (
-                <span key={c.customer_id} className="rounded-md bg-white border border-[#fedf89] px-2 py-0.5">
+                <span key={c.customer_id} className="rounded bg-surface-subtle border border-hairline px-2 py-0.5">
                   {c.customer_id}={c.support_tier} (v{c.version})
                 </span>
               ))}
-              {demoStatus.dataset_digest && (
-                <span className="text-[11px] text-[#667085]">sha256:{demoStatus.dataset_digest.slice(0, 12)}</span>
-              )}
             </div>
           )}
         </section>
       )}
 
-      {/* Recent Proposals & Recent Audit Activity table */}
+      {/* Recent Proposals Table — calm 56px Kestrel rows */}
       {session && (
         <DataTableCard
-          title="Recent Agent Proposals & Activity"
-          subtitle="Click any proposal or event to inspect its policy decision, redacted diff, readback, and evidence."
+          title="Recent proposals"
           toolbar={
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-3">
               <SegmentedTabs<"proposals" | "activity">
                 ariaLabel="Recent feed view"
                 value={recentTab}
                 onChange={setRecentTab}
                 options={[
                   { value: "proposals", label: "Proposals", count: proposals.length },
-                  { value: "activity", label: "Audit activity", count: recentActivity.length },
+                  { value: "activity", label: "Audit", count: recentActivity.length },
                 ]}
               />
-              <Link to="/actions" className="text-[12px] font-medium text-[#1d4ed8] hover:underline px-1">
-                Open full ledger
+              <Link to="/proposals" className="text-[12px] font-medium text-accent-ink hover:underline">
+                View all
               </Link>
             </div>
           }
         >
           {recentTab === "proposals" ? (
             !hasLoaded ? (
-              <div
-                role={loading ? "status" : "alert"}
-                className="p-5 text-[12.5px] text-[#475467]"
-              >
-                {loading
-                  ? "Loading recent agent proposals…"
-                  : "Proposal activity could not be loaded. Refresh to retry."}
+              <div role={loading ? "status" : "alert"} className="p-5 text-[12.5px] text-ink-secondary">
+                {loading ? "Loading recent agent proposals…" : "Proposal activity unavailable."}
               </div>
             ) : proposals.length === 0 ? (
-              <div className="p-5 text-[12.5px] text-[#475467]">
-                No proposals received yet. Follow the setup checklist below to enroll your Edge, register an agent, and
-                submit your first shadow proposal.
-              </div>
+              <div className="p-5 text-[12.5px] text-ink-muted">No proposals received yet.</div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12.5px]">
-                  <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[12px] font-medium text-[#667085]">
+                <table className="w-full text-left text-[13px]">
+                  <thead className="border-b border-hairline bg-surface-subtle text-[12px] font-medium text-ink-muted">
                     <tr>
-                      <th className="px-4 py-2.5">Action</th>
+                      <th className="px-5 py-2.5">Action</th>
                       <th className="px-4 py-2.5">Environment</th>
                       <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5">Rationale</th>
-                      <th className="px-4 py-2.5 text-right">Detail</th>
+                      <th className="px-4 py-2.5">Reason</th>
+                      <th className="px-5 py-2.5 text-right">Inspect</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#f2f4f7]">
-                    {proposals.slice(0, 8).map((p) => (
-                      <tr key={p.id} className="hover:bg-[#f9fafb]">
-                        <td className="px-4 py-2.5">
+                  <tbody className="divide-y divide-hairline">
+                    {proposals.slice(0, 6).map((p) => (
+                      <tr key={p.id} className="hover:bg-surface-hover transition-colors">
+                        <td className="px-5 py-3.5">
                           <Link
-                            to={`/actions?proposal=${encodeURIComponent(p.id)}`}
-                            className="font-mono font-medium text-[#101828] hover:text-[#1d4ed8] hover:underline"
+                            to={`/proposals?proposal=${encodeURIComponent(p.id)}`}
+                            className="font-medium text-ink hover:text-accent-ink hover:underline"
                           >
-                            {p.action_name}
+                            {formatActionTitle(p.action_name)}
                           </Link>
-                          <div className="font-mono text-[11px] text-[#667085]">
-                            {p.id.slice(0, 12)} · {p.mode}
+                          <div className="font-mono text-[11.5px] text-ink-muted mt-0.5 flex items-center gap-1.5">
+                            <span>{p.action_name}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{p.id.slice(0, 8)}</span>
                           </div>
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-[12px] text-[#475467]">
+                        <td className="px-4 py-3.5 font-mono text-[12px] text-ink-secondary whitespace-nowrap">
                           {envs.find((e) => e.id === p.environment_id)?.name ?? p.environment_id.slice(0, 8)}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="px-4 py-3.5 whitespace-nowrap">
                           <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
                         </td>
-                        <td className="px-4 py-2.5 text-[#475467] max-w-xs truncate">
-                          {p.reason || "No requester rationale"}
+                        <td className="px-4 py-3.5 text-ink-secondary max-w-xs truncate">
+                          {p.reason || "—"}
                         </td>
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-5 py-3.5 text-right whitespace-nowrap">
                           <Link
-                            to={`/actions?proposal=${encodeURIComponent(p.id)}`}
-                            className="text-[12px] font-medium text-[#1d4ed8] hover:underline"
+                            to={`/proposals?proposal=${encodeURIComponent(p.id)}`}
+                            className="text-[12.5px] font-medium text-accent-ink hover:underline"
                           >
                             Inspect
                           </Link>
@@ -1056,37 +931,31 @@ export function OverviewPage({
               </div>
             )
           ) : recentActivity.length === 0 ? (
-            <div className="p-5 text-[12.5px] text-[#475467]">
-              No audit events recorded in this time window.
-            </div>
+            <div className="p-5 text-[12.5px] text-ink-muted">No audit events recorded.</div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12.5px]">
-                <thead className="border-b border-[#eaecf0] bg-[#f9fafb] text-[12px] font-medium text-[#667085]">
+              <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-hairline bg-surface-subtle text-[12px] font-medium text-ink-muted">
                   <tr>
-                    <th className="px-4 py-2.5">Event</th>
+                    <th className="px-5 py-2.5">Event</th>
                     <th className="px-4 py-2.5">Actor</th>
-                    <th className="px-4 py-2.5">Resource</th>
-                    <th className="px-4 py-2.5">Timestamp (UTC)</th>
-                    <th className="px-4 py-2.5 text-right">Detail</th>
+                    <th className="px-4 py-2.5">Time (UTC)</th>
+                    <th className="px-5 py-2.5 text-right">Detail</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#f2f4f7]">
-                  {recentActivity.slice(0, 10).map((ev) => (
-                    <tr key={`${ev.id}:${ev.sequence}`} className="hover:bg-[#f9fafb]">
-                      <td className="px-4 py-2.5 font-medium text-[#101828]">{ev.label}</td>
-                      <td className="px-4 py-2.5 font-mono text-[12px] text-[#475467]">
-                        {ev.actor_id.slice(0, 14)} ({ev.actor_role})
+                <tbody className="divide-y divide-hairline">
+                  {recentActivity.slice(0, 8).map((ev) => (
+                    <tr key={`${ev.id}:${ev.sequence}`} className="hover:bg-surface-hover transition-colors">
+                      <td className="px-5 py-3 font-medium text-ink">{ev.label}</td>
+                      <td className="px-4 py-3 font-mono text-[12px] text-ink-secondary">
+                        {ev.actor_id.slice(0, 12)} · {ev.actor_role}
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-[12px] text-[#475467]">
-                        {ev.aggregate_id.slice(0, 12)}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-[11.5px] text-[#667085] tabular-nums">
+                      <td className="px-4 py-3 font-mono text-[11.5px] text-ink-muted tabular-nums">
                         {ev.occurred_at.replace("T", " ").slice(0, 19)}Z
                       </td>
-                      <td className="px-4 py-2.5 text-right">
+                      <td className="px-5 py-3 text-right">
                         {ev.link_to ? (
-                          <Link to={ev.link_to} className="text-[12px] font-medium text-[#1d4ed8] hover:underline">
+                          <Link to={ev.link_to} className="text-[12.5px] font-medium text-accent-ink hover:underline">
                             Inspect
                           </Link>
                         ) : (
@@ -1102,9 +971,7 @@ export function OverviewPage({
         </DataTableCard>
       )}
 
-      {/* First-customer shadow activation checklist & deployment boundary */}
       {session && <ActivationChecklist session={session} />}
-
       {session && <DeploymentBoundaryBanner isDemo={Boolean(demoStatus?.enabled)} />}
     </div>
   );

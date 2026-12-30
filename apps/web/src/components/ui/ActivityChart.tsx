@@ -2,10 +2,10 @@ import React, { useState } from "react";
 import type { ConsoleActivityBucket, ConsoleTimeRange } from "@handrail/contracts";
 
 const RANGE_LABELS: Record<ConsoleTimeRange, string> = {
-  "24h": "Proposals per hour · last 24 hours (UTC)",
-  "7d": "Proposals per day · last 7 days (UTC)",
-  "30d": "Proposals per 2-day window · last 30 days (UTC)",
-  all: "Proposals across all observed history (UTC)",
+  "24h": "Last 24 hours (UTC)",
+  "7d": "Last 7 days (UTC)",
+  "30d": "Last 30 days (UTC)",
+  all: "All history (UTC)",
 };
 
 export function ActivityChart({
@@ -32,75 +32,65 @@ export function ActivityChart({
   const hovered = hoveredIdx !== null ? series[hoveredIdx] ?? null : null;
 
   return (
-    <section aria-label="Execution activity chart" className="console-card p-4 flex flex-col justify-between gap-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold text-[#101828]">Execution activity</h2>
-          <p className="text-[12px] text-[#667085] mt-0.5">{RANGE_LABELS[range]}</p>
+    <section aria-label="Execution activity chart" className="console-card p-5 flex flex-col justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-[14px] font-medium text-ink">Execution activity</h2>
+          <span className="text-[12px] text-ink-muted">{RANGE_LABELS[range]}</span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-[12px] text-[#475467]">
+        <div className="flex flex-wrap items-center gap-3 text-[12px] text-ink-secondary">
           <button
             type="button"
             onClick={() => onSelectCategory?.("proposed")}
-            className="inline-flex items-center gap-1.5 hover:text-[#101828]"
+            className="inline-flex items-center gap-1.5 hover:text-ink transition-colors"
           >
-            <span className="h-2.5 w-2.5 rounded-full bg-[#cbd5e1] inline-block" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-ink-muted opacity-70 inline-block" aria-hidden="true" />
             <span>Proposed</span>
           </button>
           <button
             type="button"
             onClick={() => onSelectCategory?.("verified")}
-            className="inline-flex items-center gap-1.5 hover:text-[#101828]"
+            className="inline-flex items-center gap-1.5 hover:text-ink transition-colors"
           >
-            <span className="h-2.5 w-2.5 rounded-full bg-[#1d4ed8] inline-block" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-accent inline-block" aria-hidden="true" />
             <span>Verified</span>
           </button>
           <button
             type="button"
             onClick={() => onSelectCategory?.("failed")}
-            className="inline-flex items-center gap-1.5 hover:text-[#101828]"
+            className="inline-flex items-center gap-1.5 hover:text-ink transition-colors"
           >
-            <span className="h-2.5 w-2.5 rounded-full bg-[#dc2626] inline-block" aria-hidden="true" />
-            <span>Failed / Denied</span>
+            <span className="h-2 w-2 rounded-full bg-status-danger inline-block" aria-hidden="true" />
+            <span>Failed</span>
           </button>
         </div>
       </div>
 
       {unavailable ? (
-        <div role="status" className="h-40 rounded-lg border border-[#e4e7ec] bg-[#f9fafb] flex items-center justify-center text-[12px] text-[#667085] px-4 text-center">
-          Execution activity series is unavailable. Refresh to retry.
+        <div role="status" className="h-36 rounded-lg border border-hairline bg-surface-subtle flex items-center justify-center text-[12px] text-ink-muted px-4 text-center">
+          Activity series unavailable
         </div>
       ) : loading && series.length === 0 ? (
-        <div role="status" className="h-40 rounded-lg border border-[#e4e7ec] bg-[#f9fafb] flex items-center justify-center text-[12px] text-[#667085]">
-          Loading execution activity…
+        <div role="status" className="h-36 rounded-lg border border-hairline bg-surface-subtle flex items-center justify-center text-[12px] text-ink-muted">
+          Loading…
         </div>
       ) : (
         <div className="relative">
-          {/* Chart grid + stacked bars */}
-          <div className="flex gap-2.5 items-end h-40 pt-2">
-            {/* Y-axis ticks */}
-            <div className="flex flex-col justify-between h-full text-[11px] text-[#98a2b3] tabular-nums pr-1 select-none">
+          <div className="flex gap-2.5 items-end h-36 pt-1">
+            <div className="flex flex-col justify-between h-full text-[11px] font-mono text-ink-muted tabular-nums pr-1 select-none">
               <span>{yCeiling}</span>
               <span>{yMid}</span>
               <span>0</span>
             </div>
 
-            {/* Bars area */}
-            <div className="relative flex-1 h-full flex items-end gap-1 sm:gap-1.5 border-b border-[#e4e7ec]">
-              {/* Subtle horizontal gridlines */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-0 border-t border-dashed border-[#eaecf0]"
-              />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-[#eaecf0]"
-              />
+            <div className="relative flex-1 h-full flex items-end gap-1 sm:gap-1.5 border-b border-hairline">
+              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 border-t border-dotted border-dotted-rule" />
+              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dotted border-dotted-rule" />
 
               {series.map((bucket, idx) => {
                 const total = bucket.proposed + bucket.verified + bucket.failed;
-                const heightPct = total > 0 ? Math.max(6, Math.round((total / yCeiling) * 100)) : 0;
+                const heightPct = total > 0 ? Math.max(8, Math.round((total / yCeiling) * 100)) : 0;
                 const failPct = total > 0 ? Math.round((bucket.failed / total) * 100) : 0;
                 const verPct = total > 0 ? Math.round((bucket.verified / total) * 100) : 0;
                 const propPct = Math.max(0, 100 - failPct - verPct);
@@ -121,7 +111,7 @@ export function ActivityChart({
                       else if (bucket.proposed > 0) onSelectCategory?.("proposed");
                     }}
                     className={`group relative flex-1 h-full flex flex-col justify-end rounded-t transition-colors ${
-                      isHovered ? "bg-[#f2f4f7]/70" : ""
+                      isHovered ? "bg-surface-hover" : ""
                     }`}
                   >
                     {total > 0 ? (
@@ -130,17 +120,17 @@ export function ActivityChart({
                         className="w-full rounded-t-[3px] overflow-hidden flex flex-col justify-end"
                       >
                         {bucket.proposed > 0 && (
-                          <div style={{ height: `${propPct}%` }} className="w-full bg-[#cbd5e1] min-h-[2px]" />
+                          <div style={{ height: `${propPct}%` }} className="w-full bg-ink-muted opacity-65 min-h-[2px]" />
                         )}
                         {bucket.verified > 0 && (
-                          <div style={{ height: `${verPct}%` }} className="w-full bg-[#1d4ed8] min-h-[2px]" />
+                          <div style={{ height: `${verPct}%` }} className="w-full bg-accent min-h-[2px]" />
                         )}
                         {bucket.failed > 0 && (
-                          <div style={{ height: `${failPct}%` }} className="w-full bg-[#dc2626] min-h-[2px]" />
+                          <div style={{ height: `${failPct}%` }} className="w-full bg-status-danger min-h-[2px]" />
                         )}
                       </div>
                     ) : (
-                      <div className="w-full h-[2px] bg-[#f2f4f7] rounded-t" />
+                      <div className="w-full h-[2px] bg-surface-hover rounded-t" />
                     )}
                   </button>
                 );
@@ -148,8 +138,7 @@ export function ActivityChart({
             </div>
           </div>
 
-          {/* X-axis labels (evenly sampled so never crowded) */}
-          <div className="pl-7 mt-1.5 flex items-center justify-between text-[11px] text-[#667085] tabular-nums">
+          <div className="pl-7 mt-2 flex items-center justify-between text-[11px] font-mono text-ink-muted tabular-nums">
             {series.length > 0 ? (
               <>
                 <span>{series[0]?.label}</span>
@@ -160,24 +149,20 @@ export function ActivityChart({
             ) : null}
           </div>
 
-          {/* Live detail caption row */}
-          <div className="mt-2 pt-2 border-t border-[#f2f4f7] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#667085] tabular-nums">
-            {hovered ? (
-              <span>
-                Bucket <strong className="text-[#101828]">{hovered.label}</strong> · Proposed:{" "}
-                <strong className="text-[#101828]">{hovered.proposed}</strong> · Verified:{" "}
-                <strong className="text-[#1d4ed8]">{hovered.verified}</strong> · Failed/Denied:{" "}
-                <strong className="text-[#b42318]">{hovered.failed}</strong>
-              </span>
-            ) : totalInWindow === 0 ? (
-              <span>No proposals recorded in the selected time window.</span>
-            ) : (
-              <span>
-                {totalInWindow} proposal{totalInWindow === 1 ? "" : "s"} plotted across {series.length} buckets. Click a
-                legend item or bar to filter the execution ledger.
-              </span>
-            )}
-          </div>
+          {(hovered || totalInWindow === 0) && (
+            <div className="mt-2 pt-2 border-t border-hairline text-[11.5px] text-ink-muted tabular-nums">
+              {hovered ? (
+                <span>
+                  <strong className="font-mono text-ink">{hovered.label}</strong> · Proposed{" "}
+                  <strong className="text-ink">{hovered.proposed}</strong> · Verified{" "}
+                  <strong className="text-accent-ink">{hovered.verified}</strong> · Failed{" "}
+                  <strong className="text-status-danger">{hovered.failed}</strong>
+                </span>
+              ) : (
+                <span>No proposals recorded in this window</span>
+              )}
+            </div>
+          )}
         </div>
       )}
     </section>

@@ -9,7 +9,7 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
   const midTick = Math.floor(topTick / 2);
   const totalFired = totals.reduce((a, b) => a + b, 0);
 
-  const chartH = 128;
+  const chartH = 124;
   const barW = 14;
   const gap = 8;
   const padLeft = 28;
@@ -19,31 +19,31 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
   const height = padTop + chartH + padBottom;
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold text-[#101828]">Alert volume</h2>
-          <p className="text-[12px] text-[#667085]">Alerts fired per hour · last 24 hours (UTC)</p>
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-[14px] font-medium text-ink">Alert volume</h2>
+          <span className="text-[12px] text-ink-muted">Last 24 hours (UTC)</span>
         </div>
-        <div className="flex items-center gap-3 text-[11.5px] text-[#475467]">
+        <div className="flex items-center gap-3 text-[11.5px] text-ink-secondary">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#dc2626]" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-status-danger" aria-hidden="true" />
             Critical
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#d97706]" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-status-warn" aria-hidden="true" />
             Warning
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#d0d5dd]" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-ink-muted opacity-60" aria-hidden="true" />
             Info
           </span>
         </div>
       </div>
 
       {safeBuckets.length === 0 ? (
-        <div className="rounded-lg border border-[#eaecf0] bg-[#f9fafb] py-10 text-center text-[12px] text-[#667085]">
-          No hourly alert volume data available yet.
+        <div className="rounded-lg border border-hairline bg-surface-subtle py-10 text-center text-[12px] text-ink-muted">
+          No alert activity in the last 24 hours
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -51,9 +51,8 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
             viewBox={`0 0 ${width} ${height}`}
             role="img"
             aria-label={`Alert volume over the last 24 hours: ${totalFired} total alerts`}
-            className="w-full h-[162px] block"
+            className="w-full h-[158px] block"
           >
-            {/* Horizontal grid lines */}
             {[0, midTick, topTick].map((tick) => {
               const y = padTop + chartH - (tick / topTick) * chartH;
               return (
@@ -63,16 +62,16 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
                     y1={y}
                     x2={width - 8}
                     y2={y}
-                    stroke="#eaecf0"
+                    stroke="var(--border-hairline)"
                     strokeWidth={1}
                   />
                   <text
                     x={padLeft - 8}
                     y={y + 3.5}
                     textAnchor="end"
-                    fill="#98a2b3"
+                    fill="var(--ink-muted)"
                     fontSize={10}
-                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    fontFamily="JetBrains Mono, ui-monospace, monospace"
                   >
                     {tick}
                   </text>
@@ -80,7 +79,6 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
               );
             })}
 
-            {/* Stacked bars */}
             {safeBuckets.map((b, idx) => {
               const x = padLeft + 6 + idx * (barW + gap);
               const total = b.critical + b.warning + b.info;
@@ -104,18 +102,18 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
                       width={barW}
                       height={2}
                       rx={1}
-                      fill="#f2f4f7"
+                      fill="var(--bg-surface-hover)"
                     />
                   ) : (
                     <>
                       {b.critical > 0 && (
-                        <rect x={x} y={critY} width={barW} height={Math.max(2, critH)} rx={2} fill="#dc2626" />
+                        <rect x={x} y={critY} width={barW} height={Math.max(2, critH)} rx={2} fill="var(--status-danger)" />
                       )}
                       {b.warning > 0 && (
-                        <rect x={x} y={warnY} width={barW} height={Math.max(2, warnH)} rx={2} fill="#d97706" />
+                        <rect x={x} y={warnY} width={barW} height={Math.max(2, warnH)} rx={2} fill="var(--status-warn)" />
                       )}
                       {b.info > 0 && (
-                        <rect x={x} y={infoY} width={barW} height={Math.max(2, infoH)} rx={2} fill="#d0d5dd" />
+                        <rect x={x} y={infoY} width={barW} height={Math.max(2, infoH)} rx={2} fill="var(--ink-muted)" opacity={0.45} />
                       )}
                     </>
                   )}
@@ -124,9 +122,9 @@ export function AlertVolumeChart({ buckets }: { buckets: AlertVolumeBucket[] }) 
                       x={x + barW / 2}
                       y={height - 6}
                       textAnchor="middle"
-                      fill="#98a2b3"
+                      fill="var(--ink-muted)"
                       fontSize={10}
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      fontFamily="JetBrains Mono, ui-monospace, monospace"
                     >
                       {b.label}
                     </text>

@@ -8,7 +8,6 @@ import {
   Circle,
   Clock,
   RefreshCw,
-  ShieldCheck,
   Users,
 } from "lucide-react";
 import {
@@ -272,53 +271,76 @@ export function ActivationChecklist({ session }: { session: SessionInfo }) {
   const allRequiredDone = completedRequired === requiredSteps.length;
   const nextStep = requiredSteps.find((s) => !s.done);
 
+  if (allRequiredDone && !expandedWhenDone) {
+    return (
+      <section
+        aria-label="First shadow proposal"
+        className="console-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+      >
+        <div className="flex items-center gap-2 text-ink-secondary min-w-0">
+          <CheckCircle2 className="w-4 h-4 text-status-ok shrink-0" strokeWidth={1.5} aria-hidden="true" />
+          <span className="truncate">
+            Shadow pipeline active on <code className="text-ink">{env?.name}</code> ({completedRequired} of{" "}
+            {requiredSteps.length} required complete)
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {inspectedShadowProposal && (
+            <Link
+              to={`/actions?proposal=${encodeURIComponent(inspectedShadowProposal.id)}`}
+              className="font-medium text-accent-ink hover:underline"
+            >
+              Inspect shadow result
+            </Link>
+          )}
+          <button
+            type="button"
+            onClick={() => setExpandedWhenDone(true)}
+            className="inline-flex items-center gap-1 text-[12px] text-ink-muted hover:text-ink transition-colors"
+          >
+            <span>Show checklist</span>
+            <ChevronDown className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
       aria-label="First shadow proposal"
-      className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-4"
+      className="console-card p-5 space-y-4"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900">Your first shadow proposal</h2>
-            {data && (
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums ${
-                  allRequiredDone
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                    : "border-sky-200 bg-sky-50 text-sky-900"
-                }`}
-              >
-                {allRequiredDone ? <ShieldCheck className="w-3.5 h-3.5" /> : null}
-                {completedRequired} of {requiredSteps.length} required complete
-              </span>
-            )}
-          </div>
-          <p className="max-w-prose text-xs sm:text-sm text-slate-600">
-            Handrail records the policy decision and redacted preview. Your Edge connects outbound and reads target
-            state with credentials kept inside your network. Shadow proposals leave customer records unchanged.
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="text-[14px] font-medium text-ink">First shadow proposal</h2>
+          {data && (
+            <span className="rounded-full border border-hairline bg-surface-subtle px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary tabular-nums">
+              {completedRequired} / {requiredSteps.length}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
           {allRequiredDone && (
             <button
               type="button"
-              onClick={() => setExpandedWhenDone((v) => !v)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              onClick={() => setExpandedWhenDone(false)}
+              className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink"
             >
-              {expandedWhenDone ? "Collapse checklist" : "Show checklist"}
-              {expandedWhenDone ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              <span>Collapse</span>
+              <ChevronUp className="w-3.5 h-3.5" />
             </button>
           )}
           <button
             type="button"
+            aria-label="Refresh setup"
             disabled={loading}
             onClick={() => void refresh()}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh setup
+            <RefreshCw className="w-3 h-3" />
+            <span>Refresh</span>
           </button>
         </div>
       </div>
