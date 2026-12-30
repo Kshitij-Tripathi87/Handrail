@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   AcceptInvitationRequestSchema,
+  AcknowledgeAlertRequestSchema,
+  AddIncidentNoteRequestSchema,
   AgentRunLimitsSchema,
   ApprovalArtifactSchema,
   ApproveProposalRequestSchema,
@@ -8,9 +10,11 @@ import {
   assertValidTransition,
   canonicalizeJson,
   CreateAgentRunRequestSchema,
+  CreateAlertRuleRequestSchema,
   CreateChangeProposalRequestSchema,
   CreateDelegationRequestSchema,
   CreateEnvironmentRequestSchema,
+  CreateIncidentRequestSchema,
   CreateIntegrationRequestSchema,
   CreateInvitationRequestSchema,
   CreateOrganizationRequestSchema,
@@ -24,13 +28,17 @@ import {
   ReconcileProposalRequestSchema,
   RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
+  ResolveAlertRequestSchema,
   RevokeEdgeRequestSchema,
   RevokeInvitationRequestSchema,
   RevokeMemberRoleRequestSchema,
   SetMemberRolesRequestSchema,
+  SilenceAlertRequestSchema,
   SimulatePolicyRequestSchema,
   TransitionOrganizationLifecycleRequestSchema,
   UndoProposalRequestSchema,
+  UpdateAlertRuleRequestSchema,
+  UpdateIncidentRequestSchema,
   UpdateMemberStatusRequestSchema,
   UpdateOrganizationRequestSchema,
   type AgentRunState,
@@ -51,6 +59,12 @@ import {
   evaluateIntegrationHealth,
   formatIntegrationRecord,
 } from "./integrations.js";
+import {
+  buildAlertsOverview,
+  evaluateTenantAlertRules,
+  formatAlertRule,
+  formatIncident,
+} from "./alerts.js";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
@@ -4379,5 +4393,361 @@ export class ControlPlaneService {
       disconnected: true,
       integration: formatIntegrationRecord(updated, envMap),
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Alerts & Auditable Incidents (Slice 6)
+  // ---------------------------------------------------------------------------
+  private assertOperationalResponder(human: AuthenticatedHuman, actionLabel: string): void {
+    if (!hasAuthenticatedHumanRole(human, "reviewer", "security_admin", "org_owner")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Only reviewer, security_admin, or org_owner can ${actionLabel}`
+      );
+    }
+  }
+
+  async getAlertsOverview(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      envMap.set(env.id, env.name);
+    }
+    const [rules, alerts] = await Promise.all([
+      this.store.listAlertRules ? this.store.listAlertRules(human.tenantId, options.environmentId) : Promise.resolve([]),
+      this.store.listAlertInstances
+        ? this.store.listAlertInstances(human.tenantId, options.environmentId)
+        : Promise.resolve([]),
+    ]);
+    return buildAlertsOverview({
+      rules,
+      alerts,
+      envMap,
+      nowMs: this.now().getTime(),
+    });
+  }
+
+  async createAlertRule(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "create alert rules");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "create alert rules");
+    const parsed = CreateAlertRuleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid alert rule payload");
+    }
+    if (parsed.data.environment_id) {
+      const env = await this.store.getEnvironmentById(human.tenantId, parsed.data.environment_id);
+      if (!env) throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (!this.store.createAlertRuleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules storage is unavailable");
+    }
+    const nowIso = this.now().toISOString();
+    const saved = await this.store.createAlertRuleAtomic({
+      rule: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: parsed.data.environment_id ?? null,
+        name: parsed.data.name,
+        rule_type: parsed.data.rule_type,
+        severity: parsed.data.severity,
+        threshold: parsed.data.threshold,
+        window_minutes: parsed.data.window_minutes,
+        routing_channel: parsed.data.routing_channel,
+        enabled: parsed.data.enabled,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { rule: formatAlertRule(saved, envMap) };
+  }
+
+  async updateAlertRule(human: AuthenticatedHuman, ruleId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "update alert rules");
+    const parsed = UpdateAlertRuleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid alert rule update");
+    }
+    if (!this.store.updateAlertRuleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules storage is unavailable");
+    }
+    const updated = await this.store.updateAlertRuleAtomic({
+      tenantId: human.tenantId,
+      ruleId,
+      patch: parsed.data,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert rule not found");
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { rule: formatAlertRule(updated, envMap) };
+  }
+
+  async evaluateAlertRules(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    if (options.environmentId) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+    }
+    const evalResult = await evaluateTenantAlertRules({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      environmentId: options.environmentId,
+    });
+    const overview = await this.getAlertsOverview(human, options);
+    return { evaluation: evalResult, ...overview };
+  }
+
+  async acknowledgeAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "acknowledge alerts");
+    const parsed = AcknowledgeAlertRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid acknowledgement payload");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "ack",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async silenceAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "silence alerts");
+    const parsed = SilenceAlertRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid silence request");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const nowMs = this.now().getTime();
+    const silencedUntilIso = new Date(nowMs + parsed.data.duration_minutes * 60_000).toISOString();
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "silence",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      silencedUntilIso,
+      nowIso: new Date(nowMs).toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async resolveAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "resolve alerts");
+    const parsed = ResolveAlertRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid resolve payload");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "resolve",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async listIncidents(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      envMap.set(env.id, env.name);
+    }
+    const rows = this.store.listIncidents
+      ? await this.store.listIncidents(human.tenantId, options.environmentId)
+      : [];
+    const incidents = rows.map((r) => formatIncident(r, envMap));
+    return {
+      incidents,
+      summary: {
+        open_count: incidents.filter((i) => i.status === "open").length,
+        investigating_count: incidents.filter((i) => i.status === "investigating").length,
+        mitigated_count: incidents.filter((i) => i.status === "mitigated").length,
+        resolved_count: incidents.filter((i) => i.status === "resolved").length,
+      },
+    };
+  }
+
+  async getIncident(human: AuthenticatedHuman, incidentId: string) {
+    if (!this.store.getIncidentById) {
+      throw new HandrailError("NOT_FOUND", "Incident not found");
+    }
+    const row = await this.store.getIncidentById(human.tenantId, incidentId);
+    if (!row) throw new HandrailError("NOT_FOUND", "Incident not found");
+    const [notes, envMap] = await Promise.all([
+      this.store.listIncidentNotes ? this.store.listIncidentNotes(human.tenantId, incidentId) : Promise.resolve([]),
+      this.getEnvNameMap(human.tenantId),
+    ]);
+    return { incident: formatIncident(row, envMap), notes };
+  }
+
+  async createIncident(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOperationalResponder(human, "declare incidents");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "declare incidents");
+    const parsed = CreateIncidentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident payload");
+    }
+    let environmentId = parsed.data.environment_id ?? null;
+    let linkedProposalId = parsed.data.linked_proposal_id ?? null;
+
+    if (parsed.data.linked_alert_id) {
+      const alert = this.store.getAlertInstanceById
+        ? await this.store.getAlertInstanceById(human.tenantId, parsed.data.linked_alert_id)
+        : null;
+      if (!alert) throw new HandrailError("NOT_FOUND", "Linked alert not found in this organization");
+      environmentId = environmentId ?? alert.environment_id;
+      linkedProposalId = linkedProposalId ?? alert.linked_proposal_id;
+    }
+    if (environmentId) {
+      const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (linkedProposalId) {
+      const prop = await this.store.getProposal(human.tenantId, linkedProposalId);
+      if (!prop) throw new HandrailError("NOT_FOUND", "Linked proposal not found in this organization");
+    }
+    if (!this.store.createIncidentAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+
+    const nowIso = this.now().toISOString();
+    const incidentId = randomUUID();
+    const saved = await this.store.createIncidentAtomic({
+      incident: {
+        id: incidentId,
+        tenant_id: human.tenantId,
+        environment_id: environmentId,
+        title: parsed.data.title,
+        summary: parsed.data.summary,
+        severity: parsed.data.severity,
+        status: "open",
+        owner_user_id: human.id,
+        linked_alert_id: parsed.data.linked_alert_id ?? null,
+        linked_proposal_id: linkedProposalId,
+        resolution_summary: null,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+        resolved_at: null,
+      },
+      initialNote: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: "status_change",
+        body: `Incident declared (${parsed.data.severity}): ${parsed.data.summary}`,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { incident: formatIncident(saved, envMap) };
+  }
+
+  async updateIncident(human: AuthenticatedHuman, incidentId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "update incidents");
+    const parsed = UpdateIncidentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident update");
+    }
+    if (!this.store.updateIncidentAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+    const nowIso = this.now().toISOString();
+    const noteKind =
+      parsed.data.status === "resolved"
+        ? "resolution"
+        : parsed.data.status === "mitigated"
+          ? "mitigation"
+          : "status_change";
+    const updated = await this.store.updateIncidentAtomic({
+      tenantId: human.tenantId,
+      incidentId,
+      patch: {
+        status: parsed.data.status,
+        severity: parsed.data.severity,
+        owner_user_id: parsed.data.owner_user_id,
+        resolution_summary: parsed.data.resolution_summary,
+      },
+      note: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: noteKind,
+        body: parsed.data.status
+          ? `Status -> ${parsed.data.status}: ${parsed.data.reason}${
+              parsed.data.resolution_summary ? ` — ${parsed.data.resolution_summary}` : ""
+            }`
+          : parsed.data.reason,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Incident not found");
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { incident: formatIncident(updated, envMap) };
+  }
+
+  async addIncidentNote(human: AuthenticatedHuman, incidentId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "add incident timeline notes");
+    const parsed = AddIncidentNoteRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident note");
+    }
+    if (!this.store.addIncidentNoteAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+    const saved = await this.store.addIncidentNoteAtomic({
+      note: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: parsed.data.kind,
+        body: parsed.data.body,
+        created_at: this.now().toISOString(),
+      },
+      actorId: human.id,
+      actorRole: human.role,
+    });
+    if (!saved) throw new HandrailError("NOT_FOUND", "Incident not found");
+    return { note: saved };
   }
 }

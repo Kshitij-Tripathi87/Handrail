@@ -13,6 +13,9 @@ import {
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AlertInstanceStatus,
+  type AlertRuleType,
+  type AlertSeverity,
   type AuditEventHashVersion,
   type CheckpointAnchorResultV1,
   type CheckpointArchiveRecordV1,
@@ -20,6 +23,9 @@ import {
   type CheckpointLifecycleState,
   type CheckpointOutboxStatus,
   type EdgeTaskType,
+  type IncidentNoteKind,
+  type IncidentSeverity,
+  type IncidentStatus,
   type IntegrationAuthType,
   type IntegrationCapabilities,
   type IntegrationCategory,
@@ -50,6 +56,8 @@ import {
   type AgentClientRow,
   type AgentRunRow,
   type AgentStepRow,
+  type AlertInstanceRow,
+  type AlertRuleRow,
   type ApprovalDecisionRow,
   type AuditEventAppendInput,
   type AuditEventRow,
@@ -79,6 +87,8 @@ import {
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
+  type IncidentRow,
+  type IncidentTimelineNoteRow,
   type NotificationEnvelopeRow,
   type OrganizationInvitationRow,
   type OrganizationMemberRow,
@@ -239,6 +249,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasCheckpointOutboxSchema: boolean;
   private readonly hasRecoverySchema: boolean;
   private readonly hasIntegrationsSchema: boolean;
+  private readonly hasAlertsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -265,6 +276,11 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasRecoverySchema =
       hasTable("edge_completion_idempotency") && hasColumn("change_proposals", "operator_intervention_required");
     this.hasIntegrationsSchema = hasTable("tenant_integrations");
+    this.hasAlertsSchema =
+      hasTable("alert_rules") &&
+      hasTable("alert_instances") &&
+      hasTable("incidents") &&
+      hasTable("incident_timeline_notes");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -6264,6 +6280,656 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
         .get(params.tenantId, params.integrationId) as Record<string, unknown>;
       return this.mapIntegrationRow(updated);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Alerts & Auditable Incidents (Slice 6)
+  // ---------------------------------------------------------------------------
+  private mapAlertRuleRow(r: Record<string, unknown>): AlertRuleRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      name: String(r.name),
+      rule_type: String(r.rule_type) as AlertRuleType,
+      severity: String(r.severity) as AlertSeverity,
+      threshold: Number(r.threshold),
+      window_minutes: Number(r.window_minutes),
+      routing_channel: String(r.routing_channel),
+      enabled: Number(r.enabled) === 1,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private mapAlertInstanceRow(r: Record<string, unknown>): AlertInstanceRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      rule_id: r.rule_id ? String(r.rule_id) : null,
+      dedupe_key: String(r.dedupe_key),
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as AlertSeverity,
+      status: String(r.status) as AlertInstanceStatus,
+      firing_count: Number(r.firing_count),
+      first_triggered_at: String(r.first_triggered_at),
+      last_triggered_at: String(r.last_triggered_at),
+      acknowledged_by: r.acknowledged_by ? String(r.acknowledged_by) : null,
+      acknowledged_at: r.acknowledged_at ? String(r.acknowledged_at) : null,
+      silenced_until: r.silenced_until ? String(r.silenced_until) : null,
+      resolved_at: r.resolved_at ? String(r.resolved_at) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      linked_incident_id: r.linked_incident_id ? String(r.linked_incident_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private mapIncidentRow(r: Record<string, unknown>): IncidentRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as IncidentSeverity,
+      status: String(r.status) as IncidentStatus,
+      owner_user_id: r.owner_user_id ? String(r.owner_user_id) : null,
+      linked_alert_id: r.linked_alert_id ? String(r.linked_alert_id) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      resolution_summary: r.resolution_summary ? String(r.resolution_summary) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      resolved_at: r.resolved_at ? String(r.resolved_at) : null,
+    };
+  }
+
+  private mapIncidentNoteRow(r: Record<string, unknown>): IncidentTimelineNoteRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      incident_id: String(r.incident_id),
+      actor_id: String(r.actor_id),
+      actor_role: String(r.actor_role),
+      kind: String(r.kind) as IncidentNoteKind,
+      body: String(r.body),
+      created_at: String(r.created_at),
+    };
+  }
+
+  async listAlertRules(tenantId: string, environmentId?: string): Promise<AlertRuleRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM alert_rules
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? ORDER BY created_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAlertRuleRow(r));
+  }
+
+  async getAlertRuleById(tenantId: string, ruleId: string): Promise<AlertRuleRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, ruleId) as Record<string, unknown> | undefined;
+    return row ? this.mapAlertRuleRow(row) : null;
+  }
+
+  async createAlertRuleAtomic(params: {
+    rule: AlertRuleRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules schema is unavailable");
+    }
+    const r = params.rule;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO alert_rules (
+             id, tenant_id, environment_id, name, rule_type, severity, threshold, window_minutes,
+             routing_channel, enabled, created_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          r.id,
+          r.tenant_id,
+          r.environment_id,
+          r.name,
+          r.rule_type,
+          r.severity,
+          r.threshold,
+          r.window_minutes,
+          r.routing_channel,
+          r.enabled ? 1 : 0,
+          r.created_by_user_id,
+          r.created_at,
+          r.updated_at
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: r.tenant_id,
+        aggregate_id: r.tenant_id,
+        event_type: "alert_rule.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          rule_id: r.id,
+          name: r.name,
+          rule_type: r.rule_type,
+          severity: r.severity,
+          threshold: r.threshold,
+          environment_id: r.environment_id,
+        },
+        occurred_at: params.nowIso,
+      });
+      const saved = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ?`)
+        .get(r.tenant_id, r.id) as Record<string, unknown>;
+      return this.mapAlertRuleRow(saved);
+    });
+  }
+
+  async updateAlertRuleAtomic(params: {
+    tenantId: string;
+    ruleId: string;
+    patch: Partial<
+      Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
+    >;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.ruleId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapAlertRuleRow(existing);
+      const next = {
+        name: params.patch.name ?? prev.name,
+        severity: params.patch.severity ?? prev.severity,
+        threshold: params.patch.threshold ?? prev.threshold,
+        window_minutes: params.patch.window_minutes ?? prev.window_minutes,
+        routing_channel: params.patch.routing_channel ?? prev.routing_channel,
+        enabled: params.patch.enabled ?? prev.enabled,
+      };
+      this.db
+        .prepare(
+          `UPDATE alert_rules
+           SET name = ?, severity = ?, threshold = ?, window_minutes = ?, routing_channel = ?, enabled = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          next.name,
+          next.severity,
+          next.threshold,
+          next.window_minutes,
+          next.routing_channel,
+          next.enabled ? 1 : 0,
+          params.nowIso,
+          params.tenantId,
+          params.ruleId
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "alert_rule.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { rule_id: prev.id, name: next.name, enabled: next.enabled, severity: next.severity },
+        occurred_at: params.nowIso,
+      });
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.ruleId) as Record<string, unknown>;
+      return this.mapAlertRuleRow(updated);
+    });
+  }
+
+  async listAlertInstances(tenantId: string, environmentId?: string): Promise<AlertInstanceRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM alert_instances
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY last_triggered_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? ORDER BY last_triggered_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAlertInstanceRow(r));
+  }
+
+  async getAlertInstanceById(tenantId: string, alertId: string): Promise<AlertInstanceRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, alertId) as Record<string, unknown> | undefined;
+    return row ? this.mapAlertInstanceRow(row) : null;
+  }
+
+  async upsertFiringAlertAtomic(params: {
+    tenantId: string;
+    environmentId: string | null;
+    ruleId: string | null;
+    dedupeKey: string;
+    title: string;
+    summary: string;
+    severity: AlertSeverity;
+    linkedProposalId: string | null;
+    nowIso: string;
+  }): Promise<{ alert: AlertInstanceRow; created: boolean }> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert instances schema is unavailable");
+    }
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND dedupe_key = ? LIMIT 1`)
+        .get(params.tenantId, params.dedupeKey) as Record<string, unknown> | undefined;
+
+      if (!existingRaw) {
+        const id = randomUUID();
+        this.db
+          .prepare(
+            `INSERT INTO alert_instances (
+               id, tenant_id, environment_id, rule_id, dedupe_key, title, summary, severity, status,
+               firing_count, first_triggered_at, last_triggered_at, acknowledged_by, acknowledged_at,
+               silenced_until, resolved_at, linked_proposal_id, linked_incident_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'firing', 1, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)`
+          )
+          .run(
+            id,
+            params.tenantId,
+            params.environmentId,
+            params.ruleId,
+            params.dedupeKey,
+            params.title,
+            params.summary,
+            params.severity,
+            params.nowIso,
+            params.nowIso,
+            params.linkedProposalId,
+            params.nowIso,
+            params.nowIso
+          );
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "alert.fired",
+          actor_id: "control_plane_alert_engine",
+          actor_role: "system",
+          payload: {
+            alert_id: id,
+            rule_id: params.ruleId,
+            dedupe_key: params.dedupeKey,
+            severity: params.severity,
+            title: params.title,
+          },
+          occurred_at: params.nowIso,
+        });
+        const saved = this.db
+          .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, id) as Record<string, unknown>;
+        return { alert: this.mapAlertInstanceRow(saved), created: true };
+      }
+
+      const prev = this.mapAlertInstanceRow(existingRaw);
+      const silenceActive =
+        prev.status === "silenced" && prev.silenced_until !== null && prev.silenced_until > params.nowIso;
+      const nextStatus: AlertInstanceStatus = silenceActive
+        ? "silenced"
+        : prev.status === "acknowledged"
+          ? "acknowledged"
+          : "firing";
+      const nextResolvedAt = nextStatus === "firing" ? null : prev.resolved_at;
+      const nextFirstTriggered = prev.status === "resolved" ? params.nowIso : prev.first_triggered_at;
+
+      this.db
+        .prepare(
+          `UPDATE alert_instances
+           SET title = ?, summary = ?, severity = ?, status = ?, firing_count = firing_count + 1,
+               first_triggered_at = ?, last_triggered_at = ?, resolved_at = ?,
+               linked_proposal_id = COALESCE(?, linked_proposal_id), updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.title,
+          params.summary,
+          params.severity,
+          nextStatus,
+          nextFirstTriggered,
+          params.nowIso,
+          nextResolvedAt,
+          params.linkedProposalId,
+          params.nowIso,
+          params.tenantId,
+          prev.id
+        );
+
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return { alert: this.mapAlertInstanceRow(updated), created: false };
+    });
+  }
+
+  async transitionAlertInstanceAtomic(params: {
+    tenantId: string;
+    alertId: string;
+    action: "ack" | "silence" | "resolve" | "auto_resolve";
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    silencedUntilIso?: string | null;
+    nowIso: string;
+  }): Promise<AlertInstanceRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.alertId) as Record<string, unknown> | undefined;
+      if (!existingRaw) return null;
+      const prev = this.mapAlertInstanceRow(existingRaw);
+
+      if (params.action === "ack") {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'acknowledged', acknowledged_by = ?, acknowledged_at = ?, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.actorId, params.nowIso, params.nowIso, params.tenantId, prev.id);
+      } else if (params.action === "silence") {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'silenced', silenced_until = ?, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.silencedUntilIso ?? params.nowIso, params.nowIso, params.tenantId, prev.id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'resolved', resolved_at = ?, silenced_until = NULL, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.nowIso, params.nowIso, params.tenantId, prev.id);
+      }
+
+      const eventType =
+        params.action === "ack"
+          ? "alert.acknowledged"
+          : params.action === "silence"
+            ? "alert.silenced"
+            : "alert.resolved";
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: eventType,
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          alert_id: prev.id,
+          dedupe_key: prev.dedupe_key,
+          previous_status: prev.status,
+          action: params.action,
+          reason: params.reason,
+          ...(params.silencedUntilIso ? { silenced_until: params.silencedUntilIso } : {}),
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return this.mapAlertInstanceRow(updated);
+    });
+  }
+
+  async listIncidents(tenantId: string, environmentId?: string): Promise<IncidentRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM incidents
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM incidents WHERE tenant_id = ? ORDER BY created_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapIncidentRow(r));
+  }
+
+  async getIncidentById(tenantId: string, incidentId: string): Promise<IncidentRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, incidentId) as Record<string, unknown> | undefined;
+    return row ? this.mapIncidentRow(row) : null;
+  }
+
+  async listIncidentNotes(tenantId: string, incidentId: string): Promise<IncidentTimelineNoteRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM incident_timeline_notes
+         WHERE tenant_id = ? AND incident_id = ?
+         ORDER BY created_at ASC`
+      )
+      .all(tenantId, incidentId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapIncidentNoteRow(r));
+  }
+
+  async createIncidentAtomic(params: {
+    incident: IncidentRow;
+    initialNote: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incidents schema is unavailable");
+    }
+    const inc = params.incident;
+    const note = params.initialNote;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO incidents (
+             id, tenant_id, environment_id, title, summary, severity, status, owner_user_id,
+             linked_alert_id, linked_proposal_id, resolution_summary, created_by_user_id,
+             created_at, updated_at, resolved_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          inc.id,
+          inc.tenant_id,
+          inc.environment_id,
+          inc.title,
+          inc.summary,
+          inc.severity,
+          inc.status,
+          inc.owner_user_id,
+          inc.linked_alert_id,
+          inc.linked_proposal_id,
+          inc.resolution_summary,
+          inc.created_by_user_id,
+          inc.created_at,
+          inc.updated_at,
+          inc.resolved_at
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(note.id, note.tenant_id, note.incident_id, note.actor_id, note.actor_role, note.kind, note.body, note.created_at);
+
+      if (inc.linked_alert_id) {
+        this.db
+          .prepare(
+            `UPDATE alert_instances SET linked_incident_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`
+          )
+          .run(inc.id, params.nowIso, inc.tenant_id, inc.linked_alert_id);
+      }
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: inc.tenant_id,
+        aggregate_id: inc.tenant_id,
+        event_type: "incident.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: inc.id,
+          title: inc.title,
+          severity: inc.severity,
+          linked_alert_id: inc.linked_alert_id,
+          linked_proposal_id: inc.linked_proposal_id,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const saved = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ?`)
+        .get(inc.tenant_id, inc.id) as Record<string, unknown>;
+      return this.mapIncidentRow(saved);
+    });
+  }
+
+  async updateIncidentAtomic(params: {
+    tenantId: string;
+    incidentId: string;
+    patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.incidentId) as Record<string, unknown> | undefined;
+      if (!existingRaw) return null;
+      const prev = this.mapIncidentRow(existingRaw);
+      const nextStatus = params.patch.status ?? prev.status;
+      const nextSeverity = params.patch.severity ?? prev.severity;
+      const nextOwner = params.patch.owner_user_id !== undefined ? params.patch.owner_user_id : prev.owner_user_id;
+      const nextResSummary =
+        params.patch.resolution_summary !== undefined ? params.patch.resolution_summary : prev.resolution_summary;
+      const nextResolvedAt =
+        nextStatus === "resolved" ? prev.resolved_at ?? params.nowIso : null;
+
+      this.db
+        .prepare(
+          `UPDATE incidents
+           SET status = ?, severity = ?, owner_user_id = ?, resolution_summary = ?, updated_at = ?, resolved_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          nextStatus,
+          nextSeverity,
+          nextOwner,
+          nextResSummary,
+          params.nowIso,
+          nextResolvedAt,
+          params.tenantId,
+          prev.id
+        );
+
+      const n = params.note;
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: nextStatus === "resolved" ? "incident.resolved" : "incident.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: prev.id,
+          previous_status: prev.status,
+          status: nextStatus,
+          severity: nextSeverity,
+          resolution_summary: nextResSummary,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return this.mapIncidentRow(updated);
+    });
+  }
+
+  async addIncidentNoteAtomic(params: {
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+  }): Promise<IncidentTimelineNoteRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const n = params.note;
+    return this.runInTx(() => {
+      const inc = this.db
+        .prepare(`SELECT id FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(n.tenant_id, n.incident_id) as { id?: string } | undefined;
+      if (!inc?.id) return null;
+
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at);
+
+      this.db
+        .prepare(`UPDATE incidents SET updated_at = ? WHERE tenant_id = ? AND id = ?`)
+        .run(n.created_at, n.tenant_id, n.incident_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: n.tenant_id,
+        aggregate_id: n.tenant_id,
+        event_type: "incident.note_added",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { incident_id: n.incident_id, note_id: n.id, kind: n.kind },
+        occurred_at: n.created_at,
+      });
+
+      return n;
     });
   }
 }

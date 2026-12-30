@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { KeyRound, ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
+import { PageHeader } from "../components/ui/ConsolePrimitives";
 import {
   consoleApi,
   ConsoleApiError,
@@ -100,16 +101,10 @@ export function SettingsPage({
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-          <KeyRound className="w-5 h-5 text-[#0b5cad]" />
-          Operator Settings
-        </h1>
-        <p className="text-xs text-slate-600 mt-0.5">
-          Manage your authenticated session, review MFA assurance and active roles, and configure outbound event
-          webhooks.
-        </p>
-      </div>
+      <PageHeader
+        title="Settings"
+        subtitle="Manage your authenticated session, inspect MFA assurance and server-resolved roles, and configure SSRF-guarded outbound webhooks."
+      />
 
       {msg && (
         <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
@@ -123,7 +118,7 @@ export function SettingsPage({
       )}
 
       {session ? (
-        <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-4 text-sm">
+        <section className="console-card p-5 space-y-4 text-sm">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-700" />
@@ -277,7 +272,7 @@ export function SettingsPage({
       {session && canManageSecurity(session) && (
         <form
           onSubmit={(e) => void handleWebhook(e)}
-          className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3 max-w-md"
+          className="console-card p-5 space-y-3 max-w-md"
         >
           <h2 className="text-sm font-semibold text-slate-800">Event Webhook Subscription (HTTPS / SSRF Guarded)</h2>
           <p className="text-xs text-slate-600">

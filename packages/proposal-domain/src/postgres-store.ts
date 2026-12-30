@@ -14,6 +14,9 @@ import {
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AlertInstanceStatus,
+  type AlertRuleType,
+  type AlertSeverity,
   type AuditEventHashVersion,
   type CheckpointAnchorResultV1,
   type CheckpointArchiveRecordV1,
@@ -21,6 +24,9 @@ import {
   type CheckpointLifecycleState,
   type CheckpointOutboxStatus,
   type EdgeTaskType,
+  type IncidentNoteKind,
+  type IncidentSeverity,
+  type IncidentStatus,
   type IntegrationAuthType,
   type IntegrationCapabilities,
   type IntegrationCategory,
@@ -51,6 +57,8 @@ import {
   type AgentClientRow,
   type AgentRunRow,
   type AgentStepRow,
+  type AlertInstanceRow,
+  type AlertRuleRow,
   type ApprovalDecisionRow,
   type AuditEventAppendInput,
   type AuditEventRow,
@@ -80,6 +88,8 @@ import {
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
+  type IncidentRow,
+  type IncidentTimelineNoteRow,
   type NotificationEnvelopeRow,
   type OrganizationInvitationRow,
   type OrganizationMemberRow,
@@ -231,6 +241,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   private checkpointOutboxSchemaPromise: Promise<boolean> | null = null;
   private recoverySchemaPromise: Promise<boolean> | null = null;
   private integrationsSchemaPromise: Promise<boolean> | null = null;
+  private alertsSchemaPromise: Promise<boolean> | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -299,6 +310,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.integrationsSchemaPromise;
+  }
+
+  private hasAlertsSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.alertsSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.alertsSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name IN ('alert_rules', 'alert_instances', 'incidents', 'incident_timeline_notes')`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 4)
+        .catch(() => false);
+    }
+    return this.alertsSchemaPromise;
   }
 
   /**
@@ -6070,6 +6097,619 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       });
 
       return this.mapIntegrationRow(updated.rows[0]);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Alerts & Auditable Incidents (Slice 6 — PostgreSQL 16 FORCE RLS)
+  // ---------------------------------------------------------------------------
+  private mapAlertRuleRow(r: Record<string, unknown>): AlertRuleRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      name: String(r.name),
+      rule_type: String(r.rule_type) as AlertRuleType,
+      severity: String(r.severity) as AlertSeverity,
+      threshold: Number(r.threshold),
+      window_minutes: Number(r.window_minutes),
+      routing_channel: String(r.routing_channel),
+      enabled: Boolean(r.enabled),
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+    };
+  }
+
+  private mapAlertInstanceRow(r: Record<string, unknown>): AlertInstanceRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      rule_id: r.rule_id ? String(r.rule_id) : null,
+      dedupe_key: String(r.dedupe_key),
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as AlertSeverity,
+      status: String(r.status) as AlertInstanceStatus,
+      firing_count: Number(r.firing_count),
+      first_triggered_at: toPgIso(r.first_triggered_at),
+      last_triggered_at: toPgIso(r.last_triggered_at),
+      acknowledged_by: r.acknowledged_by ? String(r.acknowledged_by) : null,
+      acknowledged_at: r.acknowledged_at ? toPgIso(r.acknowledged_at) : null,
+      silenced_until: r.silenced_until ? toPgIso(r.silenced_until) : null,
+      resolved_at: r.resolved_at ? toPgIso(r.resolved_at) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      linked_incident_id: r.linked_incident_id ? String(r.linked_incident_id) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+    };
+  }
+
+  private mapIncidentRow(r: Record<string, unknown>): IncidentRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as IncidentSeverity,
+      status: String(r.status) as IncidentStatus,
+      owner_user_id: r.owner_user_id ? String(r.owner_user_id) : null,
+      linked_alert_id: r.linked_alert_id ? String(r.linked_alert_id) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      resolution_summary: r.resolution_summary ? String(r.resolution_summary) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+      resolved_at: r.resolved_at ? toPgIso(r.resolved_at) : null,
+    };
+  }
+
+  private mapIncidentNoteRow(r: Record<string, unknown>): IncidentTimelineNoteRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      incident_id: String(r.incident_id),
+      actor_id: String(r.actor_id),
+      actor_role: String(r.actor_role),
+      kind: String(r.kind) as IncidentNoteKind,
+      body: String(r.body),
+      created_at: toPgIso(r.created_at),
+    };
+  }
+
+  async listAlertRules(tenantId: string, environmentId?: string): Promise<AlertRuleRow[]> {
+    if (!(await this.hasAlertsSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = environmentId
+        ? await client.query(
+            `SELECT * FROM alert_rules
+             WHERE tenant_id = $1 AND (environment_id = $2 OR environment_id IS NULL)
+             ORDER BY created_at DESC`,
+            [tenantId, environmentId]
+          )
+        : await client.query(`SELECT * FROM alert_rules WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenantId]);
+      return res.rows.map((r) => this.mapAlertRuleRow(r));
+    });
+  }
+
+  async getAlertRuleById(tenantId: string, ruleId: string): Promise<AlertRuleRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM alert_rules WHERE tenant_id = $1 AND id = $2 LIMIT 1`, [
+        tenantId,
+        ruleId,
+      ]);
+      return res.rows[0] ? this.mapAlertRuleRow(res.rows[0]) : null;
+    });
+  }
+
+  async createAlertRuleAtomic(params: {
+    rule: AlertRuleRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow> {
+    if (!(await this.hasAlertsSchema())) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules schema is unavailable");
+    }
+    const r = params.rule;
+    return this.runInTenantTx(r.tenant_id, async (client) => {
+      const res = await client.query(
+        `INSERT INTO alert_rules (
+           id, tenant_id, environment_id, name, rule_type, severity, threshold, window_minutes,
+           routing_channel, enabled, created_by_user_id, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [
+          r.id,
+          r.tenant_id,
+          r.environment_id,
+          r.name,
+          r.rule_type,
+          r.severity,
+          r.threshold,
+          r.window_minutes,
+          r.routing_channel,
+          r.enabled,
+          r.created_by_user_id,
+          r.created_at,
+          r.updated_at,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: r.tenant_id,
+        aggregate_id: r.tenant_id,
+        event_type: "alert_rule.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          rule_id: r.id,
+          name: r.name,
+          rule_type: r.rule_type,
+          severity: r.severity,
+          threshold: r.threshold,
+          environment_id: r.environment_id,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.mapAlertRuleRow(res.rows[0]);
+    });
+  }
+
+  async updateAlertRuleAtomic(params: {
+    tenantId: string;
+    ruleId: string;
+    patch: Partial<
+      Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
+    >;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(`SELECT * FROM alert_rules WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [
+        params.tenantId,
+        params.ruleId,
+      ]);
+      if (!existing.rows[0]) return null;
+      const prev = this.mapAlertRuleRow(existing.rows[0]);
+      const next = {
+        name: params.patch.name ?? prev.name,
+        severity: params.patch.severity ?? prev.severity,
+        threshold: params.patch.threshold ?? prev.threshold,
+        window_minutes: params.patch.window_minutes ?? prev.window_minutes,
+        routing_channel: params.patch.routing_channel ?? prev.routing_channel,
+        enabled: params.patch.enabled ?? prev.enabled,
+      };
+      const updated = await client.query(
+        `UPDATE alert_rules
+         SET name = $1, severity = $2, threshold = $3, window_minutes = $4, routing_channel = $5, enabled = $6, updated_at = $7
+         WHERE tenant_id = $8 AND id = $9 RETURNING *`,
+        [
+          next.name,
+          next.severity,
+          next.threshold,
+          next.window_minutes,
+          next.routing_channel,
+          next.enabled,
+          params.nowIso,
+          params.tenantId,
+          params.ruleId,
+        ]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "alert_rule.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { rule_id: prev.id, name: next.name, enabled: next.enabled, severity: next.severity },
+        occurred_at: params.nowIso,
+      });
+      return this.mapAlertRuleRow(updated.rows[0]);
+    });
+  }
+
+  async listAlertInstances(tenantId: string, environmentId?: string): Promise<AlertInstanceRow[]> {
+    if (!(await this.hasAlertsSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = environmentId
+        ? await client.query(
+            `SELECT * FROM alert_instances
+             WHERE tenant_id = $1 AND (environment_id = $2 OR environment_id IS NULL)
+             ORDER BY last_triggered_at DESC`,
+            [tenantId, environmentId]
+          )
+        : await client.query(`SELECT * FROM alert_instances WHERE tenant_id = $1 ORDER BY last_triggered_at DESC`, [
+            tenantId,
+          ]);
+      return res.rows.map((r) => this.mapAlertInstanceRow(r));
+    });
+  }
+
+  async getAlertInstanceById(tenantId: string, alertId: string): Promise<AlertInstanceRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM alert_instances WHERE tenant_id = $1 AND id = $2 LIMIT 1`, [
+        tenantId,
+        alertId,
+      ]);
+      return res.rows[0] ? this.mapAlertInstanceRow(res.rows[0]) : null;
+    });
+  }
+
+  async upsertFiringAlertAtomic(params: {
+    tenantId: string;
+    environmentId: string | null;
+    ruleId: string | null;
+    dedupeKey: string;
+    title: string;
+    summary: string;
+    severity: AlertSeverity;
+    linkedProposalId: string | null;
+    nowIso: string;
+  }): Promise<{ alert: AlertInstanceRow; created: boolean }> {
+    if (!(await this.hasAlertsSchema())) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert instances schema is unavailable");
+    }
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM alert_instances WHERE tenant_id = $1 AND dedupe_key = $2 FOR UPDATE`,
+        [params.tenantId, params.dedupeKey]
+      );
+      if (!existing.rows[0]) {
+        const id = randomUUID();
+        const ins = await client.query(
+          `INSERT INTO alert_instances (
+             id, tenant_id, environment_id, rule_id, dedupe_key, title, summary, severity, status,
+             firing_count, first_triggered_at, last_triggered_at, acknowledged_by, acknowledged_at,
+             silenced_until, resolved_at, linked_proposal_id, linked_incident_id, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'firing',1,$9,$9,NULL,NULL,NULL,NULL,$10,NULL,$9,$9) RETURNING *`,
+          [
+            id,
+            params.tenantId,
+            params.environmentId,
+            params.ruleId,
+            params.dedupeKey,
+            params.title,
+            params.summary,
+            params.severity,
+            params.nowIso,
+            params.linkedProposalId,
+          ]
+        );
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "alert.fired",
+          actor_id: "control_plane_alert_engine",
+          actor_role: "system",
+          payload: {
+            alert_id: id,
+            rule_id: params.ruleId,
+            dedupe_key: params.dedupeKey,
+            severity: params.severity,
+            title: params.title,
+          },
+          occurred_at: params.nowIso,
+        });
+        return { alert: this.mapAlertInstanceRow(ins.rows[0]), created: true };
+      }
+
+      const prev = this.mapAlertInstanceRow(existing.rows[0]);
+      const silenceActive =
+        prev.status === "silenced" && prev.silenced_until !== null && prev.silenced_until > params.nowIso;
+      const nextStatus: AlertInstanceStatus = silenceActive
+        ? "silenced"
+        : prev.status === "acknowledged"
+          ? "acknowledged"
+          : "firing";
+      const nextResolvedAt = nextStatus === "firing" ? null : prev.resolved_at;
+      const nextFirstTriggered = prev.status === "resolved" ? params.nowIso : prev.first_triggered_at;
+
+      const upd = await client.query(
+        `UPDATE alert_instances
+         SET title = $1, summary = $2, severity = $3, status = $4, firing_count = firing_count + 1,
+             first_triggered_at = $5, last_triggered_at = $6, resolved_at = $7,
+             linked_proposal_id = COALESCE($8, linked_proposal_id), updated_at = $6
+         WHERE tenant_id = $9 AND id = $10 RETURNING *`,
+        [
+          params.title,
+          params.summary,
+          params.severity,
+          nextStatus,
+          nextFirstTriggered,
+          params.nowIso,
+          nextResolvedAt,
+          params.linkedProposalId,
+          params.tenantId,
+          prev.id,
+        ]
+      );
+      return { alert: this.mapAlertInstanceRow(upd.rows[0]), created: false };
+    });
+  }
+
+  async transitionAlertInstanceAtomic(params: {
+    tenantId: string;
+    alertId: string;
+    action: "ack" | "silence" | "resolve" | "auto_resolve";
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    silencedUntilIso?: string | null;
+    nowIso: string;
+  }): Promise<AlertInstanceRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM alert_instances WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [params.tenantId, params.alertId]
+      );
+      if (!existing.rows[0]) return null;
+      const prev = this.mapAlertInstanceRow(existing.rows[0]);
+
+      const updated =
+        params.action === "ack"
+          ? await client.query(
+              `UPDATE alert_instances
+               SET status = 'acknowledged', acknowledged_by = $1, acknowledged_at = $2, updated_at = $2
+               WHERE tenant_id = $3 AND id = $4 RETURNING *`,
+              [params.actorId, params.nowIso, params.tenantId, prev.id]
+            )
+          : params.action === "silence"
+            ? await client.query(
+                `UPDATE alert_instances
+                 SET status = 'silenced', silenced_until = $1, updated_at = $2
+                 WHERE tenant_id = $3 AND id = $4 RETURNING *`,
+                [params.silencedUntilIso ?? params.nowIso, params.nowIso, params.tenantId, prev.id]
+              )
+            : await client.query(
+                `UPDATE alert_instances
+                 SET status = 'resolved', resolved_at = $1, silenced_until = NULL, updated_at = $1
+                 WHERE tenant_id = $2 AND id = $3 RETURNING *`,
+                [params.nowIso, params.tenantId, prev.id]
+              );
+
+      const eventType =
+        params.action === "ack"
+          ? "alert.acknowledged"
+          : params.action === "silence"
+            ? "alert.silenced"
+            : "alert.resolved";
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: eventType,
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          alert_id: prev.id,
+          dedupe_key: prev.dedupe_key,
+          previous_status: prev.status,
+          action: params.action,
+          reason: params.reason,
+          ...(params.silencedUntilIso ? { silenced_until: params.silencedUntilIso } : {}),
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return this.mapAlertInstanceRow(updated.rows[0]);
+    });
+  }
+
+  async listIncidents(tenantId: string, environmentId?: string): Promise<IncidentRow[]> {
+    if (!(await this.hasAlertsSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = environmentId
+        ? await client.query(
+            `SELECT * FROM incidents
+             WHERE tenant_id = $1 AND (environment_id = $2 OR environment_id IS NULL)
+             ORDER BY created_at DESC`,
+            [tenantId, environmentId]
+          )
+        : await client.query(`SELECT * FROM incidents WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenantId]);
+      return res.rows.map((r) => this.mapIncidentRow(r));
+    });
+  }
+
+  async getIncidentById(tenantId: string, incidentId: string): Promise<IncidentRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM incidents WHERE tenant_id = $1 AND id = $2 LIMIT 1`, [
+        tenantId,
+        incidentId,
+      ]);
+      return res.rows[0] ? this.mapIncidentRow(res.rows[0]) : null;
+    });
+  }
+
+  async listIncidentNotes(tenantId: string, incidentId: string): Promise<IncidentTimelineNoteRow[]> {
+    if (!(await this.hasAlertsSchema())) return [];
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM incident_timeline_notes
+         WHERE tenant_id = $1 AND incident_id = $2
+         ORDER BY created_at ASC`,
+        [tenantId, incidentId]
+      );
+      return res.rows.map((r) => this.mapIncidentNoteRow(r));
+    });
+  }
+
+  async createIncidentAtomic(params: {
+    incident: IncidentRow;
+    initialNote: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow> {
+    if (!(await this.hasAlertsSchema())) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incidents schema is unavailable");
+    }
+    const inc = params.incident;
+    const note = params.initialNote;
+    return this.runInTenantTx(inc.tenant_id, async (client) => {
+      const res = await client.query(
+        `INSERT INTO incidents (
+           id, tenant_id, environment_id, title, summary, severity, status, owner_user_id,
+           linked_alert_id, linked_proposal_id, resolution_summary, created_by_user_id,
+           created_at, updated_at, resolved_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+        [
+          inc.id,
+          inc.tenant_id,
+          inc.environment_id,
+          inc.title,
+          inc.summary,
+          inc.severity,
+          inc.status,
+          inc.owner_user_id,
+          inc.linked_alert_id,
+          inc.linked_proposal_id,
+          inc.resolution_summary,
+          inc.created_by_user_id,
+          inc.created_at,
+          inc.updated_at,
+          inc.resolved_at,
+        ]
+      );
+      await client.query(
+        `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [note.id, note.tenant_id, note.incident_id, note.actor_id, note.actor_role, note.kind, note.body, note.created_at]
+      );
+      if (inc.linked_alert_id) {
+        await client.query(
+          `UPDATE alert_instances SET linked_incident_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4`,
+          [inc.id, params.nowIso, inc.tenant_id, inc.linked_alert_id]
+        );
+      }
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: inc.tenant_id,
+        aggregate_id: inc.tenant_id,
+        event_type: "incident.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: inc.id,
+          title: inc.title,
+          severity: inc.severity,
+          linked_alert_id: inc.linked_alert_id,
+          linked_proposal_id: inc.linked_proposal_id,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.mapIncidentRow(res.rows[0]);
+    });
+  }
+
+  async updateIncidentAtomic(params: {
+    tenantId: string;
+    incidentId: string;
+    patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const existing = await client.query(`SELECT * FROM incidents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [
+        params.tenantId,
+        params.incidentId,
+      ]);
+      if (!existing.rows[0]) return null;
+      const prev = this.mapIncidentRow(existing.rows[0]);
+      const nextStatus = params.patch.status ?? prev.status;
+      const nextSeverity = params.patch.severity ?? prev.severity;
+      const nextOwner = params.patch.owner_user_id !== undefined ? params.patch.owner_user_id : prev.owner_user_id;
+      const nextResSummary =
+        params.patch.resolution_summary !== undefined ? params.patch.resolution_summary : prev.resolution_summary;
+      const nextResolvedAt = nextStatus === "resolved" ? prev.resolved_at ?? params.nowIso : null;
+
+      const updated = await client.query(
+        `UPDATE incidents
+         SET status = $1, severity = $2, owner_user_id = $3, resolution_summary = $4, updated_at = $5, resolved_at = $6
+         WHERE tenant_id = $7 AND id = $8 RETURNING *`,
+        [
+          nextStatus,
+          nextSeverity,
+          nextOwner,
+          nextResSummary,
+          params.nowIso,
+          nextResolvedAt,
+          params.tenantId,
+          prev.id,
+        ]
+      );
+      const n = params.note;
+      await client.query(
+        `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at]
+      );
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: nextStatus === "resolved" ? "incident.resolved" : "incident.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: prev.id,
+          previous_status: prev.status,
+          status: nextStatus,
+          severity: nextSeverity,
+          resolution_summary: nextResSummary,
+        },
+        occurred_at: params.nowIso,
+      });
+      return this.mapIncidentRow(updated.rows[0]);
+    });
+  }
+
+  async addIncidentNoteAtomic(params: {
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+  }): Promise<IncidentTimelineNoteRow | null> {
+    if (!(await this.hasAlertsSchema())) return null;
+    const n = params.note;
+    return this.runInTenantTx(n.tenant_id, async (client) => {
+      const inc = await client.query(`SELECT id FROM incidents WHERE tenant_id = $1 AND id = $2 LIMIT 1`, [
+        n.tenant_id,
+        n.incident_id,
+      ]);
+      if (!inc.rows[0]) return null;
+      await client.query(
+        `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at]
+      );
+      await client.query(`UPDATE incidents SET updated_at = $1 WHERE tenant_id = $2 AND id = $3`, [
+        n.created_at,
+        n.tenant_id,
+        n.incident_id,
+      ]);
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: n.tenant_id,
+        aggregate_id: n.tenant_id,
+        event_type: "incident.note_added",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { incident_id: n.incident_id, note_id: n.id, kind: n.kind },
+        occurred_at: n.created_at,
+      });
+      return n;
     });
   }
 }

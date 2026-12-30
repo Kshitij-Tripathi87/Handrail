@@ -24,6 +24,7 @@ services:
       - ../../db/migrations/011_checkpoint_outbox_and_anchors.sql:/docker-entrypoint-initdb.d/011_checkpoint_outbox_and_anchors.sql:ro
       - ../../db/migrations/012_durable_restart_recovery.sql:/docker-entrypoint-initdb.d/012_durable_restart_recovery.sql:ro
       - ../../db/migrations/013_integrations_registry.sql:/docker-entrypoint-initdb.d/013_integrations_registry.sql:ro
+      - ../../db/migrations/014_alerts_and_incidents.sql:/docker-entrypoint-initdb.d/014_alerts_and_incidents.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

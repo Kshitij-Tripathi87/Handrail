@@ -267,6 +267,7 @@ export async function createFullPilotHarness(
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/009_checkpoint_outbox_and_anchors.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/010_durable_restart_recovery.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/011_integrations_registry.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/012_alerts_and_incidents.sql"), "utf8"));
 
   const mainTok = generateAgentToken("ag1");
   const readOnlyTok = generateAgentToken("ag2");

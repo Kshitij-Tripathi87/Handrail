@@ -630,6 +630,25 @@ describe("real Chromium shadow observer console", () => {
 
         await nav.getByRole("link", { name: "Overview", exact: true }).click();
         await page.getByText(/Credential expired or revoked/i).waitFor({ state: "visible", timeout: 10_000 });
+
+        // Inspect live Alerts & Incidents (Slice 6): Edge is now revoked -> create edge_offline rule -> evaluate -> fires -> acknowledge -> promote to incident
+        await nav.getByRole("link", { name: "Alerts", exact: true }).click();
+        await page.getByRole("heading", { name: "Alerts", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: /New alert rule/i }).click();
+        await page.getByLabel("Rule name").fill("Edge gateway offline > 5m");
+        await page.getByRole("button", { name: "Create alert rule" }).click();
+        await page.getByRole("button", { name: /Evaluate rules/i }).click();
+        await page.getByText("Edge gateway offline > 5m").first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: "Acknowledge" }).click();
+        await page.getByText("Acknowledged", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "alerts-console.png"), fullPage: true });
+
+        await page.getByRole("button", { name: "Promote to incident" }).click();
+        await page.getByRole("heading", { name: "Incidents", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByLabel("Investigation note").fill("Verified revoked Edge credential during rotation test.");
+        await page.getByRole("button", { name: "Add", exact: true }).click();
+        await page.getByText("Verified revoked Edge credential during rotation test.").waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "incidents-console.png"), fullPage: true });
       } finally {
         local.close();
       }

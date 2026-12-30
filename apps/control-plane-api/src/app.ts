@@ -32,6 +32,7 @@ import { registerOrganizationRoutes } from "./routes/organizations.js";
 import { registerBillingRoutes } from "./routes/billing.js";
 import { registerConsoleRoutes } from "./routes/console.js";
 import { registerIntegrationRoutes } from "./routes/integrations.js";
+import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerEdgeRoutes } from "./routes/edge.js";
 
 /**
@@ -628,6 +629,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   await registerBillingRoutes(app, routeCtx);
   registerConsoleRoutes(app, routeCtx);
   registerIntegrationRoutes(app, routeCtx);
+  registerAlertRoutes(app, routeCtx);
   registerEdgeRoutes(app, routeCtx);
 
   return app;

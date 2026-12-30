@@ -1,4 +1,11 @@
 import type {
+  AlertInstanceRecord,
+  AlertInstanceStatus,
+  AlertRuleRecord,
+  AlertRuleType,
+  AlertSeverity,
+  AlertsOverviewResponse,
+  AlertVolumeBucket,
   ConsoleActivityBucket,
   ConsoleActivityEvent,
   ConsoleActivityResponse,
@@ -8,6 +15,11 @@ import type {
   ConsoleOverviewResponse,
   ConsoleTimeRange,
   EvidenceBundleV2,
+  IncidentNoteKind,
+  IncidentRecord,
+  IncidentSeverity,
+  IncidentStatus,
+  IncidentTimelineNoteRecord,
   IntegrationCapabilities,
   IntegrationCategory,
   IntegrationConnectorId,
@@ -20,6 +32,13 @@ import type {
 } from "@handrail/contracts";
 
 export type {
+  AlertInstanceRecord,
+  AlertInstanceStatus,
+  AlertRuleRecord,
+  AlertRuleType,
+  AlertSeverity,
+  AlertsOverviewResponse,
+  AlertVolumeBucket,
   ConsoleActivityBucket,
   ConsoleActivityEvent,
   ConsoleActivityResponse,
@@ -27,6 +46,11 @@ export type {
   ConsoleAttentionResponse,
   ConsoleOverviewResponse,
   ConsoleTimeRange,
+  IncidentNoteKind,
+  IncidentRecord,
+  IncidentSeverity,
+  IncidentStatus,
+  IncidentTimelineNoteRecord,
   IntegrationCapabilities,
   IntegrationCategory,
   IntegrationConnectorId,
@@ -698,6 +722,94 @@ export const consoleApi = {
       "DELETE",
       `/v1/integrations/${encodeURIComponent(id)}`,
       { reason },
+      true
+    ),
+  getAlertsOverview: (environmentId?: string) =>
+    requestJson<AlertsOverviewResponse>(
+      "GET",
+      environmentId ? `/v1/alerts?environment_id=${encodeURIComponent(environmentId)}` : "/v1/alerts"
+    ),
+  createAlertRule: (body: {
+    name: string;
+    environment_id?: string | null;
+    rule_type: AlertRuleType;
+    severity: AlertSeverity;
+    threshold?: number;
+    window_minutes?: number;
+    routing_channel?: string;
+    enabled?: boolean;
+  }) => requestJson<{ rule: AlertRuleRecord }>("POST", "/v1/alerts/rules", body, true),
+  updateAlertRule: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      severity: AlertSeverity;
+      threshold: number;
+      window_minutes: number;
+      routing_channel: string;
+      enabled: boolean;
+    }>
+  ) => requestJson<{ rule: AlertRuleRecord }>("PATCH", `/v1/alerts/rules/${encodeURIComponent(id)}`, patch, true),
+  evaluateAlertRules: (environmentId?: string) =>
+    requestJson<
+      AlertsOverviewResponse & {
+        evaluation: { evaluated_rules: number; firing_upserted: number; auto_resolved: number };
+      }
+    >("POST", "/v1/alerts/evaluate", environmentId ? { environment_id: environmentId } : {}, true),
+  acknowledgeAlert: (id: string, reason = "Acknowledged in console") =>
+    requestJson<{ alert: AlertInstanceRecord }>("POST", `/v1/alerts/${encodeURIComponent(id)}/ack`, { reason }, true),
+  silenceAlert: (id: string, durationMinutes: number, reason: string) =>
+    requestJson<{ alert: AlertInstanceRecord }>(
+      "POST",
+      `/v1/alerts/${encodeURIComponent(id)}/silence`,
+      { duration_minutes: durationMinutes, reason },
+      true
+    ),
+  resolveAlert: (id: string, reason = "Resolved in console") =>
+    requestJson<{ alert: AlertInstanceRecord }>(
+      "POST",
+      `/v1/alerts/${encodeURIComponent(id)}/resolve`,
+      { reason },
+      true
+    ),
+  listIncidents: (environmentId?: string) =>
+    requestJson<{
+      incidents: IncidentRecord[];
+      summary: {
+        open_count: number;
+        investigating_count: number;
+        mitigated_count: number;
+        resolved_count: number;
+      };
+    }>("GET", environmentId ? `/v1/incidents?environment_id=${encodeURIComponent(environmentId)}` : "/v1/incidents"),
+  getIncident: (id: string) =>
+    requestJson<{ incident: IncidentRecord; notes: IncidentTimelineNoteRecord[] }>(
+      "GET",
+      `/v1/incidents/${encodeURIComponent(id)}`
+    ),
+  createIncident: (body: {
+    title: string;
+    summary: string;
+    severity: IncidentSeverity;
+    environment_id?: string | null;
+    linked_alert_id?: string | null;
+    linked_proposal_id?: string | null;
+  }) => requestJson<{ incident: IncidentRecord }>("POST", "/v1/incidents", body, true),
+  updateIncident: (
+    id: string,
+    body: {
+      status?: IncidentStatus;
+      severity?: IncidentSeverity;
+      owner_user_id?: string | null;
+      resolution_summary?: string | null;
+      reason: string;
+    }
+  ) => requestJson<{ incident: IncidentRecord }>("PATCH", `/v1/incidents/${encodeURIComponent(id)}`, body, true),
+  addIncidentNote: (id: string, body: string, kind: IncidentNoteKind = "comment") =>
+    requestJson<{ note: IncidentTimelineNoteRecord }>(
+      "POST",
+      `/v1/incidents/${encodeURIComponent(id)}/notes`,
+      { kind, body },
       true
     ),
   revokeEdge: (credentialId: string, reason = "Revoked in Operator Console") =>

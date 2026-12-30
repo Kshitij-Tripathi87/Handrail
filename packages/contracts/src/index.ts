@@ -146,3 +146,4 @@ export * from "./organizations.js";
 export * from "./checkpoint.js";
 export * from "./console.js";
 export * from "./integrations.js";
+export * from "./alerts.js";

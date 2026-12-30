@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Building2, CreditCard, Lock, PlusCircle, RefreshCw } from "lucide-react";
+import { CreditCard, Lock, PlusCircle, RefreshCw } from "lucide-react";
+import { PageHeader } from "../components/ui/ConsolePrimitives";
 import {
   consoleApi,
   ConsoleApiError,
@@ -317,55 +318,49 @@ export function OrganizationPage({
 
   return (
     <div className="space-y-5 min-w-0 overflow-x-hidden">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <Building2 className="w-5 h-5 text-[#0b5cad]" />
-            Organization, Team &amp; Access
-          </h1>
-          <p className="text-xs text-slate-600 mt-0.5">
-            Tenant scope, memberships, and roles are resolved server-side per request under PostgreSQL FORCE RLS.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {identityOrgs.length > 1 && (
-            <label className="flex items-center gap-2 text-xs text-slate-700">
-              <span>Organization:</span>
-              <select
-                aria-label="Switch active organization"
-                disabled={busy}
-                value={session.tenant_id}
-                onChange={(e) => void handleSwitchOrg(e.target.value)}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-              >
-                {identityOrgs.map((item) => (
-                  <option key={item.tenant_id} value={item.tenant_id}>
-                    {item.organization_name} ({item.lifecycle_status})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
-          <button
-            type="button"
-            onClick={() => setCreateOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
-          >
-            <PlusCircle className="w-3.5 h-3.5 text-[#0b5cad]" />
-            Create organization
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="Team & Access"
+        subtitle="Tenant scope, memberships, invitations, and role bindings are resolved server-side per request under PostgreSQL FORCE RLS."
+        actions={
+          <>
+            {identityOrgs.length > 1 && (
+              <label className="flex items-center gap-2 text-[12px] text-[#344054]">
+                <span>Organization:</span>
+                <select
+                  aria-label="Switch active organization"
+                  disabled={busy}
+                  value={session.tenant_id}
+                  onChange={(e) => void handleSwitchOrg(e.target.value)}
+                  className="rounded-lg border border-[#d0d5dd] bg-white px-2.5 py-1.5 text-[12px] text-[#101828]"
+                >
+                  {identityOrgs.map((item) => (
+                    <option key={item.tenant_id} value={item.tenant_id}>
+                      {item.organization_name} ({item.lifecycle_status})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadAll()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreateOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e40af]"
+            >
+              <PlusCircle className="w-3.5 h-3.5" />
+              Create organization
+            </button>
+          </>
+        }
+      />
 
       {msg && (
         <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">

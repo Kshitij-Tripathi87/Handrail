@@ -7,6 +7,9 @@ import {
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AlertInstanceStatus,
+  type AlertRuleType,
+  type AlertSeverity,
   type AuditEventHashVersion,
   type CheckpointAnchorResultV1,
   type CheckpointArchiveRecordV1,
@@ -17,6 +20,9 @@ import {
   type EdgeTaskType,
   type ExecutionAttemptStatus,
   type HumanRbacRole,
+  type IncidentNoteKind,
+  type IncidentSeverity,
+  type IncidentStatus,
   type IntegrationAuthType,
   type IntegrationCapabilities,
   type IntegrationCategory,
@@ -1548,6 +1554,141 @@ export interface ControlPlaneStore {
     actorRole: string;
     nowIso: string;
   }): Promise<TenantIntegrationRow | null>;
+
+  // Deterministic Alerts & Auditable Incidents (Slice 6)
+  listAlertRules?(tenantId: string, environmentId?: string): Promise<AlertRuleRow[]>;
+  getAlertRuleById?(tenantId: string, ruleId: string): Promise<AlertRuleRow | null>;
+  createAlertRuleAtomic?(params: {
+    rule: AlertRuleRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow>;
+  updateAlertRuleAtomic?(params: {
+    tenantId: string;
+    ruleId: string;
+    patch: Partial<
+      Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
+    >;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow | null>;
+  listAlertInstances?(tenantId: string, environmentId?: string): Promise<AlertInstanceRow[]>;
+  getAlertInstanceById?(tenantId: string, alertId: string): Promise<AlertInstanceRow | null>;
+  upsertFiringAlertAtomic?(params: {
+    tenantId: string;
+    environmentId: string | null;
+    ruleId: string | null;
+    dedupeKey: string;
+    title: string;
+    summary: string;
+    severity: AlertSeverity;
+    linkedProposalId: string | null;
+    nowIso: string;
+  }): Promise<{ alert: AlertInstanceRow; created: boolean }>;
+  transitionAlertInstanceAtomic?(params: {
+    tenantId: string;
+    alertId: string;
+    action: "ack" | "silence" | "resolve" | "auto_resolve";
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    silencedUntilIso?: string | null;
+    nowIso: string;
+  }): Promise<AlertInstanceRow | null>;
+  listIncidents?(tenantId: string, environmentId?: string): Promise<IncidentRow[]>;
+  getIncidentById?(tenantId: string, incidentId: string): Promise<IncidentRow | null>;
+  listIncidentNotes?(tenantId: string, incidentId: string): Promise<IncidentTimelineNoteRow[]>;
+  createIncidentAtomic?(params: {
+    incident: IncidentRow;
+    initialNote: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow>;
+  updateIncidentAtomic?(params: {
+    tenantId: string;
+    incidentId: string;
+    patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow | null>;
+  addIncidentNoteAtomic?(params: {
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+  }): Promise<IncidentTimelineNoteRow | null>;
+}
+
+export interface AlertRuleRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string | null;
+  name: string;
+  rule_type: AlertRuleType;
+  severity: AlertSeverity;
+  threshold: number;
+  window_minutes: number;
+  routing_channel: string;
+  enabled: boolean;
+  created_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertInstanceRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string | null;
+  rule_id: string | null;
+  dedupe_key: string;
+  title: string;
+  summary: string;
+  severity: AlertSeverity;
+  status: AlertInstanceStatus;
+  firing_count: number;
+  first_triggered_at: string;
+  last_triggered_at: string;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  silenced_until: string | null;
+  resolved_at: string | null;
+  linked_proposal_id: string | null;
+  linked_incident_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentRow {
+  id: string;
+  tenant_id: string;
+  environment_id: string | null;
+  title: string;
+  summary: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  owner_user_id: string | null;
+  linked_alert_id: string | null;
+  linked_proposal_id: string | null;
+  resolution_summary: string | null;
+  created_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
+}
+
+export interface IncidentTimelineNoteRow {
+  id: string;
+  tenant_id: string;
+  incident_id: string;
+  actor_id: string;
+  actor_role: string;
+  kind: IncidentNoteKind;
+  body: string;
+  created_at: string;
 }
 
 export interface TenantIntegrationRow {

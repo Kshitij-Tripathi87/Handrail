@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { CreditCard, Lock, ReceiptText, RefreshCw, ShieldCheck, Users } from "lucide-react";
+import { Lock, ReceiptText, RefreshCw, ShieldCheck, Users } from "lucide-react";
+import { PageHeader } from "../components/ui/ConsolePrimitives";
 import {
   consoleApi,
   ConsoleApiError,
@@ -113,38 +114,33 @@ export function BillingPage({ session }: { session: SessionInfo | null }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <CreditCard className="w-5 h-5 text-[#0b5cad]" />
-            Usage &amp; Billing
-          </h1>
-          <p className="text-xs text-slate-600 mt-0.5">
-            Durable database-authoritative plan snapshots, atomic seat caps, proposal quotas, invoices, and audit history.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {hasLinkedProvider && (
+      <PageHeader
+        title="Usage & Billing"
+        subtitle="Durable database-authoritative plan snapshots, atomic seat caps, proposal quotas, invoices, and billing audit history."
+        actions={
+          <>
+            {hasLinkedProvider && (
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={() => void handleReconcile()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#b2ddff] bg-[#eff8ff] px-3 py-1.5 text-[12px] font-medium text-[#175cd3] hover:bg-[#d1e9ff] disabled:opacity-50"
+              >
+                Reconcile provider
+              </button>
+            )}
             <button
               type="button"
-              disabled={reconciling}
-              onClick={() => void handleReconcile()}
-              className="inline-flex items-center gap-1.5 rounded border border-[#0b5cad]/30 bg-white px-3 py-1.5 text-xs font-medium text-[#0b5cad] hover:bg-slate-50 disabled:opacity-50"
+              disabled={loading}
+              onClick={() => void load()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#d0d5dd] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-50"
             >
-              Reconcile provider
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
             </button>
-          )}
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {loading && (
         <p role="status" className="text-xs text-slate-500">
@@ -165,7 +161,7 @@ export function BillingPage({ session }: { session: SessionInfo | null }) {
       {!loading && !err && (
         <>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-2">
+            <section className="console-card p-5 space-y-2">
               <div className="text-xs font-medium text-slate-500">Current plan snapshot</div>
               <div className="text-lg font-semibold text-slate-900">
                 {subInfo?.plan.display_name ?? "Shadow Pilot"}
@@ -209,10 +205,10 @@ export function BillingPage({ session }: { session: SessionInfo | null }) {
               )}
             </section>
 
-            <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-2">
+            <section className="console-card p-5 space-y-2">
               <div className="flex items-center justify-between text-xs font-medium text-slate-500">
                 <span>Current active human seats</span>
-                <Users className="w-4 h-4 text-[#0b5cad]" />
+                <Users className="w-4 h-4 text-[#1d4ed8]" />
               </div>
               <div className="text-2xl font-semibold text-slate-900 tabular-nums">
                 {typeof activeSeats === "number" ? activeSeats : "Unavailable"}
@@ -230,7 +226,7 @@ export function BillingPage({ session }: { session: SessionInfo | null }) {
               </Link>
             </section>
 
-            <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-2">
+            <section className="console-card p-5 space-y-2">
               <div className="text-xs font-medium text-slate-500">
                 Monthly proposal usage ({usage?.period_key ?? "current"})
               </div>
@@ -239,7 +235,7 @@ export function BillingPage({ session }: { session: SessionInfo | null }) {
                 <span className="text-sm font-normal text-slate-500"> / {quota.toLocaleString()}</span>
               </div>
               <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden" aria-hidden="true">
-                <div className="h-full bg-[#0b5cad]" style={{ width: `${quotaPct}%` }} />
+                <div className="h-full bg-[#1d4ed8]" style={{ width: `${quotaPct}%` }} />
               </div>
               <div className="text-xs text-slate-600 tabular-nums">
                 Approvals created: {usage?.totals_by_metric?.["approval.task_created"] ?? 0} · Verified executions:{" "}

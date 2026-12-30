@@ -1324,3 +1324,137 @@ paths:
         "200": { description: Deterministic connector health check result recorded and audited }
         "401": { description: Unauthenticated }
         "404": { description: Integration not found in active tenant }
+  /v1/alerts:
+    get:
+      summary: List tenant-scoped alert rules, deduplicated alert instances, 24h alert volume buckets, and noisiest rules
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Deterministic alerts overview }
+        "401": { description: Unauthenticated }
+  /v1/alerts/rules:
+    post:
+      summary: Create a deterministic tenant-scoped alert rule (requires org_owner or security_admin + fresh MFA + CSRF)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Alert rule created and audited }
+        "403": { description: Admin role and fresh MFA required }
+  /v1/alerts/rules/{id}:
+    patch:
+      summary: Update or enable/disable an existing tenant-scoped alert rule
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert rule updated and audited }
+        "404": { description: Alert rule not found }
+  /v1/alerts/evaluate:
+    post:
+      summary: Run deterministic alert rule evaluation against live tenant telemetry and auto-resolve cleared alerts
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "200": { description: Evaluation summary and refreshed alerts overview }
+  /v1/alerts/{id}/ack:
+    post:
+      summary: Acknowledge a firing alert instance with an immutable audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert acknowledged }
+        "404": { description: Alert not found }
+  /v1/alerts/{id}/silence:
+    post:
+      summary: Temporarily silence an alert instance for a bounded duration with reason and audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert silenced }
+        "403": { description: Admin role and fresh MFA required }
+  /v1/alerts/{id}/resolve:
+    post:
+      summary: Resolve an active alert instance with reason and immutable audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert resolved }
+  /v1/incidents:
+    get:
+      summary: List tenant-scoped operational incidents and status aggregates
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Incidents list and summary }
+    post:
+      summary: Declare an auditable operational incident (optionally promoted from an alert or proposal)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Incident declared with initial timeline entry }
+  /v1/incidents/{id}:
+    get:
+      summary: Fetch an incident record and its full auditable investigation timeline
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Incident details and timeline notes }
+        "404": { description: Incident not found }
+    patch:
+      summary: Transition incident status, severity, owner, or resolution summary with audit trail
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Incident updated and audited }
+  /v1/incidents/{id}/notes:
+    post:
+      summary: Append an auditable investigation note to an incident timeline
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201": { description: Timeline note appended }
