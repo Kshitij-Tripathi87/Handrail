@@ -3,14 +3,23 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "../../App";
+import { RowActionMenu } from "../ui/RowActionMenu";
+import { cleanOperationalTitle, formatActionTitle, formatActorName } from "../../lib/formatters";
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  try {
+    window.localStorage?.clear?.();
+  } catch {
+    // Node 25 jsdom without --localstorage-file
+  }
+  document.documentElement.dataset.theme = "dark";
+  document.documentElement.classList.add("dark");
 });
 
-describe("Enterprise Console Shell (Slice 1 foundation)", () => {
-  it("renders the 4-section sidebar, supports collapsible groups, Cmd/Ctrl+K command palette, and resets environment state on tenant switch", async () => {
+describe("Enterprise Console Shell (Stage 1 Dual-Theme Hybrid Shell)", () => {
+  it("renders the streamlined 4-group sidebar, toggles Graphite Dark / Kestrel Light, collapses to icon rail, supports Cmd/Ctrl+K, and resets state on tenant switch", async () => {
     let activeTenantId = "tenant-a";
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -123,9 +132,27 @@ describe("Enterprise Console Shell (Slice 1 foundation)", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Operations" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Infrastructure" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Governance & Trust" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Administration" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Governance" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Admin" })).toBeTruthy();
     });
+
+    // Graphite Dark is the default theme, toggling switches to Kestrel Light cleanly
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Switch to light theme" }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Switch to dark theme" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+
+    // Sidebar rail collapses to compact icon rail and expands cleanly
+    const sidebar = document.getElementById("handrail-sidebar-nav");
+    expect(sidebar?.getAttribute("data-collapsed")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse navigation rail" }));
+    expect(sidebar?.getAttribute("data-collapsed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Expand navigation rail" }));
+    expect(sidebar?.getAttribute("data-collapsed")).toBe("false");
 
     // Collapsible navigation section works with aria-expanded
     const infraBtn = screen.getByRole("button", { name: "Infrastructure" });
@@ -160,5 +187,34 @@ describe("Enterprise Console Shell (Slice 1 foundation)", () => {
       expect(screen.getByRole("option", { name: "beta-shadow" })).toBeTruthy();
       expect(screen.queryByRole("option", { name: "alpha-shadow" })).toBeNull();
     });
+  });
+
+  it("renders accessible RowActionMenu and clean domain formatters", () => {
+    const onAck = vi.fn();
+    render(
+      <RowActionMenu
+        label="Alert actions"
+        items={[
+          { id: "ack", label: "Acknowledge", onSelect: onAck },
+          { id: "resolve", label: "Resolve", tone: "danger", dividerBefore: true, onSelect: () => undefined },
+        ]}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Alert actions" }));
+    expect(screen.getByRole("menu", { name: "Alert actions" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Acknowledge" }));
+    expect(onAck).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    expect(formatActionTitle("customer.set_support_tier@1")).toBe("Update customer support tier");
+    expect(cleanOperationalTitle("Edge credential revoked (dc3fb8ec-5c9f-47fd-b4eb-fe9d46c59999)")).toBe(
+      "Edge credential revoked"
+    );
+    expect(
+      formatActorName("11111111-2222-3333-4444-555555555555", {
+        id: "11111111-2222-3333-4444-555555555555",
+        subject: "alex.chen@veridian.demo",
+      })
+    ).toBe("alex.chen@veridian.demo");
   });
 });

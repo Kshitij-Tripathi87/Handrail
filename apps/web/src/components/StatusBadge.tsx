@@ -1,19 +1,73 @@
 import React from "react";
 import type { ProposalState } from "@handrail/contracts";
 
-const STATUS_BADGE_MAP: Record<ProposalState, { cls: string; label: string }> = {
-  PROPOSED: { cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#344054]", label: "Proposed" },
-  PENDING_REVIEW: { cls: "border-[#fedf89] bg-[#fffaeb] text-[#b54708]", label: "Pending Review" },
-  APPROVED: { cls: "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]", label: "Approved" },
-  APPLYING: { cls: "border-[#c7d7fe] bg-[#eef4ff] text-[#1d4ed8]", label: "Applying" },
-  APPLIED: { cls: "border-[#abefc6] bg-[#ecfdf3] text-[#067647]", label: "Applied" },
-  STALE: { cls: "border-[#f9dbaf] bg-[#fef6ee] text-[#b93815]", label: "Stale" },
-  FAILED: { cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]", label: "Failed" },
-  REJECTED: { cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]", label: "Rejected" },
-  EXPIRED: { cls: "border-[#e4e7ec] bg-[#f2f4f7] text-[#475467]", label: "Expired" },
-  UNDO_PENDING: { cls: "border-[#d9d6fe] bg-[#f4f3ff] text-[#5925dc]", label: "Undo Pending" },
-  UNDONE: { cls: "border-[#99f6e0] bg-[#f0fdf9] text-[#107569]", label: "Undone" },
-  UNDO_BLOCKED: { cls: "border-[#fecdca] bg-[#fef3f2] text-[#b42318]", label: "Undo Blocked" },
+interface BadgeSpec {
+  cls: string;
+  dot: string;
+  label: string;
+}
+
+const STATUS_BADGE_MAP: Record<ProposalState, BadgeSpec> = {
+  PROPOSED: {
+    cls: "border-hairline bg-surface-subtle text-ink-secondary",
+    dot: "bg-ink-muted",
+    label: "Proposed",
+  },
+  PENDING_REVIEW: {
+    cls: "border-status-warn-border bg-status-warn-bg text-status-warn",
+    dot: "bg-status-warn",
+    label: "Pending review",
+  },
+  APPROVED: {
+    cls: "border-status-info-border bg-status-info-bg text-status-info",
+    dot: "bg-status-info",
+    label: "Approved",
+  },
+  APPLYING: {
+    cls: "border-status-info-border bg-status-info-bg text-status-info",
+    dot: "bg-status-info",
+    label: "Applying",
+  },
+  APPLIED: {
+    cls: "border-status-ok-border bg-status-ok-bg text-status-ok",
+    dot: "bg-status-ok",
+    label: "Applied",
+  },
+  STALE: {
+    cls: "border-status-warn-border bg-status-warn-bg text-status-warn",
+    dot: "bg-status-warn",
+    label: "Stale",
+  },
+  FAILED: {
+    cls: "border-status-danger-border bg-status-danger-bg text-status-danger",
+    dot: "bg-status-danger",
+    label: "Failed",
+  },
+  REJECTED: {
+    cls: "border-status-danger-border bg-status-danger-bg text-status-danger",
+    dot: "bg-status-danger",
+    label: "Rejected",
+  },
+  EXPIRED: {
+    cls: "border-hairline bg-surface-subtle text-ink-muted",
+    dot: "bg-ink-muted",
+    label: "Expired",
+  },
+  UNDO_PENDING: {
+    cls: "border-status-info-border bg-status-info-bg text-status-info",
+    dot: "bg-status-info",
+    label: "Undo pending",
+  },
+  UNDONE: {
+    cls: "border-status-ok-border bg-status-ok-bg text-status-ok",
+    dot: "bg-status-ok",
+    label: "Undone",
+  },
+  UNDO_BLOCKED: {
+    cls: "border-status-danger-border bg-status-danger-bg text-status-danger",
+    dot: "bg-status-danger",
+    label: "Undo blocked",
+  },
 };
 
 export function StatusBadge({
@@ -27,32 +81,37 @@ export function StatusBadge({
 }) {
   if (status === "PROPOSED" && mode === "shadow") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#b2ddff] text-[11.5px] font-medium bg-[#eff8ff] text-[#175cd3]">
-        SHADOW EVALUATED (No Write)
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-status-info-border bg-status-info-bg px-2.5 py-0.5 text-[11.5px] font-medium text-status-info whitespace-nowrap">
+        <span className="h-1.5 w-1.5 rounded-full bg-status-info shrink-0" aria-hidden="true" />
+        <span>SHADOW EVALUATED (No Write)</span>
       </span>
     );
   }
   if (status === "REJECTED" && terminalReason === "no_op") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#e4e7ec] text-[11.5px] font-medium bg-[#f2f4f7] text-[#344054]">
-        NO-OP (Unchanged)
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-subtle px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary whitespace-nowrap">
+        <span className="h-1.5 w-1.5 rounded-full bg-ink-muted shrink-0" aria-hidden="true" />
+        <span>NO-OP (Unchanged)</span>
       </span>
     );
   }
   if (status === "REJECTED" && terminalReason === "policy_denied") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#fecdca] text-[11.5px] font-medium bg-[#fef3f2] text-[#b42318]">
-        Policy Denied
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-status-danger-border bg-status-danger-bg px-2.5 py-0.5 text-[11.5px] font-medium text-status-danger whitespace-nowrap">
+        <span className="h-1.5 w-1.5 rounded-full bg-status-danger shrink-0" aria-hidden="true" />
+        <span>Policy denied</span>
       </span>
     );
   }
   const style = STATUS_BADGE_MAP[status] ?? {
-    cls: "border-[#e4e7ec] bg-[#f9fafb] text-[#344054]",
+    cls: "border-hairline bg-surface-subtle text-ink-secondary",
+    dot: "bg-ink-muted",
     label: status,
   };
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11.5px] font-medium ${style.cls}`}>
-      {style.label}
+    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium whitespace-nowrap ${style.cls}`}>
+      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${style.dot}`} aria-hidden="true" />
+      <span>{style.label}</span>
     </span>
   );
 }

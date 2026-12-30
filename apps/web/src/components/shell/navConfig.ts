@@ -1,50 +1,54 @@
-import type React from "react";
 import {
   Activity,
-  AlertOctagon,
   Bell,
   Bot,
   CreditCard,
   FileCheck2,
   GitBranch,
-  History,
   LayoutDashboard,
-  Plug,
   Server,
   Settings,
   Shield,
   ShieldCheck,
   Users,
+  type LucideIcon,
 } from "lucide-react";
 
-export type NavSectionName = "Operations" | "Infrastructure" | "Governance & Trust" | "Administration";
+export type NavSectionName = "Operations" | "Infrastructure" | "Governance" | "Admin";
+
+export interface NavSubTab {
+  to: string;
+  label: string;
+  aliases?: readonly string[];
+}
 
 export interface ConsoleNavItem {
   id: string;
   to: string;
-  aliases?: string[];
+  aliases?: readonly string[];
   label: string;
   section: NavSectionName;
-  icon: React.ComponentType<{ className?: string }>;
-  keywords: string[];
+  icon: LucideIcon;
+  keywords: readonly string[];
+  subTabs?: readonly NavSubTab[];
 }
 
 export const NAV_SECTIONS: readonly NavSectionName[] = [
   "Operations",
   "Infrastructure",
-  "Governance & Trust",
-  "Administration",
+  "Governance",
+  "Admin",
 ];
 
 export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
-  // Operations
+  // Operations (4)
   {
     id: "overview",
     to: "/",
     label: "Overview",
     section: "Operations",
     icon: LayoutDashboard,
-    keywords: ["command center", "kpis", "health", "summary", "home"],
+    keywords: ["command center", "kpis", "health", "summary", "home", "dashboard"],
   },
   {
     id: "approvals",
@@ -56,38 +60,27 @@ export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
   },
   {
     id: "proposals",
-    to: "/actions",
-    aliases: ["/proposals"],
-    label: "Proposals & Executions",
+    to: "/proposals",
+    aliases: ["/actions"],
+    label: "Proposals",
     section: "Operations",
     icon: Activity,
-    keywords: ["actions", "proposals", "executions", "ledger", "timeline", "reconciliation", "undo"],
+    keywords: ["actions", "proposals", "executions", "trace", "diff", "ledger", "reconciliation", "undo"],
   },
   {
     id: "alerts",
     to: "/alerts",
-    label: "Alerts",
+    aliases: ["/incidents"],
+    label: "Alerts & Incidents",
     section: "Operations",
     icon: Bell,
-    keywords: ["signals", "attention", "dead letter", "warnings"],
+    keywords: ["alerts", "incidents", "signals", "attention", "dead letter", "recovery", "investigation"],
+    subTabs: [
+      { to: "/alerts", label: "Alerts" },
+      { to: "/incidents", label: "Incidents" },
+    ],
   },
-  {
-    id: "incidents",
-    to: "/incidents",
-    label: "Incidents",
-    section: "Operations",
-    icon: AlertOctagon,
-    keywords: ["recovery", "reconciliation", "intervention", "investigation"],
-  },
-  {
-    id: "activity",
-    to: "/activity",
-    label: "Activity",
-    section: "Operations",
-    icon: History,
-    keywords: ["audit", "events", "log", "timeline", "who did what"],
-  },
-  // Infrastructure
+  // Infrastructure (2)
   {
     id: "agents",
     to: "/agents",
@@ -99,61 +92,63 @@ export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
   {
     id: "systems",
     to: "/systems",
-    label: "Systems & Environments",
+    aliases: ["/integrations"],
+    label: "Systems & Integrations",
     section: "Infrastructure",
     icon: Server,
-    keywords: ["systems", "environments", "edge", "kill switch", "databases", "heartbeat"],
+    keywords: ["systems", "environments", "integrations", "edge", "kill switch", "postgresql", "mysql", "mcp", "connectors"],
+    subTabs: [
+      { to: "/systems", label: "Environments" },
+      { to: "/integrations", label: "Integrations" },
+    ],
   },
-  {
-    id: "integrations",
-    to: "/integrations",
-    label: "Integrations",
-    section: "Infrastructure",
-    icon: Plug,
-    keywords: ["mcp", "postgresql", "mysql", "kubernetes", "sso", "connectors"],
-  },
-  // Governance & Trust
+  // Governance (2)
   {
     id: "policies",
     to: "/policies",
     label: "Policies",
-    section: "Governance & Trust",
+    section: "Governance",
     icon: Shield,
-    keywords: ["rules", "simulate", "publish", "authorization", "deterministic"],
+    keywords: ["rules", "simulate", "publish", "authorization", "deterministic", "versions", "diff"],
   },
   {
     id: "evidence",
     to: "/evidence",
-    label: "Evidence & Verification",
-    section: "Governance & Trust",
+    aliases: ["/activity"],
+    label: "Evidence & Audit",
+    section: "Governance",
     icon: FileCheck2,
-    keywords: ["five truths", "bundle", "checkpoint", "witness", "offline verifier", "merkle", "audit"],
+    keywords: ["five truths", "bundle", "checkpoint", "witness", "offline verifier", "merkle", "audit", "activity", "events", "log"],
+    subTabs: [
+      { to: "/evidence", label: "Verification" },
+      { to: "/activity", label: "Audit log" },
+    ],
   },
-  // Administration
+  // Admin (3)
   {
     id: "team",
-    to: "/organization",
-    aliases: ["/invitations/accept", "/team"],
+    to: "/team",
+    aliases: ["/organization", "/invitations/accept"],
     label: "Team & Access",
-    section: "Administration",
+    section: "Admin",
     icon: Users,
     keywords: ["organization", "members", "invitations", "roles", "rbac", "sso"],
   },
   {
     id: "billing",
     to: "/billing",
-    label: "Usage & Billing",
-    section: "Administration",
+    label: "Billing",
+    section: "Admin",
     icon: CreditCard,
-    keywords: ["subscription", "seats", "quota", "invoices", "plan", "razorpay"],
+    keywords: ["usage", "subscription", "seats", "quota", "invoices", "plan", "razorpay"],
   },
   {
     id: "settings",
     to: "/settings",
     label: "Settings",
-    section: "Administration",
+    section: "Admin",
     icon: Settings,
-    keywords: ["session", "security", "webhooks", "retention", "preferences"],
+    keywords: ["session", "security", "webhooks", "retention", "preferences", "theme"],
   },
 ];
 
@@ -163,6 +158,11 @@ export function matchNavItem(pathname: string): ConsoleNavItem | undefined {
     if (pathname === item.to) return true;
     return Boolean(item.aliases?.includes(pathname));
   });
+}
+
+export function matchSubTab(item: ConsoleNavItem | undefined, pathname: string): NavSubTab | undefined {
+  if (!item?.subTabs) return undefined;
+  return item.subTabs.find((t) => t.to === pathname || Boolean(t.aliases?.includes(pathname)));
 }
 
 export { GitBranch };

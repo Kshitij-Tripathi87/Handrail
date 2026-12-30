@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   HelpCircle,
   Menu,
+  Moon,
   Search,
   ShieldAlert,
+  Sun,
   X,
 } from "lucide-react";
 import type {
@@ -18,8 +20,10 @@ import type {
   IdentitySessionInfo,
   SessionInfo,
 } from "../../api";
+import { cleanOperationalTitle } from "../../lib/formatters";
 import { isReadOnlyObserver } from "../../lib/rbac";
-import { matchNavItem } from "./navConfig";
+import { useTheme } from "../../lib/theme";
+import { matchNavItem, matchSubTab } from "./navConfig";
 
 export function TopBar({
   session,
@@ -53,6 +57,7 @@ export function TopBar({
   onOpenHelp: () => void;
 }) {
   const location = useLocation();
+  const { theme, toggleTheme } = useTheme();
   const [attentionOpen, setAttentionOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -79,71 +84,62 @@ export function TopBar({
   }, [attentionOpen]);
 
   const activeNav = matchNavItem(location.pathname);
-  const activeOrg = session ? identityOrgs.find((o) => o.tenant_id === session.tenant_id) : undefined;
+  const activeSubTab = matchSubTab(activeNav, location.pathname);
   const attentionTotal = attention?.total_count ?? 0;
   const attentionCritical = attention?.critical_count ?? 0;
 
   return (
-    <header className="sticky top-0 z-30 min-h-[52px] border-b border-[#e4e7ec] bg-white/95 backdrop-blur-sm px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2">
-      {/* Left: mobile menu + breadcrumb + boundary pill */}
-      <div className="flex flex-wrap items-center gap-2 min-w-0">
+    <header className="sticky top-0 z-30 h-[52px] border-b border-hairline bg-canvas/90 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between gap-3 shrink-0">
+      {/* Left: mobile menu + breadcrumb + observer posture badge when applicable */}
+      <div className="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
           aria-label="Toggle navigation menu"
           aria-expanded={mobileNavOpen}
           aria-controls="handrail-sidebar-nav"
           onClick={onToggleMobileNav}
-          className="md:hidden inline-flex items-center justify-center rounded-md border border-[#e4e7ec] p-1.5 text-[#344054] hover:bg-[#f2f4f7]"
+          className="md:hidden inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
         >
-          {mobileNavOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          {mobileNavOpen ? <X className="w-4 h-4" strokeWidth={1.5} /> : <Menu className="w-4 h-4" strokeWidth={1.5} />}
         </button>
 
         <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] min-w-0">
           {activeNav ? (
             <>
-              <span className="text-[#667085] hidden sm:inline truncate">{activeNav.section}</span>
-              <span className="text-[#d0d5dd] hidden sm:inline" aria-hidden="true">
+              <span className="text-ink-muted hidden sm:inline truncate">{activeNav.section}</span>
+              <span className="text-ink-muted/60 hidden sm:inline" aria-hidden="true">
                 /
               </span>
-              <span className="font-medium text-[#101828] truncate">{activeNav.label}</span>
+              <span className="font-medium text-ink truncate">
+                {activeSubTab && activeSubTab.to !== activeNav.to ? activeSubTab.label : activeNav.label}
+              </span>
             </>
           ) : (
-            <span className="font-medium text-[#101828]">Handrail</span>
+            <span className="font-medium text-ink">Handrail</span>
           )}
         </nav>
 
-        <span
-          className={`rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-            session && isReadOnlyObserver(session)
-              ? "border-[#b2ddff] bg-[#eff8ff] text-[#175cd3]"
-              : demoStatus?.enabled
-              ? "border-[#fedf89] bg-[#fffaeb] text-[#b54708]"
-              : "border-[#e4e7ec] bg-[#f9fafb] text-[#475467]"
-          }`}
-        >
-          {session && isReadOnlyObserver(session)
-            ? "SHADOW-ONLY OBSERVER"
-            : demoStatus?.enabled
-            ? "Synthetic Demo Console"
-            : "Shadow-only beta"}
-        </span>
-      </div>
-
-      {/* Right: tenant/env selectors + search + attention bell + help + identity */}
-      <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-        {session && identityOrgs.length === 1 && activeOrg && (
-          <span className="hidden lg:inline-block rounded-md border border-[#e4e7ec] bg-[#f9fafb] px-2.5 py-1 text-[12px] font-medium text-[#344054] max-w-[170px] truncate">
-            {activeOrg.organization_name}
+        {session && isReadOnlyObserver(session) && (
+          <span className="rounded-full border border-status-info-border bg-status-info-bg px-2.5 py-0.5 text-[11px] font-medium text-status-info whitespace-nowrap">
+            SHADOW-ONLY OBSERVER
           </span>
         )}
+        {!session && demoStatus?.enabled && (
+          <span className="rounded-full border border-status-warn-border bg-status-warn-bg px-2.5 py-0.5 text-[11px] font-medium text-status-warn whitespace-nowrap">
+            Synthetic demo
+          </span>
+        )}
+      </div>
 
+      {/* Right: org/env scope + Search ⌘K + Theme toggle + Attention bell + Help */}
+      <div className="flex items-center gap-2 min-w-0 shrink-0">
         {session && identityOrgs.length > 1 && (
           <select
             aria-label="Active organization"
             disabled={switchingOrg}
             value={session.tenant_id}
             onChange={(e) => onSwitchOrg(e.target.value)}
-            className="rounded-md border border-[#d0d5dd] bg-white px-2.5 py-1 text-[12px] font-medium text-[#101828] max-w-[180px] disabled:opacity-60"
+            className="h-8 rounded-lg border border-hairline bg-surface px-2.5 text-[12px] font-medium text-ink max-w-[168px] hover:border-border-strong disabled:opacity-60 transition-colors"
           >
             {identityOrgs.map((org) => (
               <option key={org.tenant_id} value={org.tenant_id}>
@@ -158,7 +154,7 @@ export function TopBar({
             aria-label="Active environment"
             value={selectedEnvironmentId}
             onChange={(e) => onSelectEnvironment(e.target.value)}
-            className="rounded-md border border-[#d0d5dd] bg-white px-2.5 py-1 text-[12px] font-medium text-[#344054] max-w-[165px]"
+            className="h-8 rounded-lg border border-hairline bg-surface px-2.5 text-[12px] font-medium text-ink-secondary hover:border-border-strong hover:text-ink max-w-[160px] transition-colors"
           >
             <option value="ALL">All environments</option>
             {environments.map((env) => (
@@ -173,15 +169,30 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenSearch}
-            className="hidden sm:inline-flex items-center gap-2 rounded-lg border border-[#e4e7ec] bg-[#f9fafb] px-2.5 py-1 text-[12px] text-[#667085] hover:border-[#d0d5dd] hover:text-[#101828]"
+            className="hidden sm:inline-flex h-8 items-center gap-2 rounded-lg border border-hairline bg-surface px-2.5 text-[12.5px] text-ink-muted hover:border-border-strong hover:text-ink transition-colors"
           >
-            <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Search Handrail</span>
-            <kbd className="ml-1 rounded border border-[#e4e7ec] bg-white px-1 py-0.5 font-mono text-[10px] text-[#667085]">
+            <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            <span>Search</span>
+            <kbd className="ml-2 rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-[10px] text-ink-muted">
               ⌘K
             </kbd>
           </button>
         )}
+
+        {/* Dual-Theme Toggle (Graphite Dark <-> Kestrel Light) */}
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          title={theme === "dark" ? "Switch to Kestrel Light" : "Switch to Graphite Dark"}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
+        >
+          {theme === "dark" ? (
+            <Sun className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <Moon className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+          )}
+        </button>
 
         {/* Operational Attention Bell */}
         {session && (
@@ -191,17 +202,16 @@ export function TopBar({
               aria-label="Operational attention"
               aria-expanded={attentionOpen}
               onClick={() => setAttentionOpen((v) => !v)}
-              className="relative inline-flex items-center justify-center rounded-lg border border-[#e4e7ec] bg-white p-1.5 text-[#475467] hover:bg-[#f9fafb] hover:text-[#101828]"
+              className="relative inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
             >
-              <Bell className="w-4 h-4" aria-hidden="true" />
+              <Bell className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
               {attentionTotal > 0 && (
                 <span
-                  className={`absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums text-white ${
-                    attentionCritical > 0 ? "bg-[#d92d20]" : "bg-[#dc6803]"
+                  className={`absolute top-1.5 right-1.5 h-2 w-2 rounded-full ring-2 ring-surface ${
+                    attentionCritical > 0 ? "bg-status-danger" : "bg-status-warn"
                   }`}
-                >
-                  {attentionTotal > 99 ? "99+" : attentionTotal}
-                </span>
+                  aria-hidden="true"
+                />
               )}
             </button>
 
@@ -209,53 +219,53 @@ export function TopBar({
               <div
                 role="region"
                 aria-label="Operational attention items"
-                className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-[#e4e7ec] bg-white shadow-lg overflow-hidden z-40"
+                className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-border-strong bg-surface-elevated shadow-popover overflow-hidden z-40"
               >
-                <div className="px-3.5 py-2.5 border-b border-[#eaecf0] flex items-center justify-between">
-                  <span className="text-[12px] font-semibold text-[#101828]">
+                <div className="px-4 py-3 border-b border-hairline flex items-center justify-between">
+                  <span className="text-[12.5px] font-medium text-ink">
                     Needs attention ({attentionTotal})
                   </span>
                   <Link
                     to="/alerts"
                     onClick={() => setAttentionOpen(false)}
-                    className="text-[11px] font-medium text-[#1d4ed8] hover:underline"
+                    className="text-[12px] font-medium text-accent-ink hover:underline"
                   >
-                    View all signals
+                    View all
                   </Link>
                 </div>
                 {attentionTotal === 0 ? (
-                  <div className="px-4 py-5 text-center text-[12px] text-[#667085]">
+                  <div className="px-4 py-6 text-center text-[12.5px] text-ink-muted">
                     No active operational risks or unresolved reconciliation tasks.
                   </div>
                 ) : (
-                  <ul className="max-h-72 overflow-y-auto divide-y divide-[#f2f4f7]">
+                  <ul className="max-h-72 overflow-y-auto divide-y divide-hairline">
                     {(attention?.items ?? []).slice(0, 6).map((item) => (
                       <li key={item.id}>
                         <Link
                           to={item.link_to}
                           onClick={() => setAttentionOpen(false)}
-                          className="block px-3.5 py-2.5 hover:bg-[#f9fafb] space-y-0.5"
+                          className="block px-4 py-3 hover:bg-surface-hover transition-colors space-y-1"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[12px] font-medium text-[#101828] truncate flex items-center gap-1.5">
+                            <span className="text-[12.5px] font-medium text-ink truncate flex items-center gap-1.5">
                               {item.severity === "critical" ? (
-                                <ShieldAlert className="w-3.5 h-3.5 text-[#d92d20] shrink-0" />
+                                <ShieldAlert className="h-3.5 w-3.5 text-status-danger shrink-0" strokeWidth={1.5} />
                               ) : (
-                                <AlertTriangle className="w-3.5 h-3.5 text-[#dc6803] shrink-0" />
+                                <AlertTriangle className="h-3.5 w-3.5 text-status-warn shrink-0" strokeWidth={1.5} />
                               )}
-                              <span className="truncate">{item.title}</span>
+                              <span className="truncate">{cleanOperationalTitle(item.title)}</span>
                             </span>
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                              className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium shrink-0 ${
                                 item.severity === "critical"
-                                  ? "bg-[#fef3f2] text-[#b42318]"
-                                  : "bg-[#fffaeb] text-[#b54708]"
+                                  ? "bg-status-danger-bg text-status-danger"
+                                  : "bg-status-warn-bg text-status-warn"
                               }`}
                             >
                               {item.severity === "critical" ? "Critical" : "Warning"}
                             </span>
                           </div>
-                          <p className="text-[11px] text-[#667085] line-clamp-2">{item.detail}</p>
+                          <p className="text-[11.5px] text-ink-secondary line-clamp-2">{item.detail}</p>
                         </Link>
                       </li>
                     ))}
@@ -270,22 +280,21 @@ export function TopBar({
           type="button"
           aria-label="Help and support"
           onClick={onOpenHelp}
-          className="hidden sm:inline-flex items-center justify-center rounded-lg border border-[#e4e7ec] bg-white p-1.5 text-[#475467] hover:bg-[#f9fafb] hover:text-[#101828]"
+          className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
         >
-          <HelpCircle className="w-4 h-4" aria-hidden="true" />
+          <HelpCircle className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
         </button>
 
-        {/* Unbound identity or unauthenticated status (signed-in profile lives cleanly in the Sidebar footer) */}
         {!session && (
-          <div className="flex items-center text-[12px] text-[#475467] min-w-0 max-w-full">
+          <div className="flex items-center text-[12px] text-ink-secondary min-w-0">
             {unboundIdentity?.authenticated ? (
-              <span className="inline-flex items-center gap-1 text-[#175cd3] font-medium min-w-0">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">{unboundIdentity.subject} (select organization)</span>
+              <span className="inline-flex items-center gap-1.5 text-accent-ink font-medium min-w-0">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                <span className="truncate">{unboundIdentity.subject}</span>
               </span>
             ) : (
-              <Link to="/settings" className="inline-flex items-center gap-1 text-[#b54708] font-medium hover:underline">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <Link to="/settings" className="inline-flex items-center gap-1 text-status-warn font-medium hover:underline">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
                 <span>Unauthenticated</span>
               </Link>
             )}

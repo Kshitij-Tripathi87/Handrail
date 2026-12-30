@@ -7,6 +7,8 @@ import { Sidebar } from "./components/shell/Sidebar";
 import { TopBar } from "./components/shell/TopBar";
 import { CommandPalette } from "./components/shell/CommandPalette";
 import { HelpDrawer } from "./components/shell/HelpDrawer";
+import { matchNavItem } from "./components/shell/navConfig";
+import { RouteSubTabs } from "./components/ui/ConsolePrimitives";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { ActionsPage } from "./pages/ActionsPage";
@@ -21,6 +23,7 @@ import { EvidencePage } from "./pages/EvidencePage";
 import { BillingPage } from "./pages/BillingPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignInPage } from "./pages/SignInPage";
+import { ThemeProvider } from "./lib/theme";
 import {
   consoleApi,
   ConsoleApiError,
@@ -33,6 +36,17 @@ import {
 } from "./api";
 
 export { StatusBadge };
+
+const RAIL_STORAGE_KEY = "handrail.console.sidebar_collapsed";
+
+function readInitialRailCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(RAIL_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 interface AuthGateProps {
   session: SessionInfo | null;
@@ -48,11 +62,11 @@ interface AuthGateProps {
 function NotFoundPage() {
   return (
     <div className="console-card p-6 space-y-3">
-      <h1 className="text-lg font-semibold text-[#101828]">Page not found</h1>
-      <p className="text-[13px] text-[#475467]">
+      <h1 className="text-lg font-semibold text-ink">Page not found</h1>
+      <p className="text-[13px] text-ink-secondary">
         The requested Handrail Console route does not exist or is unavailable in this mode.
       </p>
-      <Link to="/" className="inline-block text-[13px] font-medium text-[#1d4ed8] hover:underline">
+      <Link to="/" className="inline-block text-[13px] font-medium text-accent-ink hover:underline">
         Return to Overview
       </Link>
     </div>
@@ -73,6 +87,7 @@ function ConsoleShell({
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(readInitialRailCollapsed);
   const [searchOpen, setSearchOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -82,6 +97,18 @@ function ConsoleShell({
   const [attention, setAttention] = useState<ConsoleAttentionResponse | null>(null);
 
   const activeTenantId = session?.tenant_id ?? null;
+
+  const toggleRail = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(RAIL_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage failures
+      }
+      return next;
+    });
+  }, []);
 
   // Reset tenant-scoped environment selection, cached envs, and attention signals whenever tenant changes
   useEffect(() => {
@@ -147,7 +174,6 @@ function ConsoleShell({
     try {
       await consoleApi.switchActiveOrganization(tenantId);
       const updated = await consoleApi.me();
-      // Reset tenant-bound shell state immediately before committing the new session
       setEnvironments([]);
       setSelectedEnvironmentId("ALL");
       setAttention(null);
@@ -176,12 +202,13 @@ function ConsoleShell({
   };
 
   const activeOrg = session ? identityOrgs.find((o) => o.tenant_id === session.tenant_id) : undefined;
+  const activeNav = matchNavItem(location.pathname);
 
   // Keep the signed-out experience focused without exposing empty operator routes.
   if (!authChecked && !session && !unboundIdentity) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#071321] px-6 text-sm text-slate-300">
-        Checking your secure Handrail session…
+      <div className="flex min-h-screen items-center justify-center bg-canvas px-6 text-[13px] text-ink-secondary">
+        Checking your Handrail session…
       </div>
     );
   }
@@ -190,12 +217,14 @@ function ConsoleShell({
   }
 
   return (
-    <div className="min-h-screen bg-[#f7f8fa] text-[#101828] flex flex-col md:flex-row overflow-x-hidden">
+    <div className="min-h-screen bg-canvas text-ink flex flex-col md:flex-row overflow-x-hidden">
       <Sidebar
         session={session}
         activeOrg={activeOrg}
         demoStatus={demoStatus}
         mobileOpen={mobileNavOpen}
+        railCollapsed={railCollapsed}
+        onToggleRail={toggleRail}
         pendingApprovalsCount={attention ? attention.pending_approvals_count : null}
         attentionCriticalCount={attention ? attention.critical_count : null}
         onOpenHelp={() => setHelpOpen(true)}
@@ -220,14 +249,18 @@ function ConsoleShell({
           onOpenHelp={() => setHelpOpen(true)}
         />
 
-        <main className="flex-1 min-w-0 px-4 py-5 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 min-w-0 px-4 py-6 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto">
           {switchError && (
             <div
               role="alert"
-              className="mb-4 rounded-lg border border-[#fecdca] bg-[#fef3f2] px-3.5 py-2 text-[12px] text-[#b42318]"
+              className="mb-4 rounded-xl border border-status-danger-border bg-status-danger-bg px-4 py-2.5 text-[12.5px] text-status-danger"
             >
               {switchError}
             </div>
+          )}
+
+          {session && activeNav?.subTabs && (
+            <RouteSubTabs tabs={activeNav.subTabs} ariaLabel={`${activeNav.label} views`} />
           )}
 
           {!session && unboundIdentity?.authenticated ? (
@@ -420,35 +453,22 @@ export default function App({ initialEntries }: { initialEntries?: string[] } = 
     }
   };
 
-  if (initialEntries) {
-    return (
-      <MemoryRouter initialEntries={initialEntries}>
-        <ConsoleShell
-          session={session}
-          unboundIdentity={unboundIdentity}
-          identityOrgs={identityOrgs}
-          authChecked={authChecked}
-          demoStatus={demoStatus}
-          onSessionChange={handleSessionChange}
-          onRefreshIdentity={refreshIdentity}
-          onRefreshDemo={refreshDemo}
-        />
-      </MemoryRouter>
-    );
-  }
+  const shell = (
+    <ConsoleShell
+      session={session}
+      unboundIdentity={unboundIdentity}
+      identityOrgs={identityOrgs}
+      authChecked={authChecked}
+      demoStatus={demoStatus}
+      onSessionChange={handleSessionChange}
+      onRefreshIdentity={refreshIdentity}
+      onRefreshDemo={refreshDemo}
+    />
+  );
 
   return (
-    <BrowserRouter>
-      <ConsoleShell
-        session={session}
-        unboundIdentity={unboundIdentity}
-        identityOrgs={identityOrgs}
-        authChecked={authChecked}
-        demoStatus={demoStatus}
-        onSessionChange={handleSessionChange}
-        onRefreshIdentity={refreshIdentity}
-        onRefreshDemo={refreshDemo}
-      />
-    </BrowserRouter>
+    <ThemeProvider>
+      {initialEntries ? <MemoryRouter initialEntries={initialEntries}>{shell}</MemoryRouter> : <BrowserRouter>{shell}</BrowserRouter>}
+    </ThemeProvider>
   );
 }
