@@ -79,6 +79,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r --filter '!@handrail/tests' build
       - run: pnpm -r --filter '!@handrail/tests' test
+      - run: node --test scripts/d5/proofs.test.mjs
 
   adapter-sqlite:
     name: Schema Parity & Adapter Contract (SQLite)
