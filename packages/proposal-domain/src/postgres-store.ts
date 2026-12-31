@@ -243,6 +243,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   private integrationsSchemaPromise: Promise<boolean> | null = null;
   private alertsSchemaPromise: Promise<boolean> | null = null;
   private revokedSessionsSchemaPromise: Promise<boolean> | null = null;
+  private authRateLimitsSchemaPromise: Promise<boolean> | null = null;
   private localDevCredentialsSchemaPromise: Promise<boolean> | null = null;
   private workerHeartbeatsSchemaPromise: Promise<boolean> | null = null;
 
@@ -361,6 +362,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.revokedSessionsSchemaPromise;
+  }
+
+  private hasAuthRateLimitsSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.authRateLimitsSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.authRateLimitsSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'auth_rate_limits'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.authRateLimitsSchemaPromise;
   }
 
   private hasLocalDevCredentialsSchema(client?: PoolClient): Promise<boolean> {
@@ -6812,6 +6829,91 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       [sessionId, nowIso]
     );
     return Boolean(res.rows[0]?.session_id);
+  }
+
+  async revokeUserSessions(params: {
+    tenantId: string;
+    userId: string;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void> {
+    if (!(await this.hasRevokedSessionsSchema())) return;
+    const watermarkId = `user_watermark:${randomUUID()}`;
+    await this.pool.query(
+      `INSERT INTO public.revoked_sessions (session_id, tenant_id, user_id, reason, revoked_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [watermarkId, params.tenantId, params.userId, params.reason, params.revokedAtIso, params.expiresAtIso]
+    );
+  }
+
+  async getUserSessionsRevokedBefore(tenantId: string, userId: string, nowIso: string): Promise<number | null> {
+    if (!(await this.hasRevokedSessionsSchema())) return null;
+    const res = await this.pool.query<{ revoked_before: string | Date | null }>(
+      `SELECT MAX(revoked_at) AS revoked_before
+       FROM public.revoked_sessions
+       WHERE tenant_id = $1
+         AND user_id = $2
+         AND session_id LIKE 'user_watermark:%'
+         AND expires_at > $3`,
+      [tenantId, userId, nowIso]
+    );
+    const raw = res.rows[0]?.revoked_before;
+    if (!raw) return null;
+    const ms = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  async consumeAuthRateLimit(params: {
+    bucketKey: string;
+    capacity: number;
+    refillPerSecond: number;
+    cost?: number;
+    nowMs: number;
+  }): Promise<RateLimitDecision | null> {
+    if (!(await this.hasAuthRateLimitsSchema())) return null;
+    const cost = params.cost ?? 1;
+    const nowIso = new Date(params.nowMs).toISOString();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO public.auth_rate_limits (bucket_key, tokens, last_refill_ms, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (bucket_key) DO NOTHING`,
+        [params.bucketKey, params.capacity, params.nowMs, nowIso]
+      );
+      const res = await client.query<{ tokens: number; last_refill_ms: string }>(
+        `SELECT tokens, last_refill_ms FROM public.auth_rate_limits WHERE bucket_key = $1 FOR UPDATE`,
+        [params.bucketKey]
+      );
+      const row = res.rows[0];
+      const elapsedSec = Math.max(0, (params.nowMs - Number(row.last_refill_ms)) / 1000);
+      const refilled = Math.min(params.capacity, Number(row.tokens) + elapsedSec * params.refillPerSecond);
+      if (refilled >= cost) {
+        const remaining = refilled - cost;
+        await client.query(
+          `UPDATE public.auth_rate_limits SET tokens = $1, last_refill_ms = $2, updated_at = $3 WHERE bucket_key = $4`,
+          [remaining, params.nowMs, nowIso, params.bucketKey]
+        );
+        await client.query("COMMIT");
+        return { allowed: true, remaining, retryAfterMs: 0 };
+      }
+      const deficit = cost - refilled;
+      const retryAfterMs =
+        params.refillPerSecond > 0 ? Math.max(1000, Math.ceil((deficit / params.refillPerSecond) * 1000)) : 1000;
+      await client.query(
+        `UPDATE public.auth_rate_limits SET tokens = $1, last_refill_ms = $2, updated_at = $3 WHERE bucket_key = $4`,
+        [refilled, params.nowMs, nowIso, params.bucketKey]
+      );
+      await client.query("COMMIT");
+      return { allowed: false, remaining: refilled, retryAfterMs };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async purgeExpiredRevokedSessions(nowIso: string): Promise<number> {

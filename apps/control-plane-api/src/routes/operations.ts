@@ -1,15 +1,16 @@
 import type { FastifyInstance } from "fastify";
-import { HandrailError } from "@handrail/contracts";
+import { assertHumanPermission, HandrailError } from "@handrail/contracts";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
-  const { opts, telemetry, wakeupHub, clockNow, requireHuman } = ctx;
+  const { opts, telemetry, wakeupHub, clockNow, requireHuman, assertTenantMutationRateLimit } = ctx;
 
   // ---------------------------------------------------------------------------
   // Dead-Letter Outbox Inspection & Replay
   // ---------------------------------------------------------------------------
   app.get("/v1/outbox/dead-letter", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "outbox.read", "inspect dead-letter outbox tasks");
     const q = req.query as { limit?: string };
     const limit = q.limit ? Math.min(200, Math.max(1, Number.parseInt(q.limit, 10) || 100)) : 100;
     const tasks = await opts.service.listDeadLetterOutbox(human, limit);
@@ -21,6 +22,8 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const human = await requireHuman(req, { requireWriteAuthority: true });
+      assertHumanPermission(human.roles ?? [human.role], "outbox.replay", "replay dead-letter outbox tasks");
+      await assertTenantMutationRateLimit(human.tenantId, `outbox_replay:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       const body = (req.body ?? {}) as { reason?: string };
       const res = await opts.service.replayDeadLetterOutbox(human, id, body.reason ?? "");
@@ -31,6 +34,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.get("/v1/policies/:id/versions", async (req, reply) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "policies.read", "view policy versions");
     const { id } = req.params as { id: string };
     if (!id || id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(id)) {
       throw new HandrailError("INVALID_REQUEST", "Invalid environment identifier");
@@ -44,6 +48,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `policy_publish:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       return opts.service.publishPolicy(human, id, req.body);
     }
@@ -54,6 +59,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req);
+      assertHumanPermission(human.roles ?? [human.role], "policies.simulate", "simulate policy evaluation");
       const { id } = req.params as { id: string };
       return opts.service.simulatePolicy(human, id, req.body);
     }
@@ -64,6 +70,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `kill_switch:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       const body = (req.body ?? {}) as { active?: boolean; reason?: string };
       if (typeof body.active !== "boolean") {
@@ -77,6 +84,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.get("/v1/environments", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "environments.read", "list environments");
     return opts.service.listEnvironmentsWithEdges(human.tenantId);
   });
 
@@ -85,6 +93,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `env_admin:${human.id}`, 20, 0.25);
       const allowWriteEnabled =
         process.env.NODE_ENV !== "production" || Boolean(opts.oidc?.allowProductionApprovals);
       const res = await opts.service.createEnvironment(human, req.body, { allowWriteEnabled });
@@ -97,6 +106,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `edge_admin:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       const res = await opts.service.enrollEdge(human, id, req.body);
       return reply.code(201).send(res);
@@ -105,6 +115,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.get("/v1/edges", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "edges.read", "list Edge gateways and credentials");
     return opts.service.listEdges(human);
   });
 
@@ -113,6 +124,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `edge_admin:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       return opts.service.revokeEdge(human, id, req.body);
     }
@@ -254,6 +266,7 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.get("/v1/agents", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "agents.read", "list registered agents");
     const agents = await opts.store.listAgents(human.tenantId);
     return {
       agents: agents.map((a) => ({
@@ -270,12 +283,14 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
 
   app.post("/v1/agents", { preHandler: app.csrfProtection }, async (req, reply) => {
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    await assertTenantMutationRateLimit(human.tenantId, `agent_admin:${human.id}`, 30, 0.5);
     const res = await opts.service.registerAgent(human, req.body);
     return reply.code(201).send(res);
   });
 
   app.post("/v1/agents/:id/revoke", { preHandler: app.csrfProtection }, async (req) => {
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    await assertTenantMutationRateLimit(human.tenantId, `agent_admin:${human.id}`, 30, 0.5);
     const { id } = req.params as { id: string };
     return opts.service.revokeAgent(human, id);
   });

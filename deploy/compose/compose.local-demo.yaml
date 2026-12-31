@@ -27,6 +27,7 @@ services:
       - ../../db/migrations/014_alerts_and_incidents.sql:/docker-entrypoint-initdb.d/014_alerts_and_incidents.sql:ro
       - ../../db/migrations/015_developer_role_and_session_revocation.sql:/docker-entrypoint-initdb.d/015_developer_role_and_session_revocation.sql:ro
       - ../../db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql:/docker-entrypoint-initdb.d/016_alert_signals_worker_health_and_tenant_fks.sql:ro
+      - ../../db/migrations/017_auth_rate_limits.sql:/docker-entrypoint-initdb.d/017_auth_rate_limits.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

@@ -160,6 +160,7 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/012_alerts_and_incidents.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/013_developer_role_and_session_revocation.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/014_alert_signals_worker_health_and_tenant_fks.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/015_auth_rate_limits.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));

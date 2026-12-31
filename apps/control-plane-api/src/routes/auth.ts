@@ -62,6 +62,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     requireHuman,
     csrfUserInfo,
     revokeHumanSession,
+    resolveFreshSessionIssuedAtMs,
     assertAuthRateLimit,
   } = ctx;
 
@@ -89,7 +90,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
   });
 
   app.get("/auth/oidc/start", async (req, reply) => {
-    assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
+    await assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
@@ -108,7 +109,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
   });
 
   app.get("/auth/oidc/step-up", async (req, reply) => {
-    assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
+    await assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
@@ -127,7 +128,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
   });
 
   app.get("/auth/oidc/callback", async (req, reply) => {
-    assertAuthRateLimit(`oidc_cb:${req.ip}`, 30, 60_000);
+    await assertAuthRateLimit(`oidc_cb:${req.ip}`, 30, 60_000);
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
@@ -241,7 +242,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     }
 
     const sessionRole = HUMAN_ROLE_PRIORITY.find((role) => sessionRoles.includes(role)) ?? "auditor";
-    const issuedAtMs = clockNow();
+    const issuedAtMs = await resolveFreshSessionIssuedAtMs(sessionTenantId, sessionUserId, clockNow());
     await revokeHumanSession(req.cpSession, "session_rotated_oidc");
     const sessionPayload: HumanSession = {
       sessionId: randomUUID(),
@@ -328,7 +329,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         "Local account registration is disabled in production; sign in with your configured OIDC identity provider"
       );
     }
-    assertAuthRateLimit(`register:${req.ip}`, 10, 60_000);
+    await assertAuthRateLimit(`register:${req.ip}`, 10, 60_000);
     const parsed = LocalRegisterRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid registration request");
@@ -402,14 +403,14 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     if (process.env.NODE_ENV === "production") {
       throw new HandrailError("POLICY_UNAVAILABLE", "Local password login is disabled in production; configure a verified identity provider");
     }
-    assertAuthRateLimit(`login_ip:${req.ip}`, 20, 60_000);
+    await assertAuthRateLimit(`login_ip:${req.ip}`, 20, 60_000);
     const parsed = LocalLoginRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid local login request");
     }
     const body = parsed.data;
     const usernameLower = body.username.trim().toLowerCase();
-    assertAuthRateLimit(`login_acct:${body.tenant_id ?? "global"}:${usernameLower}`, 10, 60_000);
+    await assertAuthRateLimit(`login_acct:${body.tenant_id ?? "global"}:${usernameLower}`, 10, 60_000);
 
     const tenantUser = body.tenant_id
       ? await opts.store.getUserBySubject(body.tenant_id, body.username)
@@ -421,7 +422,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
       }
 
-      const issuedAtMs = clockNow();
+      const issuedAtMs = await resolveFreshSessionIssuedAtMs(tenantUser.tenant_id, tenantUser.id, clockNow());
       let linkedIdentityId: string | undefined;
       let linkedIssuer: string | undefined;
       let linkedVerifiedEmail: string | undefined;
@@ -494,8 +495,8 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
     }
 
-    const issuedAtMs = clockNow();
-    const nowIso = new Date(issuedAtMs).toISOString();
+    const nowMs = clockNow();
+    const nowIso = new Date(nowMs).toISOString();
     const orgs = opts.store.listIdentityOrganizations
       ? await opts.store.listIdentityOrganizations(localCred.identity_id, nowIso)
       : [];
@@ -507,6 +508,8 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     if (body.tenant_id && !selectedOrg) {
       throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
     }
+
+    const issuedAtMs = await resolveFreshSessionIssuedAtMs(selectedOrg?.tenant_id, selectedOrg?.user_id, nowMs);
 
     const resolvedRoles: RbacRole[] = selectedOrg ? (selectedOrg.roles as RbacRole[]) : [];
     const primaryRole = selectedOrg

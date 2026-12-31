@@ -1624,7 +1624,8 @@ export interface ControlPlaneStore {
     actorRole: string;
   }): Promise<IncidentTimelineNoteRow | null>;
 
-  // Durable server-side session revocation & local-dev self-serve credentials
+  // Durable server-side session revocation, user-wide revocation watermarks,
+  // multi-replica auth rate limits & local-dev self-serve credentials
   revokeSession?(params: {
     sessionId: string;
     tenantId?: string | null;
@@ -1634,6 +1635,21 @@ export interface ControlPlaneStore {
     expiresAtIso: string;
   }): Promise<void>;
   isSessionRevoked?(sessionId: string, nowIso: string): Promise<boolean>;
+  revokeUserSessions?(params: {
+    tenantId: string;
+    userId: string;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void>;
+  getUserSessionsRevokedBefore?(tenantId: string, userId: string, nowIso: string): Promise<number | null>;
+  consumeAuthRateLimit?(params: {
+    bucketKey: string;
+    capacity: number;
+    refillPerSecond: number;
+    cost?: number;
+    nowMs: number;
+  }): Promise<RateLimitDecision | null>;
   purgeExpiredRevokedSessions?(nowIso: string): Promise<number>;
   createLocalDevCredential?(params: {
     identityId: string;
