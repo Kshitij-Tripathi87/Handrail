@@ -26,7 +26,16 @@ variable "subnet_ids" {
   type = list(string)
 }
 
+variable "s3_prefix" { type = string }
+variable "https_destinations" {
+  type    = list(string)
+  default = []
+}
 variable "image_uri" {
+  validation {
+    condition     = can(regex("@sha256:[a-f0-9]{64}$", var.image_uri))
+    error_message = "Expected a digest-pinned image."
+  }
   type        = string
   description = "Digest-pinned ECR image URI (repo@sha256:...)"
 }
@@ -126,6 +135,23 @@ resource "aws_security_group" "this" {
     cidr_blocks = [var.vpc_cidr]
   }
 
+  egress {
+    description     = "S3 gateway endpoint including private ECR layers"
+    protocol        = "tcp"
+    from_port       = 443
+    to_port         = 443
+    prefix_list_ids = [var.s3_prefix]
+  }
+  dynamic "egress" {
+    for_each = length(var.https_destinations) > 0 ? [1] : []
+    content {
+      description = "Approved outbound HTTPS destinations"
+      protocol    = "tcp"
+      from_port   = 443
+      to_port     = 443
+      cidr_blocks = var.https_destinations
+    }
+  }
   tags = var.tags
 }
 
@@ -136,7 +162,7 @@ locals {
       image                  = var.image_uri
       essential              = true
       readonlyRootFilesystem = true
-      user                   = "1000:1000"
+      user                   = var.service_name == "control-plane-web" ? "101:101" : "1000:1000"
       portMappings = [{
         containerPort = var.container_port
         hostPort      = var.container_port
@@ -163,7 +189,7 @@ locals {
         logDriver = "awslogs"
         options = {
           awslogs-group         = aws_cloudwatch_log_group.this.name
-          awslogs-region        = data.aws_region.current.name
+          awslogs-region        = data.aws_region.current.region
           awslogs-stream-prefix = var.service_name
         }
       }
@@ -233,3 +259,5 @@ output "service_name" {
 output "log_group_name" {
   value = aws_cloudwatch_log_group.this.name
 }
+
+output "replicas" { value = aws_ecs_service.this.desired_count }

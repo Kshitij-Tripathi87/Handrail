@@ -34,6 +34,9 @@ variable "image_uri" {
   type = string
 }
 
+variable "d5" { type = bool }
+variable "s3_prefix" { type = string }
+variable "target" { type = string }
 variable "checkpoint_service_sg_id" {
   type = string
 }
@@ -52,7 +55,7 @@ variable "witness_trusted_log_keys_secret_arn" {
 
 variable "witness_trust_domain" {
   type    = string
-  default = "independent_external"
+  default = "account_b_co_located"
 }
 
 variable "security_admin_role_arn" {
@@ -139,7 +142,13 @@ resource "aws_kms_key" "witness_signing" {
         Sid       = "WitnessTaskSignOnly"
         Effect    = "Allow"
         Principal = { AWS = aws_iam_role.witness_task.arn }
-        Action    = ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"]
+        Action    = ["kms:GetPublicKey", "kms:DescribeKey"]
+        Resource  = "*"
+      },
+      {
+        Effect    = "Allow"
+        Principal = { AWS = aws_iam_role.witness_task.arn }
+        Action    = ["kms:Sign"]
         Resource  = "*"
         Condition = {
           StringEquals = {
@@ -169,7 +178,9 @@ module "witness_ecs" {
   command                    = ["node", "dist/witness-main.js"]
   cpu                        = 256
   memory                     = 512
-  desired_count              = 2
+  desired_count              = var.d5 ? 1 : 2
+  s3_prefix                  = var.s3_prefix
+  target_group_arn           = var.target
   task_role_arn              = aws_iam_role.witness_task.arn
   execution_role_arn         = aws_iam_role.witness_execution.arn
   ingress_security_group_ids = [var.checkpoint_service_sg_id]
@@ -203,7 +214,7 @@ module "witness_db" {
   instance_class             = "db.t4g.small"
   allocated_storage_gb       = 20
   max_allocated_storage_gb   = 100
-  multi_az                   = true
+  multi_az                   = !var.d5
   backup_retention_period    = 35
   tags                       = var.tags
 }
@@ -219,3 +230,6 @@ output "witness_db_endpoint" {
 output "witness_security_group_id" {
   value = module.witness_ecs.security_group_id
 }
+
+output "replicas" { value = module.witness_ecs.replicas }
+output "multi_az" { value = module.witness_db.multi_az }

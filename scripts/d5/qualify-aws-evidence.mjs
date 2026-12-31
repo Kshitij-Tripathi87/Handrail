@@ -195,11 +195,12 @@ async function run() {
   // 4. Independent Witness submission + equivocation fork rejection (409)
   const witnessClient = new ckpt.HttpCheckpointWitnessClient({
     witnessId: process.env.HANDRAIL_WITNESS_ID?.trim() || "handrail-independent-witness-v1",
-    trustDomain: "independent_external",
+    trustDomain: "account_b_co_located",
     baseUrl: witnessUrl,
     authToken: witnessToken,
   });
   const receipt = await witnessClient.submitTreeHead({ signedTreeHead: sth, consistencyProof: null });
+  if (receipt.trustDomain !== "account_b_co_located" || receipt.isTestDouble || receipt.logId !== logId || receipt.rootHash !== sth.rootHash || receipt.treeSize !== sth.treeSize) throw new Error("Unexpected Account B witness receipt");
   const forkSth = await signer.signTreeHead({
     protocolVersion: contracts.SIGNED_TREE_HEAD_PROTOCOL_V1,
     logId,

@@ -126,3 +126,4 @@ output "dlq_name" {
 output "dlq_arn" {
   value = aws_sqs_queue.dlq.arn
 }
+output "key_arn" { value = aws_kms_key.sqs.arn }

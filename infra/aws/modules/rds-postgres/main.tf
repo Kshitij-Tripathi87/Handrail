@@ -112,7 +112,7 @@ resource "aws_db_parameter_group" "pg16" {
 resource "aws_db_instance" "this" {
   identifier                          = "${var.name_prefix}-pg16"
   engine                              = "postgres"
-  engine_version                      = "16.6"
+  engine_version                      = "16"
   instance_class                      = var.instance_class
   allocated_storage                   = var.allocated_storage_gb
   max_allocated_storage               = var.max_allocated_storage_gb
@@ -168,3 +168,5 @@ output "master_user_secret_arn" {
 output "security_group_id" {
   value = aws_security_group.this.id
 }
+
+output "multi_az" { value = aws_db_instance.this.multi_az }

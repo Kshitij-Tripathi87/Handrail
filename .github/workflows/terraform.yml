@@ -1,0 +1,47 @@
+name: Offline AWS infrastructure checks
+on:
+  push:
+    branches: [fix/day2-aws-staging]
+  pull_request:
+    paths: ['infra/aws/**', '.github/workflows/terraform.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        root: [account-a-pilot, account-b-evidence]
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      CHECKPOINT_DISABLE: "1"
+    steps:
+      - name: Checkout exact SHA-256 source commit
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch --no-tags --depth=1 origin "${EXPECTED_SHA}"
+          actual_sha="$(git rev-parse FETCH_HEAD)"
+          test "${actual_sha}" = "${EXPECTED_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+      - name: Validate with backend disabled and mocked AWS plans
+        run: |
+          set -euo pipefail
+          curl -fsSL https://releases.hashicorp.com/terraform/1.12.2/terraform_1.12.2_linux_amd64.zip -o "$RUNNER_TEMP/tf.zip"
+          echo "1eaed12ca41fcfe094da3d76a7e9aa0639ad3409c43be0103ee9f5a1ff4b7437  $RUNNER_TEMP/tf.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/tf.zip" -d "$RUNNER_TEMP/tf"
+          export PATH="$RUNNER_TEMP/tf:$PATH"
+          terraform fmt -check -recursive infra/aws
+          cd infra/aws/environments/${{ matrix.root }}
+          terraform init -backend=false -input=false -lockfile=readonly -no-color
+          terraform validate -no-color
+          terraform test -no-color

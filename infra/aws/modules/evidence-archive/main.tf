@@ -54,10 +54,9 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "access_logs" {
   bucket = aws_s3_bucket.access_logs.id
   rule {
     apply_server_side_encryption_by_default {
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = var.sse_kms_key_arn
+      sse_algorithm = "AES256" # S3 access-log delivery destination
     }
-    bucket_key_enabled = true
+
   }
 }
 
@@ -116,7 +115,8 @@ resource "aws_s3_bucket_versioning" "archive" {
 }
 
 resource "aws_s3_bucket_object_lock_configuration" "archive" {
-  bucket = aws_s3_bucket.archive.id
+  depends_on = [aws_s3_bucket_versioning.archive]
+  bucket     = aws_s3_bucket.archive.id
   rule {
     default_retention {
       mode = "COMPLIANCE"
@@ -250,6 +250,7 @@ resource "aws_s3_bucket_policy" "cloudtrail" {
         Effect    = "Allow"
         Principal = { Service = "cloudtrail.amazonaws.com" }
         Action    = "s3:GetBucketAcl"
+        Condition = { StringEquals = { "aws:SourceArn" = local.trail } }
         Resource  = aws_s3_bucket.cloudtrail.arn
       },
       {
@@ -258,7 +259,7 @@ resource "aws_s3_bucket_policy" "cloudtrail" {
         Principal = { Service = "cloudtrail.amazonaws.com" }
         Action    = "s3:PutObject"
         Resource  = "${aws_s3_bucket.cloudtrail.arn}/AWSLogs/${data.aws_caller_identity.current.account_id}/*"
-        Condition = { StringEquals = { "s3:x-amz-acl" = "bucket-owner-full-control" } }
+        Condition = { StringEquals = { "s3:x-amz-acl" = "bucket-owner-full-control", "aws:SourceArn" = local.trail } }
       }
     ]
   })
@@ -302,4 +303,8 @@ output "archive_bucket_arn" {
 
 output "cloudtrail_arn" {
   value = aws_cloudtrail.evidence_data_events.arn
+}
+
+locals {
+  trail = "arn:aws:cloudtrail:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:trail/${var.name_prefix}-evidence-trail"
 }

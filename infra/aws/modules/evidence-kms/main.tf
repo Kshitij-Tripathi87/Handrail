@@ -64,8 +64,14 @@ resource "aws_kms_key" "checkpoint_signing" {
       {
         Sid       = "CheckpointServiceEd25519SignOnly"
         Effect    = "Allow"
-        Principal = { AWS = var.checkpoint_service_role_arn }
-        Action    = ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"]
+        Principal = { AWS = concat([var.checkpoint_service_role_arn], var.qualifiers) }
+        Action    = ["kms:GetPublicKey", "kms:DescribeKey"]
+        Resource  = "*"
+      },
+      {
+        Effect    = "Allow"
+        Principal = { AWS = concat([var.checkpoint_service_role_arn], var.qualifiers) }
+        Action    = ["kms:Sign"]
         Resource  = "*"
         Condition = {
           StringEquals = {
@@ -86,6 +92,8 @@ resource "aws_kms_alias" "checkpoint_signing" {
   target_key_id = aws_kms_key.checkpoint_signing.key_id
 }
 
+variable "qualifiers" { type = list(string) }
+data "aws_region" "current" {}
 resource "aws_kms_key" "archive_sse" {
   description             = "${var.name_prefix} Symmetric SSE-KMS key for S3 Object Lock WORM archive"
   key_usage               = "ENCRYPT_DECRYPT"
@@ -101,6 +109,14 @@ resource "aws_kms_key" "archive_sse" {
         Principal = { AWS = [var.security_admin_role_arn, "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"] }
         Action    = "kms:*"
         Resource  = "*"
+      },
+      {
+        Sid       = "TrailEncryption"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = ["kms:GenerateDataKey*", "kms:DescribeKey"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:SourceArn" = "arn:aws:cloudtrail:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:trail/${var.name_prefix}-evidence-trail" } }
       },
       {
         Sid       = "CheckpointServiceArchiveEncryptDecrypt"

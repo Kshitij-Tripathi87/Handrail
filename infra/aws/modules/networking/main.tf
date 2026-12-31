@@ -70,12 +70,12 @@ resource "aws_kms_key" "flow_logs" {
       {
         Sid       = "AllowCloudWatchLogsEncryption"
         Effect    = "Allow"
-        Principal = { Service = "logs.${data.aws_region.current.name}.amazonaws.com" }
+        Principal = { Service = "logs.${data.aws_region.current.region}.amazonaws.com" }
         Action    = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:DescribeKey"]
         Resource  = "*"
         Condition = {
           ArnLike = {
-            "kms:EncryptionContext:aws:logs:arn" = "arn:aws:logs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:log-group:/aws/vpc/${var.name_prefix}-flow-logs*"
+            "kms:EncryptionContext:aws:logs:arn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/vpc/${var.name_prefix}-flow-logs*"
           }
         }
       }
@@ -211,7 +211,7 @@ resource "aws_route_table_association" "private_data" {
 # Private AWS Service VPC Endpoints (S3 Gateway + Interface Endpoints)
 resource "aws_vpc_endpoint" "s3" {
   vpc_id            = aws_vpc.this.id
-  service_name      = "com.amazonaws.${data.aws_region.current.name}.s3"
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.s3"
   vpc_endpoint_type = "Gateway"
   route_table_ids   = [aws_route_table.private.id]
   tags              = merge(var.tags, { Name = "${var.name_prefix}-vpce-s3" })
@@ -233,24 +233,26 @@ resource "aws_security_group" "vpce" {
   tags = var.tags
 }
 
+variable "d5" { default = false }
+variable "qualification_endpoints" { default = false }
 locals {
-  interface_endpoints = toset([
+  interface_endpoints = setunion(var.qualification_endpoints ? toset(["sts", "cloudtrail"]) : toset([]), toset([
     "kms",
     "sqs",
     "secretsmanager",
     "logs",
     "ecr.api",
     "ecr.dkr",
-  ])
+  ]))
 }
 
 resource "aws_vpc_endpoint" "interface" {
   for_each            = local.interface_endpoints
   vpc_id              = aws_vpc.this.id
-  service_name        = "com.amazonaws.${data.aws_region.current.name}.${each.key}"
+  service_name        = "com.amazonaws.${data.aws_region.current.region}.${each.key}"
   vpc_endpoint_type   = "Interface"
   private_dns_enabled = true
-  subnet_ids          = aws_subnet.private_app[*].id
+  subnet_ids          = var.d5 ? [aws_subnet.private_app[0].id] : aws_subnet.private_app[*].id
   security_group_ids  = [aws_security_group.vpce.id]
   tags                = merge(var.tags, { Name = "${var.name_prefix}-vpce-${replace(each.key, ".", "-")}" })
 }
@@ -278,3 +280,8 @@ output "public_subnet_ids" {
 output "vpce_security_group_id" {
   value = aws_security_group.vpce.id
 }
+
+output "private_route_table" { value = aws_route_table.private.id }
+output "s3_prefix" { value = aws_vpc_endpoint.s3.prefix_list_id }
+
+output "endpoint_count" { value = length(aws_vpc_endpoint.interface) * (var.d5 ? 1 : length(var.availability_zones)) }

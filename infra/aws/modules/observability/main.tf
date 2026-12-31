@@ -2,6 +2,7 @@
 # Handrail AWS Module — Observability (CloudWatch Dashboard, SLO Alarms, SNS)
 # =============================================================================
 
+variable "evidence" { default = false }
 variable "name_prefix" {
   type = string
 }
@@ -77,7 +78,7 @@ resource "aws_cloudwatch_metric_alarm" "rds_storage_low" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "sqs_dlq_non_empty" {
-  count               = var.sqs_dlq_name != null ? 1 : 0
+  count               = var.evidence ? 1 : 0
   alarm_name          = "${var.name_prefix}-checkpoint-dlq-messages"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
@@ -93,7 +94,7 @@ resource "aws_cloudwatch_metric_alarm" "sqs_dlq_non_empty" {
 }
 
 resource "aws_cloudwatch_log_metric_filter" "evidence_tamper" {
-  count          = var.workers_log_group_name != null ? 1 : 0
+  count          = !var.evidence ? 1 : 0
   name           = "${var.name_prefix}-evidence-tamper-filter"
   pattern        = "{ $.event = \"evidence_chain_tamper_detected\" }"
   log_group_name = var.workers_log_group_name
@@ -106,7 +107,7 @@ resource "aws_cloudwatch_log_metric_filter" "evidence_tamper" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "evidence_tamper_alarm" {
-  count               = var.workers_log_group_name != null ? 1 : 0
+  count               = !var.evidence ? 1 : 0
   alarm_name          = "${var.name_prefix}-CRITICAL-evidence-tamper"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
@@ -133,7 +134,7 @@ resource "aws_cloudwatch_dashboard" "this" {
         height = 6
         properties = {
           title  = "RDS PostgreSQL CPU & Connections"
-          region = data.aws_region.current.name
+          region = data.aws_region.current.region
           metrics = [
             ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", var.rds_instance_identifier],
             ["AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", var.rds_instance_identifier]
@@ -150,7 +151,7 @@ resource "aws_cloudwatch_dashboard" "this" {
         height = 6
         properties = {
           title  = "RDS Free Storage Space (Bytes)"
-          region = data.aws_region.current.name
+          region = data.aws_region.current.region
           metrics = [
             ["AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", var.rds_instance_identifier]
           ]

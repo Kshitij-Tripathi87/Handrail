@@ -12,23 +12,25 @@
 # =============================================================================
 
 terraform {
-  required_version = ">= 1.9.0"
+  required_version = ">= 1.12.0"
 
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.80"
+      version = "~> 6.21"
     }
   }
 
   # Configure with -backend-config at init time (separate Account B state bucket)
   backend "s3" {
-    encrypt = true
+    encrypt      = true
+    use_lockfile = true
   }
 }
 
 provider "aws" {
-  region = var.aws_region
+  allowed_account_ids = [var.account_id]
+  region              = var.aws_region
   default_tags {
     tags = {
       Project     = "handrail"
@@ -47,6 +49,10 @@ variable "aws_region" {
 variable "environment_name" {
   type    = string
   default = "pilot"
+  validation {
+    condition     = var.environment_name == var.profile
+    error_message = "Use a separate environment and backend key per profile."
+  }
 }
 
 variable "availability_zones" {
@@ -55,6 +61,10 @@ variable "availability_zones" {
 }
 
 variable "archive_bucket_name" {
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,49}[a-z0-9]$", var.archive_bucket_name))
+    error_message = "Use a DNS-safe bucket base with room for log suffixes."
+  }
   type        = string
   description = "Globally unique S3 bucket name for COMPLIANCE WORM archive"
 }
@@ -65,6 +75,10 @@ variable "retention_days" {
 }
 
 variable "account_a_publisher_role_arn" {
+  validation {
+    condition     = can(regex("^arn:aws:iam::[0-9]{12}:role/", var.account_a_publisher_role_arn)) && try(split(":", var.account_a_publisher_role_arn)[4] != var.account_id, false)
+    error_message = "Publisher must be in Account A."
+  }
   type        = string
   description = "Output workers_publisher_role_arn from Account A"
 }
@@ -81,7 +95,11 @@ variable "checkpoint_service_image_uri" {
 
 variable "witness_trust_domain" {
   type    = string
-  default = "independent_external"
+  default = "account_b_co_located"
+  validation {
+    condition     = var.witness_trust_domain == "account_b_co_located"
+    error_message = "Account B cannot claim external witness independence."
+  }
 }
 
 variable "secret_arns" {
@@ -101,11 +119,13 @@ locals {
 data "aws_caller_identity" "current" {}
 
 module "networking" {
-  source                = "../../modules/networking"
-  name_prefix           = local.name_prefix
-  vpc_cidr              = "10.50.0.0/16"
-  availability_zones    = var.availability_zones
-  create_public_subnets = false
+  source                  = "../../modules/networking"
+  name_prefix             = local.name_prefix
+  vpc_cidr                = "10.50.0.0/16"
+  availability_zones      = var.availability_zones
+  create_public_subnets   = false
+  qualification_endpoints = local.d5
+  d5                      = local.d5
 }
 
 resource "aws_kms_key" "ecs_logs" {
@@ -189,6 +209,7 @@ resource "aws_iam_role_policy" "checkpoint_exec_secrets" {
 }
 
 module "evidence_kms" {
+  qualifiers                  = aws_iam_role.qualifier[*].arn
   source                      = "../../modules/evidence-kms"
   name_prefix                 = local.name_prefix
   checkpoint_service_role_arn = aws_iam_role.checkpoint_task.arn
@@ -212,22 +233,25 @@ module "evidence_queue" {
 }
 
 module "checkpoint_ecs" {
-  source             = "../../modules/ecs-service"
-  name_prefix        = local.name_prefix
-  service_name       = "checkpoint-service"
-  cluster_arn        = aws_ecs_cluster.this.arn
-  vpc_id             = module.networking.vpc_id
-  vpc_cidr           = module.networking.vpc_cidr
-  subnet_ids         = module.networking.private_app_subnet_ids
-  image_uri          = var.checkpoint_service_image_uri
-  container_port     = 3002
-  command            = ["node", "dist/main.js"]
-  cpu                = 512
-  memory             = 1024
-  desired_count      = 2
-  task_role_arn      = aws_iam_role.checkpoint_task.arn
-  execution_role_arn = aws_iam_role.checkpoint_exec.arn
-  log_kms_key_arn    = aws_kms_key.ecs_logs.arn
+  source                     = "../../modules/ecs-service"
+  name_prefix                = local.name_prefix
+  service_name               = "checkpoint-service"
+  cluster_arn                = aws_ecs_cluster.this.arn
+  vpc_id                     = module.networking.vpc_id
+  vpc_cidr                   = module.networking.vpc_cidr
+  subnet_ids                 = module.networking.private_app_subnet_ids
+  image_uri                  = var.checkpoint_service_image_uri
+  container_port             = 3002
+  command                    = ["node", "dist/main.js"]
+  cpu                        = 512
+  memory                     = 1024
+  desired_count              = local.d5 ? 1 : 2
+  s3_prefix                  = module.networking.s3_prefix
+  ingress_security_group_ids = [module.https.sg]
+  target_group_arn           = module.https.targets["checkpoint"]
+  task_role_arn              = aws_iam_role.checkpoint_task.arn
+  execution_role_arn         = aws_iam_role.checkpoint_exec.arn
+  log_kms_key_arn            = aws_kms_key.ecs_logs.arn
 
   environment = {
     NODE_ENV                          = "production"
@@ -241,7 +265,7 @@ module "checkpoint_ecs" {
     HANDRAIL_CHECKPOINT_SQS_QUEUE_URL = module.evidence_queue.queue_url
     HANDRAIL_WITNESS_ID               = "${local.name_prefix}-witness-v1"
     HANDRAIL_WITNESS_TRUST_DOMAIN     = var.witness_trust_domain
-    HANDRAIL_WITNESS_URL              = "https://witness.internal:3003"
+    HANDRAIL_WITNESS_URL              = "https://${var.ingress.hostname}"
   }
 
   secrets = {
@@ -259,7 +283,8 @@ module "checkpoint_db" {
   allowed_security_group_ids = [module.checkpoint_ecs.security_group_id]
   db_name                    = "handrail_checkpoints"
   instance_class             = "db.t4g.small"
-  multi_az                   = true
+  multi_az                   = !local.d5
+  allocated_storage_gb       = local.d5 ? 20 : 50
   backup_retention_period    = 35
 }
 
@@ -272,7 +297,10 @@ module "witness" {
   app_subnet_ids                      = module.networking.private_app_subnet_ids
   data_subnet_ids                     = module.networking.private_data_subnet_ids
   image_uri                           = var.checkpoint_service_image_uri
-  checkpoint_service_sg_id            = module.checkpoint_ecs.security_group_id
+  checkpoint_service_sg_id            = module.https.sg
+  d5                                  = local.d5
+  target                              = module.https.targets["witness"]
+  s3_prefix                           = module.networking.s3_prefix
   witness_auth_token_secret_arn       = var.secret_arns.witness_auth_token
   witness_database_url_secret_arn     = var.secret_arns.witness_database_url
   witness_trusted_log_keys_secret_arn = var.secret_arns.witness_trusted_log_keys
@@ -282,6 +310,7 @@ module "witness" {
 }
 
 module "observability" {
+  evidence                  = true
   source                    = "../../modules/observability"
   name_prefix               = local.name_prefix
   rds_instance_identifier   = "${local.name_prefix}-ckpt-pg16"
@@ -315,4 +344,24 @@ output "witness_kms_key_arn" {
 
 output "cloudtrail_arn" {
   value = module.evidence_archive.cloudtrail_arn
+}
+
+variable "profile" {
+  type    = string
+  default = "pilot"
+  validation {
+    condition     = contains(["pilot", "d5"], var.profile)
+    error_message = "Select pilot or d5."
+  }
+}
+variable "account_id" {
+  type = string
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.account_id))
+    error_message = "Expected AWS account ID."
+  }
+}
+locals { d5 = var.profile == "d5" }
+variable "ingress" {
+  type = object({ certificate_arn = string, hostname = string, zone_id = string })
 }
