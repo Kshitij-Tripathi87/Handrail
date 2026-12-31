@@ -1,0 +1,37 @@
+# =============================================================================
+# Account A (Control Plane) — Example Terraform Variables (ZERO SECRETS)
+# Copy to terraform.tfvars (gitignored) and populate exact ARNs & ECR digests.
+# =============================================================================
+
+aws_region         = "ap-south-1"
+environment_name   = "pilot"
+availability_zones = ["ap-south-1a", "ap-south-1b"]
+
+# Digest-pinned ECR image URIs printed by scripts/aws/build-and-push-images.sh --account=a
+api_image_uri     = "111122223333.dkr.ecr.ap-south-1.amazonaws.com/handrail/control-plane-api@sha256:REPLACE_WITH_DIGEST"
+workers_image_uri = "111122223333.dkr.ecr.ap-south-1.amazonaws.com/handrail/workers@sha256:REPLACE_WITH_DIGEST"
+web_image_uri     = "111122223333.dkr.ecr.ap-south-1.amazonaws.com/handrail/web@sha256:REPLACE_WITH_DIGEST"
+
+# Cross-account evidence endpoints (from Account B Terraform outputs)
+checkpoint_service_url  = "https://checkpoints.internal.handrail.example:3002"
+account_b_sqs_queue_arn = "arn:aws:sqs:ap-south-1:444455556666:handrail-pilot-acct-b-checkpoints.fifo"
+
+# Partner OIDC Identity Provider (MFA step-up enforced)
+oidc_issuer       = "https://idp.partner.example"
+oidc_client_id    = "handrail-pilot-web"
+oidc_redirect_uri = "https://pilot.handrail.example/auth/oidc/callback"
+
+# Production HTTPS email relay
+email_relay_url = "https://mail-relay.handrail.example/v1/send"
+email_from      = "no-reply@handrail.example"
+
+# AWS Secrets Manager ARNs printed by scripts/aws/seed-secrets-manager.sh --account=a
+secret_arns = {
+  database_url             = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/database_url-XXXXXX"
+  cookie_secret            = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/cookie_secret-XXXXXX"
+  csrf_secret              = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/csrf_secret-XXXXXX"
+  signing_private_key      = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_private_key-XXXXXX"
+  signing_public_key       = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_public_key-XXXXXX"
+  notification_key_hex     = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/notification_key_hex-XXXXXX"
+  checkpoint_service_token = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/checkpoint_service_token-XXXXXX"
+}

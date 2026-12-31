@@ -19,3 +19,10 @@ __pycache__/
 *.pyc
 .vite/
 artifacts/
+reports/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.plan

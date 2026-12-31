@@ -97,7 +97,8 @@ export function matches(event, expected, ctx) {
 export function trailReader(ctx, credentials, run) {
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
     AWS_ACCESS_KEY_ID: credentials.accessKeyId, AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
-    AWS_SESSION_TOKEN: credentials.sessionToken, AWS_PAGER: "", AWS_CONFIG_FILE: process.platform === "win32" ? "NUL" : "/dev/null" };
+    ...(credentials.sessionToken ? { AWS_SESSION_TOKEN: credentials.sessionToken } : {}),
+    AWS_PAGER: "", AWS_CONFIG_FILE: process.platform === "win32" ? "NUL" : "/dev/null" };
   const cli = run ?? function (...args) {
     try {
       return JSON.parse(execFileSync("aws", [...args, "--region", ctx.region, "--output", "json"], {
