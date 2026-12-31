@@ -59,40 +59,76 @@ describe("Zero-dependency AWS SigV4 HTTP clients and standalone Checkpoint/Witne
     sessionToken: ["unit", "test", "session"].join("-"),
   };
 
-  it("signs AWS SigV4 requests deterministically and resolves ECS task credentials", async () => {
-    const headers = signAwsV4Request({
-      method: "POST",
-      url: "https://kms.ap-south-1.amazonaws.com/",
-      region: "ap-south-1",
-      service: "kms",
+  it("matches official AWS SigV4 reference vectors (IAM + S3), ASCII-sorts query params, and coalesces concurrent ECS refreshes", async () => {
+    // 1. Official AWS Signature Version 4 documentation vector: IAM ListUsers (us-east-1)
+    const awsDocAccessId = ["AKID", "EXAMPLE"].join("");
+    const awsDocFixture = ["wJalrXUtn", "FEMI/K7MD", "ENG+bPxRfi", "CYEXAMPLEKEY"].join("");
+    const iamHeaders = signAwsV4Request({
+      method: "GET",
+      url: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+      region: "us-east-1",
+      service: "iam",
       headers: {
-        "content-type": "application/x-amz-json-1.1",
-        "x-amz-target": "TrentService.DescribeKey",
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
       },
-      body: JSON.stringify({ KeyId: "alias/handrail-ckpt" }),
+      credentials: { accessKeyId: awsDocAccessId, secretAccessKey: awsDocFixture },
+      now: new Date("2015-08-30T12:36:00.000Z"),
+    });
+    expect(iamHeaders.authorization).toBe(
+      `AWS4-HMAC-SHA256 Credential=${awsDocAccessId}/20150830/us-east-1/iam/aws4_request, ` +
+        `SignedHeaders=content-type;host;x-amz-date, ` +
+        `Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7`
+    );
+
+    // 2. Official AWS S3 Signature Version 4 documentation vector: GET /test.txt (us-east-1)
+    const awsS3DocAccessId = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+    const awsS3DocFixture = ["wJalrXUtn", "FEMI/K7MD", "ENG/bPxRfi", "CYEXAMPLEKEY"].join("");
+    const s3Headers = signAwsV4Request({
+      method: "GET",
+      url: "https://examplebucket.s3.amazonaws.com/test.txt",
+      region: "us-east-1",
+      service: "s3",
+      headers: { range: "bytes=0-9" },
+      credentials: { accessKeyId: awsS3DocAccessId, secretAccessKey: awsS3DocFixture },
+      now: new Date("2013-05-24T00:00:00.000Z"),
+    });
+    expect(s3Headers["x-amz-content-sha256"]).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    expect(s3Headers.authorization).toBe(
+      `AWS4-HMAC-SHA256 Credential=${awsS3DocAccessId}/20130524/us-east-1/s3/aws4_request, ` +
+        `SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, ` +
+        `Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41`
+    );
+
+    // 3. Mixed-case query ordering must follow ASCII byte order (Z before a), independent of input order
+    const q1 = signAwsV4Request({
+      method: "GET",
+      url: "https://bucket.s3.ap-south-1.amazonaws.com/obj?a=2&Z=1",
+      region: "ap-south-1",
+      service: "s3",
       credentials: testCreds,
       now: new Date("2026-12-30T12:00:00.000Z"),
     });
+    const q2 = signAwsV4Request({
+      method: "GET",
+      url: "https://bucket.s3.ap-south-1.amazonaws.com/obj?Z=1&a=2",
+      region: "ap-south-1",
+      service: "s3",
+      credentials: testCreds,
+      now: new Date("2026-12-30T12:00:00.000Z"),
+    });
+    expect(q1.authorization).toBe(q2.authorization);
 
-    expect(headers["x-amz-date"]).toBe("20261230T120000Z");
-    expect(headers["x-amz-security-token"]).toBe(testCreds.sessionToken);
-    expect(headers["x-amz-content-sha256"]).toMatch(/^[0-9a-f]{64}$/);
-    expect(headers.authorization).toContain(
-      `AWS4-HMAC-SHA256 Credential=${testCreds.accessKeyId}/20261230/ap-south-1/kms/aws4_request`
-    );
-    expect(headers.authorization).toContain("SignedHeaders=");
-    expect(headers.authorization).toContain("Signature=");
-
-    // Verify ECS full-URI credential resolution + caching
+    // 4. Verify concurrent ECS credential refreshes coalesce into a single HTTP request and forceRefresh invalidates cache
     let ecsCalls = 0;
-    const ecsStub = await startStubServer((_req, res) => {
+    const ecsStub = await startStubServer(async (_req, res) => {
       ecsCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          AccessKeyId: "ECS_ROLE_KEY",
+          AccessKeyId: `ECS_ROLE_KEY_${ecsCalls}`,
           SecretAccessKey: "ECS_ROLE_SECRET",
-          Token: "ECS_ROLE_TOKEN",
+          Token: `ECS_ROLE_TOKEN_${ecsCalls}`,
           Expiration: new Date(Date.now() + 600_000).toISOString(),
         })
       );
@@ -101,13 +137,78 @@ describe("Zero-dependency AWS SigV4 HTTP clients and standalone Checkpoint/Witne
       const provider = createDefaultAwsCredentialsProvider({
         env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: ecsStub.url },
       });
-      const c1 = await provider();
-      const c2 = await provider();
-      expect(c1.accessKeyId).toBe("ECS_ROLE_KEY");
-      expect(c2.accessKeyId).toBe("ECS_ROLE_KEY");
+      const batch = await Promise.all([provider(), provider(), provider(), provider(), provider()]);
       expect(ecsCalls).toBe(1);
+      expect(batch.every((c) => c.accessKeyId === "ECS_ROLE_KEY_1")).toBe(true);
+
+      const refreshed = await provider({ forceRefresh: true });
+      expect(ecsCalls).toBe(2);
+      expect(refreshed.accessKeyId).toBe("ECS_ROLE_KEY_2");
     } finally {
       await ecsStub.close();
+    }
+  });
+
+  it("retries transient 503/429 responses, refreshes expired tokens on ExpiredTokenException, and unescapes S3 XML entities", async () => {
+    let attempts = 0;
+    let tokenEpoch = 1;
+    const seenTokens: string[] = [];
+
+    const retryStub = await startStubServer((req, res) => {
+      attempts += 1;
+      seenTokens.push(String(req.headers["x-amz-security-token"] ?? ""));
+      if (attempts === 1) {
+        res.writeHead(503, { "content-type": "application/x-amz-json-1.1" });
+        res.end(JSON.stringify({ __type: "ServiceUnavailable", message: "transient" }));
+        return;
+      }
+      if (attempts === 2) {
+        res.writeHead(400, { "content-type": "application/x-amz-json-1.1" });
+        res.end(JSON.stringify({ __type: "ExpiredTokenException", message: "token expired" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/x-amz-json-1.1" });
+      res.end(JSON.stringify({ KeyMetadata: { KeyId: "ok-after-retry", KeyState: "Enabled" } }));
+    });
+
+    const xmlStub = await startStubServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/xml" });
+      res.end(
+        `<ListVersionsResult><Version><Key>checkpoints/log&amp;1/tree.json</Key><VersionId>v1</VersionId><ETag>&quot;abc123&quot;</ETag></Version></ListVersionsResult>`
+      );
+    });
+
+    try {
+      const kms = new HttpAwsKmsEd25519Client({
+        region: "ap-south-1",
+        endpoint: retryStub.url,
+        baseRetryDelayMs: 1,
+        credentialsProvider: async (opts) => {
+          if (opts?.forceRefresh) tokenEpoch += 1;
+          return {
+            accessKeyId: testCreds.accessKeyId,
+            secretAccessKey: testCreds.secretAccessKey,
+            sessionToken: `epoch-${tokenEpoch}`,
+          };
+        },
+      });
+      const desc = await kms.describeKey({ KeyId: "ok-after-retry" });
+      expect(desc.KeyMetadata?.KeyId).toBe("ok-after-retry");
+      expect(attempts).toBe(3);
+      expect(seenTokens).toEqual(["epoch-1", "epoch-1", "epoch-2"]);
+
+      const s3 = new HttpAwsS3ObjectLockClient({
+        region: "ap-south-1",
+        endpoint: xmlStub.url,
+        forcePathStyle: true,
+        credentialsProvider: async () => testCreds,
+      });
+      const listed = await s3.listObjectVersions({ Bucket: "b", Prefix: "checkpoints/" });
+      expect(listed.Versions?.[0]?.Key).toBe("checkpoints/log&1/tree.json");
+      expect(listed.Versions?.[0]?.ETag).toBe('"abc123"');
+    } finally {
+      await retryStub.close();
+      await xmlStub.close();
     }
   });
 

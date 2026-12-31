@@ -15,13 +15,31 @@ export interface BaseAwsHttpClientOptions {
   credentialsProvider?: AwsCredentialsProvider;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  maxRetries?: number;
+  baseRetryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+}
+
+const DEFAULT_SLEEP = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const EXPIRED_TOKEN_PATTERN = /(ExpiredToken|ExpiredTokenException|RequestExpired)/i;
+const TRANSIENT_AWS_ERROR_PATTERN =
+  /(ThrottlingException|Throttling|SlowDown|RequestLimitExceeded|ServiceUnavailable|InternalFailure)/i;
+
+function unescapeXml(val: string): string {
+  return val
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
 }
 
 function extractXmlTag(xml: string, tag: string): string | undefined {
   const re = new RegExp(`<${tag}>([^<]*)</${tag}>`, "i");
   const match = re.exec(xml);
-  return match ? match[1].trim() : undefined;
+  return match ? unescapeXml(match[1].trim()) : undefined;
 }
 
 function extractXmlBlocks(xml: string, tag: string): string[] {
@@ -34,6 +52,105 @@ function extractXmlBlocks(xml: string, tag: string): string[] {
   return out;
 }
 
+interface SignedAwsFetchInput {
+  method: "GET" | "PUT" | "POST" | "DELETE";
+  url: string;
+  region: string;
+  service: "kms" | "s3" | "sqs";
+  headers?: Record<string, string>;
+  body?: Uint8Array | string;
+  credentialsProvider: AwsCredentialsProvider;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+  maxRetries: number;
+  baseRetryDelayMs: number;
+  sleep: (ms: number) => Promise<void>;
+  now: () => Date;
+}
+
+/**
+ * Executes a SigV4-signed AWS HTTP call with bounded exponential backoff retry,
+ * fresh timestamp re-signing on every attempt, and automatic credential invalidation
+ * when AWS reports an expired session token.
+ */
+async function executeAwsHttpWithRetry(input: SignedAwsFetchInput): Promise<{
+  status: number;
+  ok: boolean;
+  headers: Headers;
+  bytes: Uint8Array;
+  text: () => string;
+}> {
+  let forceRefresh = false;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= input.maxRetries; attempt += 1) {
+    const credentials = await input.credentialsProvider({ forceRefresh });
+    forceRefresh = false;
+
+    const signedHeaders = signAwsV4Request({
+      method: input.method,
+      url: input.url,
+      region: input.region,
+      service: input.service,
+      headers: input.headers,
+      body: input.body,
+      credentials,
+      now: input.now(),
+    });
+
+    const fetchBody =
+      input.body === undefined
+        ? undefined
+        : typeof input.body === "string"
+          ? input.body
+          : Buffer.from(input.body);
+
+    try {
+      const res = await input.fetchImpl(input.url, {
+        method: input.method,
+        headers: signedHeaders,
+        body: fetchBody,
+        signal: AbortSignal.timeout(input.timeoutMs),
+      });
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const decodeText = () => Buffer.from(bytes).toString("utf8");
+
+      if (res.ok) {
+        return { status: res.status, ok: true, headers: res.headers, bytes, text: decodeText };
+      }
+
+      const bodyPreview = decodeText().slice(0, 512);
+      const isLastAttempt = attempt >= input.maxRetries;
+
+      if ((res.status === 400 || res.status === 403) && EXPIRED_TOKEN_PATTERN.test(bodyPreview) && !isLastAttempt) {
+        forceRefresh = true;
+        await input.sleep(Math.min(1_000, input.baseRetryDelayMs));
+        continue;
+      }
+
+      if (
+        (RETRYABLE_HTTP_STATUSES.has(res.status) || TRANSIENT_AWS_ERROR_PATTERN.test(bodyPreview)) &&
+        !isLastAttempt
+      ) {
+        const delayMs = Math.min(5_000, input.baseRetryDelayMs * 2 ** attempt);
+        await input.sleep(delayMs);
+        continue;
+      }
+
+      return { status: res.status, ok: false, headers: res.headers, bytes, text: decodeText };
+    } catch (err) {
+      lastError = err;
+      if (attempt >= input.maxRetries) {
+        throw err;
+      }
+      const delayMs = Math.min(5_000, input.baseRetryDelayMs * 2 ** attempt);
+      await input.sleep(delayMs);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "AWS HTTP request failed"));
+}
+
 // ---------------------------------------------------------------------------
 // Production Zero-Dep AWS KMS Ed25519 HTTP Client (JSON 1.1 + SigV4)
 // ---------------------------------------------------------------------------
@@ -44,6 +161,9 @@ export class HttpAwsKmsEd25519Client implements AwsKmsEd25519Client {
   private readonly credentialsProvider: AwsCredentialsProvider;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly baseRetryDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => Date;
 
   constructor(opts: BaseAwsHttpClientOptions) {
@@ -53,14 +173,16 @@ export class HttpAwsKmsEd25519Client implements AwsKmsEd25519Client {
     this.credentialsProvider = opts.credentialsProvider ?? createDefaultAwsCredentialsProvider();
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
+    this.maxRetries = opts.maxRetries ?? 3;
+    this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 150;
+    this.sleep = opts.sleep ?? DEFAULT_SLEEP;
     this.now = opts.now ?? (() => new Date());
   }
 
   private async rpc<T>(action: string, payload: Record<string, unknown>): Promise<T> {
     const body = JSON.stringify(payload);
     const url = `${this.endpoint}/`;
-    const credentials = await this.credentialsProvider();
-    const headers = signAwsV4Request({
+    const res = await executeAwsHttpWithRetry({
       method: "POST",
       url,
       region: this.region,
@@ -70,16 +192,15 @@ export class HttpAwsKmsEd25519Client implements AwsKmsEd25519Client {
         "x-amz-target": `TrentService.${action}`,
       },
       body,
-      credentials,
-      now: this.now(),
+      credentialsProvider: this.credentialsProvider,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+      maxRetries: this.maxRetries,
+      baseRetryDelayMs: this.baseRetryDelayMs,
+      sleep: this.sleep,
+      now: this.now,
     });
-    const res = await this.fetchImpl(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    const text = await res.text();
+    const text = res.text();
     if (!res.ok) {
       throw new Error(`AWS KMS ${action} failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
     }
@@ -152,6 +273,9 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
   private readonly credentialsProvider: AwsCredentialsProvider;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly baseRetryDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => Date;
 
   constructor(opts: HttpAwsS3ClientOptions) {
@@ -162,6 +286,9 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
     this.credentialsProvider = opts.credentialsProvider ?? createDefaultAwsCredentialsProvider();
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 15_000;
+    this.maxRetries = opts.maxRetries ?? 3;
+    this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 150;
+    this.sleep = opts.sleep ?? DEFAULT_SLEEP;
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -178,7 +305,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
         : `https://${bucket}.s3.${this.region}.amazonaws.com/${encodedKey}`;
     if (!query || Object.keys(query).length === 0) return base;
     const qs = Object.entries(query)
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([k, v]) => (v === "" ? encodeURIComponent(k) : `${encodeURIComponent(k)}=${encodeURIComponent(v)}`))
       .join("&");
     return `${base}?${qs}`;
@@ -191,24 +318,22 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
     query?: Record<string, string>;
     headers?: Record<string, string>;
     body?: Uint8Array;
-  }): Promise<Response> {
+  }) {
     const url = this.buildUrl(input.bucket, input.key, input.query);
-    const credentials = await this.credentialsProvider();
-    const signedHeaders = signAwsV4Request({
+    return executeAwsHttpWithRetry({
       method: input.method,
       url,
       region: this.region,
       service: "s3",
       headers: input.headers,
       body: input.body,
-      credentials,
-      now: this.now(),
-    });
-    return this.fetchImpl(url, {
-      method: input.method,
-      headers: signedHeaders,
-      body: input.body ? Buffer.from(input.body) : undefined,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      credentialsProvider: this.credentialsProvider,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+      maxRetries: this.maxRetries,
+      baseRetryDelayMs: this.baseRetryDelayMs,
+      sleep: this.sleep,
+      now: this.now,
     });
   }
 
@@ -218,7 +343,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       bucket: input.Bucket,
       query: { versioning: "" },
     });
-    const xml = await res.text();
+    const xml = res.text();
     if (!res.ok) {
       throw new Error(`AWS S3 GetBucketVersioning failed (HTTP ${res.status}): ${xml.slice(0, 300)}`);
     }
@@ -233,7 +358,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       bucket: input.Bucket,
       query: { "object-lock": "" },
     });
-    const xml = await res.text();
+    const xml = res.text();
     if (!res.ok) {
       throw new Error(`AWS S3 GetObjectLockConfiguration failed (HTTP ${res.status}): ${xml.slice(0, 300)}`);
     }
@@ -271,8 +396,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       body: input.Body,
     });
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`AWS S3 PutObject failed (HTTP ${res.status}): ${body.slice(0, 300)}`);
+      throw new Error(`AWS S3 PutObject failed (HTTP ${res.status}): ${res.text().slice(0, 300)}`);
     }
     return {
       VersionId: res.headers.get("x-amz-version-id") ?? undefined,
@@ -290,12 +414,10 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       headers: { "x-amz-checksum-mode": "ENABLED" },
     });
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`AWS S3 GetObject(VersionId) failed (HTTP ${res.status}): ${body.slice(0, 300)}`);
+      throw new Error(`AWS S3 GetObject(VersionId) failed (HTTP ${res.status}): ${res.text().slice(0, 300)}`);
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
     return {
-      Body: buf,
+      Body: res.bytes,
       VersionId: res.headers.get("x-amz-version-id") ?? undefined,
       ETag: res.headers.get("etag") ?? undefined,
       ChecksumSHA256: res.headers.get("x-amz-checksum-sha256") ?? undefined,
@@ -309,7 +431,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       key: input.Key,
       query: { retention: "", versionId: input.VersionId },
     });
-    const xml = await res.text();
+    const xml = res.text();
     if (!res.ok) {
       throw new Error(`AWS S3 GetObjectRetention failed (HTTP ${res.status}): ${xml.slice(0, 300)}`);
     }
@@ -329,7 +451,7 @@ export class HttpAwsS3ObjectLockClient implements AwsS3ObjectLockClient {
       bucket: input.Bucket,
       query: { versions: "", prefix: input.Prefix },
     });
-    const xml = await res.text();
+    const xml = res.text();
     if (!res.ok) {
       throw new Error(`AWS S3 ListObjectVersions failed (HTTP ${res.status}): ${xml.slice(0, 300)}`);
     }
@@ -352,6 +474,9 @@ export class HttpAwsSqsFifoClient implements AwsSqsFifoClient {
   private readonly credentialsProvider: AwsCredentialsProvider;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly baseRetryDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => Date;
 
   constructor(opts: BaseAwsHttpClientOptions) {
@@ -361,6 +486,9 @@ export class HttpAwsSqsFifoClient implements AwsSqsFifoClient {
     this.credentialsProvider = opts.credentialsProvider ?? createDefaultAwsCredentialsProvider();
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 15_000;
+    this.maxRetries = opts.maxRetries ?? 3;
+    this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 150;
+    this.sleep = opts.sleep ?? DEFAULT_SLEEP;
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -368,8 +496,7 @@ export class HttpAwsSqsFifoClient implements AwsSqsFifoClient {
     const targetEndpoint = this.endpoint ?? new URL(queueUrl).origin;
     const url = `${targetEndpoint}/`;
     const body = JSON.stringify(payload);
-    const credentials = await this.credentialsProvider();
-    const headers = signAwsV4Request({
+    const res = await executeAwsHttpWithRetry({
       method: "POST",
       url,
       region: this.region,
@@ -379,16 +506,15 @@ export class HttpAwsSqsFifoClient implements AwsSqsFifoClient {
         "x-amz-target": `AmazonSQS.${action}`,
       },
       body,
-      credentials,
-      now: this.now(),
+      credentialsProvider: this.credentialsProvider,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+      maxRetries: this.maxRetries,
+      baseRetryDelayMs: this.baseRetryDelayMs,
+      sleep: this.sleep,
+      now: this.now,
     });
-    const res = await this.fetchImpl(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    const text = await res.text();
+    const text = res.text();
     if (!res.ok) {
       throw new Error(`AWS SQS ${action} failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
     }

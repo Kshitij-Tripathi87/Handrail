@@ -4,11 +4,14 @@ import { createHash, createHmac } from "node:crypto";
  * Zero-dependency AWS Signature Version 4 (SigV4) request signer and credential resolver
  * built exclusively on Node 24 `node:crypto` + `fetch`.
  *
- * Credential resolution order:
- *   1. Explicit static credentials passed in options
- *   2. Environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`)
- *   3. ECS Task Role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `AWS_CONTAINER_CREDENTIALS_FULL_URI`)
- *   4. EC2 IMDSv2 (`http://169.254.169.254/latest/api/token`)
+ * Security & correctness invariants:
+ *   - Strict ASCII/UTF-8 byte-order sorting for canonical query parameters and signed headers
+ *     (never locale-dependent `localeCompare`).
+ *   - Exact AWS SigV4 URI canonicalization: single RFC 3986 encoding for S3, double encoding
+ *     for non-S3 services, safe fallback on literal `%`.
+ *   - Includes `x-amz-content-sha256` automatically for S3 (and optionally for any service).
+ *   - Coalesces concurrent ECS/IMDSv2 credential refreshes into a single in-flight request
+ *     and supports explicit `forceRefresh` invalidation on `ExpiredTokenException`.
  */
 
 export interface AwsCredentials {
@@ -18,7 +21,11 @@ export interface AwsCredentials {
   expiresAtMs?: number;
 }
 
-export type AwsCredentialsProvider = () => Promise<AwsCredentials>;
+export type AwsCredentialsProvider = (options?: { forceRefresh?: boolean }) => Promise<AwsCredentials>;
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
@@ -30,6 +37,14 @@ function hmacSha256(key: Buffer | string, data: string): Buffer {
 
 function rfc3986Encode(str: string): string {
   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function safeDecodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
 }
 
 function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
@@ -48,10 +63,11 @@ function buildCanonicalUri(pathname: string, service: string): string {
   // S3 uses single URI-encoding of path segments; other AWS services double-encode segments.
   return segments
     .map((seg) => {
+      const decoded = safeDecodeSegment(seg);
       if (service === "s3") {
-        return rfc3986Encode(decodeURIComponent(seg));
+        return rfc3986Encode(decoded);
       }
-      return rfc3986Encode(rfc3986Encode(decodeURIComponent(seg)));
+      return rfc3986Encode(rfc3986Encode(decoded));
     })
     .join("/");
 }
@@ -61,7 +77,10 @@ function buildCanonicalQueryString(searchParams: URLSearchParams): string {
   for (const [k, v] of searchParams.entries()) {
     pairs.push([rfc3986Encode(k), rfc3986Encode(v)]);
   }
-  pairs.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  pairs.sort((a, b) => {
+    const keyCmp = compareAscii(a[0], b[0]);
+    return keyCmp !== 0 ? keyCmp : compareAscii(a[1], b[1]);
+  });
   return pairs.map(([k, v]) => `${k}=${v}`).join("&");
 }
 
@@ -74,6 +93,8 @@ export interface SignAwsV4Input {
   body?: Uint8Array | string;
   credentials: AwsCredentials;
   now?: Date;
+  /** Defaults to `true` for S3 (required by AWS S3) and `false` for other services (matches AWS SDKs). */
+  includeContentSha256Header?: boolean;
 }
 
 export function signAwsV4Request(input: SignAwsV4Input): Record<string, string> {
@@ -88,6 +109,7 @@ export function signAwsV4Request(input: SignAwsV4Input): Record<string, string> 
         ? Buffer.from(input.body, "utf8")
         : Buffer.from(input.body);
   const payloadHash = sha256Hex(payloadBytes);
+  const includeContentSha256 = input.includeContentSha256Header ?? input.service === "s3";
 
   const normalizedHeaders = new Map<string, string>();
   for (const [k, v] of Object.entries(input.headers ?? {})) {
@@ -97,12 +119,14 @@ export function signAwsV4Request(input: SignAwsV4Input): Record<string, string> 
   }
   normalizedHeaders.set("host", parsedUrl.host);
   normalizedHeaders.set("x-amz-date", amzDate);
-  normalizedHeaders.set("x-amz-content-sha256", payloadHash);
+  if (includeContentSha256) {
+    normalizedHeaders.set("x-amz-content-sha256", payloadHash);
+  }
   if (input.credentials.sessionToken) {
     normalizedHeaders.set("x-amz-security-token", input.credentials.sessionToken);
   }
 
-  const sortedHeaderKeys = Array.from(normalizedHeaders.keys()).sort();
+  const sortedHeaderKeys = Array.from(normalizedHeaders.keys()).sort(compareAscii);
   const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${normalizedHeaders.get(k)}\n`).join("");
   const signedHeaders = sortedHeaderKeys.join(";");
 
@@ -135,35 +159,39 @@ export function signAwsV4Request(input: SignAwsV4Input): Record<string, string> 
   return out;
 }
 
+function parseExpirationMs(raw: string | undefined, fallbackMs: number): number {
+  if (!raw) return fallbackMs;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
 /**
  * Creates a cached AWS credentials provider suitable for ECS Fargate tasks, EC2 IMDSv2,
- * or static environment credentials.
+ * or static environment credentials. Coalesces concurrent refreshes into one in-flight call.
  */
 export function createDefaultAwsCredentialsProvider(options: {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  refreshBufferMs?: number;
 } = {}): AwsCredentialsProvider {
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
+  const refreshBufferMs = options.refreshBufferMs ?? 60_000;
   let cached: AwsCredentials | null = null;
+  let inflightRefresh: Promise<AwsCredentials> | null = null;
 
-  return async (): Promise<AwsCredentials> => {
+  const loadFreshCredentials = async (): Promise<AwsCredentials> => {
     const currentMs = now();
-    if (cached && (!cached.expiresAtMs || cached.expiresAtMs - 60_000 > currentMs)) {
-      return cached;
-    }
-
     const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
     const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
     if (accessKeyId && secretAccessKey) {
-      cached = {
+      return {
         accessKeyId,
         secretAccessKey,
         sessionToken: env.AWS_SESSION_TOKEN?.trim() || undefined,
       };
-      return cached;
     }
 
     const relUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
@@ -187,13 +215,12 @@ export function createDefaultAwsCredentialsProvider(options: {
       if (!data.AccessKeyId || !data.SecretAccessKey) {
         throw new Error("ECS container credentials payload missing AccessKeyId or SecretAccessKey");
       }
-      cached = {
+      return {
         accessKeyId: data.AccessKeyId,
         secretAccessKey: data.SecretAccessKey,
         sessionToken: data.Token,
-        expiresAtMs: data.Expiration ? Date.parse(data.Expiration) : currentMs + 300_000,
+        expiresAtMs: parseExpirationMs(data.Expiration, currentMs + 300_000),
       };
-      return cached;
     }
 
     // Fallback: EC2 IMDSv2
@@ -236,12 +263,33 @@ export function createDefaultAwsCredentialsProvider(options: {
     if (!data.AccessKeyId || !data.SecretAccessKey) {
       throw new Error("EC2 IMDSv2 credentials payload missing AccessKeyId or SecretAccessKey");
     }
-    cached = {
+    return {
       accessKeyId: data.AccessKeyId,
       secretAccessKey: data.SecretAccessKey,
       sessionToken: data.Token,
-      expiresAtMs: data.Expiration ? Date.parse(data.Expiration) : currentMs + 300_000,
+      expiresAtMs: parseExpirationMs(data.Expiration, currentMs + 300_000),
     };
-    return cached;
+  };
+
+  return async (reqOpts?: { forceRefresh?: boolean }): Promise<AwsCredentials> => {
+    const force = Boolean(reqOpts?.forceRefresh);
+    const currentMs = now();
+    if (!force && cached && (!cached.expiresAtMs || cached.expiresAtMs - refreshBufferMs > currentMs)) {
+      return cached;
+    }
+    if (force) {
+      cached = null;
+    }
+    if (!inflightRefresh) {
+      inflightRefresh = loadFreshCredentials()
+        .then((fresh) => {
+          cached = fresh;
+          return fresh;
+        })
+        .finally(() => {
+          inflightRefresh = null;
+        });
+    }
+    return inflightRefresh;
   };
 }
