@@ -267,3 +267,76 @@ export class CheckpointOutboxPublisher {
     return "failed";
   }
 }
+
+export interface HttpCheckpointQueueClientOptions {
+  baseUrl: string;
+  authToken: string;
+  /** Optional mTLS client-cert fingerprint forwarded over PrivateLink/mesh. */
+  mtlsFingerprint?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Account A HTTP client for submitting strictly opaque checkpoint leaf commitments
+ * to Account B's isolated Checkpoint Service (`/v1/checkpoints/submit` & `/v1/checkpoints/:id`).
+ */
+export class HttpCheckpointQueueClient implements CheckpointQueuePublisher, CheckpointReceiptClient {
+  private readonly baseUrl: string;
+  private readonly authToken: string;
+  private readonly mtlsFingerprint?: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(opts: HttpCheckpointQueueClientOptions) {
+    this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    this.authToken = opts.authToken;
+    this.mtlsFingerprint = opts.mtlsFingerprint;
+    this.timeoutMs = opts.timeoutMs ?? 10_000;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  private buildHeaders(includeJsonContentType = false): Record<string, string> {
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.authToken}`,
+    };
+    if (includeJsonContentType) {
+      headers["content-type"] = "application/json";
+    }
+    if (this.mtlsFingerprint) {
+      headers["x-handrail-mtls-fingerprint"] = this.mtlsFingerprint;
+    }
+    return headers;
+  }
+
+  async enqueue(message: CheckpointSubmissionMessageV1): Promise<{ messageId: string }> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/checkpoints/submit`, {
+      method: "POST",
+      headers: this.buildHeaders(true),
+      body: JSON.stringify({ submissions: [message] }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`Checkpoint service submit failed (HTTP ${res.status}): ${body.slice(0, 240)}`);
+    }
+    return { messageId: message.submissionId };
+  }
+
+  async getReceipt(submissionId: string): Promise<CheckpointAnchorResultV1 | null> {
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/v1/checkpoints/${encodeURIComponent(submissionId)}`,
+      {
+        method: "GET",
+        headers: this.buildHeaders(false),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      }
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`Checkpoint service receipt query failed (HTTP ${res.status}): ${body.slice(0, 240)}`);
+    }
+    return (await res.json()) as CheckpointAnchorResultV1;
+  }
+}

@@ -252,6 +252,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasAlertsSchema: boolean;
   private readonly hasRevokedSessionsSchema: boolean;
   private readonly hasLocalDevCredentialsSchema: boolean;
+  private readonly hasWorkerHeartbeatsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -285,6 +286,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       hasTable("incident_timeline_notes");
     this.hasRevokedSessionsSchema = hasTable("revoked_sessions");
     this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
+    this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -6453,6 +6455,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     patch: Partial<
       Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
     >;
+    expectedUpdatedAt?: string;
     actorId: string;
     actorRole: string;
     nowIso: string;
@@ -6464,6 +6467,12 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .get(params.tenantId, params.ruleId) as Record<string, unknown> | undefined;
       if (!existing) return null;
       const prev = this.mapAlertRuleRow(existing);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Alert rule '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
       const next = {
         name: params.patch.name ?? prev.name,
         severity: params.patch.severity ?? prev.severity,
@@ -6829,6 +6838,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     incidentId: string;
     patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    expectedUpdatedAt?: string;
     note: IncidentTimelineNoteRow;
     actorId: string;
     actorRole: string;
@@ -6841,6 +6851,12 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .get(params.tenantId, params.incidentId) as Record<string, unknown> | undefined;
       if (!existingRaw) return null;
       const prev = this.mapIncidentRow(existingRaw);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Incident '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
       const nextStatus = params.patch.status ?? prev.status;
       const nextSeverity = params.patch.severity ?? prev.severity;
       const nextOwner = params.patch.owner_user_id !== undefined ? params.patch.owner_user_id : prev.owner_user_id;
@@ -7037,5 +7053,77 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
     };
+  }
+
+  async recordWorkerHeartbeat(params: {
+    workerName: string;
+    startedAtIso?: string;
+    successAtIso?: string;
+    errorAtIso?: string;
+    errorSummary?: string | null;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasWorkerHeartbeatsSchema) return;
+    const existing = this.db
+      .prepare(`SELECT * FROM worker_heartbeats WHERE worker_name = ? LIMIT 1`)
+      .get(params.workerName) as Record<string, unknown> | undefined;
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO worker_heartbeats
+           (worker_name, last_started_at, last_success_at, last_error_at, last_error_summary, consecutive_failures, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.workerName,
+          params.startedAtIso ?? null,
+          params.successAtIso ?? null,
+          params.errorAtIso ?? null,
+          params.errorSummary ?? null,
+          params.errorAtIso ? 1 : 0,
+          params.nowIso
+        );
+      return;
+    }
+    const prevFailures = Number(existing.consecutive_failures ?? 0);
+    const nextFailures = params.successAtIso ? 0 : params.errorAtIso ? prevFailures + 1 : prevFailures;
+    this.db
+      .prepare(
+        `UPDATE worker_heartbeats
+         SET last_started_at = COALESCE(?, last_started_at),
+             last_success_at = COALESCE(?, last_success_at),
+             last_error_at = COALESCE(?, last_error_at),
+             last_error_summary = CASE WHEN ? IS NOT NULL THEN NULL WHEN ? IS NOT NULL THEN ? ELSE last_error_summary END,
+             consecutive_failures = ?,
+             updated_at = ?
+         WHERE worker_name = ?`
+      )
+      .run(
+        params.startedAtIso ?? null,
+        params.successAtIso ?? null,
+        params.errorAtIso ?? null,
+        params.successAtIso ?? null,
+        params.errorAtIso ?? null,
+        params.errorSummary ?? null,
+        nextFailures,
+        params.nowIso,
+        params.workerName
+      );
+  }
+
+  async listWorkerHeartbeats(): Promise<import("./store.js").WorkerHeartbeatRow[]> {
+    if (!this.hasWorkerHeartbeatsSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM worker_heartbeats ORDER BY worker_name ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      worker_name: String(r.worker_name),
+      last_started_at: r.last_started_at ? String(r.last_started_at) : null,
+      last_success_at: r.last_success_at ? String(r.last_success_at) : null,
+      last_error_at: r.last_error_at ? String(r.last_error_at) : null,
+      last_error_summary: r.last_error_summary ? String(r.last_error_summary) : null,
+      consecutive_failures: Number(r.consecutive_failures ?? 0),
+      updated_at: String(r.updated_at),
+    }));
   }
 }

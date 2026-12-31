@@ -1570,6 +1570,7 @@ export interface ControlPlaneStore {
     patch: Partial<
       Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
     >;
+    expectedUpdatedAt?: string;
     actorId: string;
     actorRole: string;
     nowIso: string;
@@ -1611,6 +1612,7 @@ export interface ControlPlaneStore {
     tenantId: string;
     incidentId: string;
     patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    expectedUpdatedAt?: string;
     note: IncidentTimelineNoteRow;
     actorId: string;
     actorRole: string;
@@ -1646,6 +1648,27 @@ export interface ControlPlaneStore {
     created_at: string;
     updated_at: string;
   } | null>;
+
+  // Internal worker heartbeat & readiness ledger (PR-G)
+  recordWorkerHeartbeat?(params: {
+    workerName: string;
+    startedAtIso?: string;
+    successAtIso?: string;
+    errorAtIso?: string;
+    errorSummary?: string | null;
+    nowIso: string;
+  }): Promise<void>;
+  listWorkerHeartbeats?(): Promise<WorkerHeartbeatRow[]>;
+}
+
+export interface WorkerHeartbeatRow {
+  worker_name: string;
+  last_started_at: string | null;
+  last_success_at: string | null;
+  last_error_at: string | null;
+  last_error_summary: string | null;
+  consecutive_failures: number;
+  updated_at: string;
 }
 
 export interface AlertRuleRow {

@@ -44,6 +44,13 @@ export function formatIncident(row: IncidentRow, envMap: ReadonlyMap<string, str
   };
 }
 
+export interface AlertTransitionEvent {
+  tenantId: string;
+  alert: AlertInstanceRow;
+  transition: "firing" | "auto_resolved";
+  routingChannel: string;
+}
+
 /**
  * Deterministically evaluates all enabled tenant alert rules against live persisted
  * Control Plane state, upserting deduplicated `alert_instances` and auto-resolving
@@ -54,8 +61,10 @@ export async function evaluateTenantAlertRules(params: {
   tenantId: string;
   nowMs: number;
   environmentId?: string;
+  brokenEvidenceAggregates?: readonly string[];
+  onTransition?: (event: AlertTransitionEvent) => Promise<void> | void;
 }): Promise<{ evaluated_rules: number; firing_upserted: number; auto_resolved: number }> {
-  const { store, tenantId, nowMs, environmentId } = params;
+  const { store, tenantId, nowMs, environmentId, brokenEvidenceAggregates, onTransition } = params;
   if (!store.listAlertRules || !store.upsertFiringAlertAtomic || !store.listAlertInstances) {
     return { evaluated_rules: 0, firing_upserted: 0, auto_resolved: 0 };
   }
@@ -72,10 +81,14 @@ export async function evaluateTenantAlertRules(params: {
   ]);
 
   const proposalIds = proposals.map((p) => p.id);
-  const outboxCheckpoints =
+  const [outboxCheckpoints, checkpointAnchors] = await Promise.all([
     store.listCheckpointOutboxForAggregates && proposalIds.length > 0
-      ? await store.listCheckpointOutboxForAggregates(tenantId, proposalIds)
-      : [];
+      ? store.listCheckpointOutboxForAggregates(tenantId, proposalIds)
+      : Promise.resolve([]),
+    store.listCheckpointAnchorsForAggregates && proposalIds.length > 0
+      ? store.listCheckpointAnchorsForAggregates(tenantId, proposalIds)
+      : Promise.resolve([]),
+  ]);
 
   const envMap = new Map(envs.map((e) => [e.id, e]));
   const enabledRules = rules.filter((r) => r.enabled);
@@ -205,11 +218,76 @@ export async function evaluateTenantAlertRules(params: {
         }
         break;
       }
+
+      case "approval_expiring": {
+        const expiryHorizonMs = nowMs + rule.window_minutes * 60_000;
+        const expiring = proposals.filter((p) => {
+          if (!scopeEnvIds.has(p.environment_id) || p.status !== "PENDING_REVIEW") return false;
+          const expMs = Date.parse(p.expires_at);
+          return Number.isFinite(expMs) && expMs > nowMs && expMs <= expiryHorizonMs;
+        });
+        if (expiring.length >= rule.threshold) {
+          triggered = true;
+          linkedProposalId = expiring[0]?.id ?? null;
+          summary = `${expiring.length} pending approval(s) in ${scopeLabel} will expire within ${rule.window_minutes}m (threshold: ${rule.threshold}).`;
+        }
+        break;
+      }
+
+      case "edge_credential_expiring": {
+        const expiryHorizonMs = nowMs + rule.window_minutes * 60_000;
+        const expiringCreds = creds.filter((c) => {
+          if (!scopeEnvIds.has(c.environment_id) || c.revoked_at !== null) return false;
+          const expMs = Date.parse(c.expires_at);
+          return Number.isFinite(expMs) && expMs > nowMs && expMs <= expiryHorizonMs;
+        });
+        if (expiringCreds.length >= rule.threshold) {
+          triggered = true;
+          summary = `${expiringCreds.length} Edge credential(s) in ${scopeLabel} expire within ${rule.window_minutes}m (threshold: ${rule.threshold}).`;
+        }
+        break;
+      }
+
+      case "evidence_chain_invalid": {
+        const propById = new Map(proposals.map((p) => [p.id, p]));
+        const broken = (brokenEvidenceAggregates ?? []).filter((aggId) => {
+          const prop = propById.get(aggId);
+          return !rule.environment_id || !prop || scopeEnvIds.has(prop.environment_id);
+        });
+        if (broken.length >= rule.threshold) {
+          triggered = true;
+          const linked = broken.find((aggId) => propById.has(aggId)) ?? null;
+          linkedProposalId = linked;
+          summary = `Tamper or hash-chain break detected in ${broken.length} aggregate(s) in ${scopeLabel} (threshold: ${rule.threshold}).`;
+        }
+        break;
+      }
+
+      case "witness_stale_or_fork": {
+        const propEnvById = new Map(proposals.map((p) => [p.id, p.environment_id]));
+        const degradedAnchors = checkpointAnchors.filter((a) => {
+          const pEnv = propEnvById.get(a.aggregate_id);
+          if (!pEnv || !scopeEnvIds.has(pEnv)) return false;
+          if (a.state === "FORK_DETECTED" || a.state === "SIGN_FAILED" || a.state === "ARCHIVE_FAILED") {
+            return true;
+          }
+          if (a.state === "WITNESS_PENDING" || (a.state === "ARCHIVED" && !a.anchored)) {
+            return Date.parse(a.updated_at) <= windowCutoffMs;
+          }
+          return false;
+        });
+        if (degradedAnchors.length >= rule.threshold) {
+          triggered = true;
+          linkedProposalId = degradedAnchors[0]?.aggregate_id ?? null;
+          summary = `${degradedAnchors.length} checkpoint anchor(s) in ${scopeLabel} are fork-detected, failed, or unwitnessed past ${rule.window_minutes}m (threshold: ${rule.threshold}).`;
+        }
+        break;
+      }
     }
 
     if (triggered) {
       activeDedupeKeys.add(dedupeKey);
-      await store.upsertFiringAlertAtomic({
+      const upserted = await store.upsertFiringAlertAtomic({
         tenantId,
         environmentId: rule.environment_id,
         ruleId: rule.id,
@@ -221,12 +299,21 @@ export async function evaluateTenantAlertRules(params: {
         nowIso,
       });
       firingUpserted += 1;
+      if (upserted.created && onTransition) {
+        await onTransition({
+          tenantId,
+          alert: upserted.alert,
+          transition: "firing",
+          routingChannel: rule.routing_channel,
+        });
+      }
     }
   }
 
   // Auto-resolve previously firing alerts whose enabled rule condition has cleared
   let autoResolved = 0;
   const enabledRuleIds = new Set(enabledRules.map((r) => r.id));
+  const ruleById = new Map(enabledRules.map((r) => [r.id, r]));
   if (store.transitionAlertInstanceAtomic) {
     for (const alert of existingAlerts) {
       if (
@@ -235,7 +322,7 @@ export async function evaluateTenantAlertRules(params: {
         alert.status === "firing" &&
         !activeDedupeKeys.has(alert.dedupe_key)
       ) {
-        await store.transitionAlertInstanceAtomic({
+        const resolved = await store.transitionAlertInstanceAtomic({
           tenantId,
           alertId: alert.id,
           action: "auto_resolve",
@@ -245,6 +332,14 @@ export async function evaluateTenantAlertRules(params: {
           nowIso,
         });
         autoResolved += 1;
+        if (resolved && onTransition) {
+          await onTransition({
+            tenantId,
+            alert: resolved,
+            transition: "auto_resolved",
+            routingChannel: ruleById.get(alert.rule_id)?.routing_channel ?? "console_inbox",
+          });
+        }
       }
     }
   }

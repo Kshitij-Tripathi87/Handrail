@@ -244,6 +244,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   private alertsSchemaPromise: Promise<boolean> | null = null;
   private revokedSessionsSchemaPromise: Promise<boolean> | null = null;
   private localDevCredentialsSchemaPromise: Promise<boolean> | null = null;
+  private workerHeartbeatsSchemaPromise: Promise<boolean> | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -296,6 +297,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.recoverySchemaPromise;
+  }
+
+  private hasWorkerHeartbeatsSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.workerHeartbeatsSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.workerHeartbeatsSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'worker_heartbeats'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.workerHeartbeatsSchemaPromise;
   }
 
   private hasIntegrationsSchema(client?: PoolClient): Promise<boolean> {
@@ -6298,6 +6315,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     patch: Partial<
       Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
     >;
+    expectedUpdatedAt?: string;
     actorId: string;
     actorRole: string;
     nowIso: string;
@@ -6310,6 +6328,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       ]);
       if (!existing.rows[0]) return null;
       const prev = this.mapAlertRuleRow(existing.rows[0]);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Alert rule '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
       const next = {
         name: params.patch.name ?? prev.name,
         severity: params.patch.severity ?? prev.severity,
@@ -6649,6 +6673,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     incidentId: string;
     patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    expectedUpdatedAt?: string;
     note: IncidentTimelineNoteRow;
     actorId: string;
     actorRole: string;
@@ -6662,6 +6687,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       ]);
       if (!existing.rows[0]) return null;
       const prev = this.mapIncidentRow(existing.rows[0]);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Incident '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
       const nextStatus = params.patch.status ?? prev.status;
       const nextSeverity = params.patch.severity ?? prev.severity;
       const nextOwner = params.patch.owner_user_id !== undefined ? params.patch.owner_user_id : prev.owner_user_id;
@@ -6839,5 +6870,59 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       created_at: toPgIso(row.created_at),
       updated_at: toPgIso(row.updated_at),
     };
+  }
+
+  async recordWorkerHeartbeat(params: {
+    workerName: string;
+    startedAtIso?: string;
+    successAtIso?: string;
+    errorAtIso?: string;
+    errorSummary?: string | null;
+    nowIso: string;
+  }): Promise<void> {
+    if (!(await this.hasWorkerHeartbeatsSchema())) return;
+    await this.pool.query(
+      `INSERT INTO public.worker_heartbeats
+         (worker_name, last_started_at, last_success_at, last_error_at, last_error_summary, consecutive_failures, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (worker_name) DO UPDATE SET
+         last_started_at = COALESCE(EXCLUDED.last_started_at, public.worker_heartbeats.last_started_at),
+         last_success_at = COALESCE(EXCLUDED.last_success_at, public.worker_heartbeats.last_success_at),
+         last_error_at = COALESCE(EXCLUDED.last_error_at, public.worker_heartbeats.last_error_at),
+         last_error_summary = CASE
+           WHEN EXCLUDED.last_success_at IS NOT NULL THEN NULL
+           WHEN EXCLUDED.last_error_at IS NOT NULL THEN EXCLUDED.last_error_summary
+           ELSE public.worker_heartbeats.last_error_summary
+         END,
+         consecutive_failures = CASE
+           WHEN EXCLUDED.last_success_at IS NOT NULL THEN 0
+           WHEN EXCLUDED.last_error_at IS NOT NULL THEN public.worker_heartbeats.consecutive_failures + 1
+           ELSE public.worker_heartbeats.consecutive_failures
+         END,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        params.workerName,
+        params.startedAtIso ?? null,
+        params.successAtIso ?? null,
+        params.errorAtIso ?? null,
+        params.errorSummary ?? null,
+        params.errorAtIso ? 1 : 0,
+        params.nowIso,
+      ]
+    );
+  }
+
+  async listWorkerHeartbeats(): Promise<import("./store.js").WorkerHeartbeatRow[]> {
+    if (!(await this.hasWorkerHeartbeatsSchema())) return [];
+    const res = await this.pool.query(`SELECT * FROM public.worker_heartbeats ORDER BY worker_name ASC`);
+    return res.rows.map((r) => ({
+      worker_name: String(r.worker_name),
+      last_started_at: r.last_started_at ? toPgIso(r.last_started_at) : null,
+      last_success_at: r.last_success_at ? toPgIso(r.last_success_at) : null,
+      last_error_at: r.last_error_at ? toPgIso(r.last_error_at) : null,
+      last_error_summary: r.last_error_summary ? String(r.last_error_summary) : null,
+      consecutive_failures: Number(r.consecutive_failures ?? 0),
+      updated_at: toPgIso(r.updated_at),
+    }));
   }
 }

@@ -623,7 +623,8 @@ jobs:
               psql "$SOURCE_DB_URL" -f /work/db/migrations/012_durable_restart_recovery.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/013_integrations_registry.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/014_alerts_and_incidents.sql >/dev/null
-            psql "$SOURCE_DB_URL" -f /work/db/migrations/015_developer_role_and_session_revocation.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/015_developer_role_and_session_revocation.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
             '
@@ -676,6 +677,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
       - run: pnpm --filter @handrail/tests test:pg-concurrency
+      - run: pnpm --filter @handrail/tests exec vitest run security/multi-tenant-10x5.test.ts
 
   chaos-fuzz:
     name: Chaos Faults, 4k Fuzz & Multi-Replica Smoke

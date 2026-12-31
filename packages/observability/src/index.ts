@@ -39,6 +39,10 @@ export const HANDRAIL_CORE_METRICS = [
   "handrail_evidence_chain_invalid_total",
   "handrail_evidence_proof_verification_failures_total",
   "handrail_evidence_key_trust_failures_total",
+  "handrail_alert_eval_runs_total",
+  "handrail_alert_eval_failures_total",
+  "handrail_notifications_drained_total",
+  "handrail_worker_tick_errors_total",
 ] as const;
 
 export type HandrailCounterName = (typeof HANDRAIL_CORE_METRICS)[number];

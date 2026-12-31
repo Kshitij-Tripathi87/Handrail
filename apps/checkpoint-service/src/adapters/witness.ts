@@ -1,4 +1,5 @@
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import type { Pool } from "pg";
 import {
   canonicalizeJson,
   CHECKPOINT_SIGNATURE_ALGORITHM,
@@ -150,6 +151,95 @@ export class InMemoryWitnessStateStore implements WitnessStateStore {
   }
 }
 
+/**
+ * Durable PostgreSQL 16 state store strictly owned by the Independent Witness.
+ * Uses `SELECT ... FOR UPDATE` row locking to atomically enforce monotonic tree sizes
+ * and reject equivocation/rollback across multiple Witness tasks.
+ */
+export class PostgresWitnessStateStore implements WitnessStateStore {
+  constructor(private readonly pool: Pool) {}
+
+  async ensureSchema(): Promise<void> {
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS witness_observed_heads (
+        log_id TEXT NOT NULL PRIMARY KEY,
+        tree_size INTEGER NOT NULL CHECK (tree_size >= 1),
+        root_hash TEXT NOT NULL CHECK (length(root_hash) = 64),
+        receipt_json JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+    `);
+  }
+
+  async getObservedHead(logId: string): Promise<WitnessObservedHead | null> {
+    const res = await this.pool.query(
+      `SELECT log_id, tree_size, root_hash, receipt_json FROM witness_observed_heads WHERE log_id = $1`,
+      [logId]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const receipt =
+      typeof row.receipt_json === "string"
+        ? (JSON.parse(row.receipt_json) as WitnessReceiptV1)
+        : (row.receipt_json as WitnessReceiptV1);
+    return {
+      logId: String(row.log_id),
+      treeSize: Number(row.tree_size),
+      rootHash: String(row.root_hash),
+      receipt,
+    };
+  }
+
+  async saveObservedHead(head: WitnessObservedHead): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query<{ tree_size: number; root_hash: string }>(
+        `SELECT tree_size, root_hash FROM witness_observed_heads WHERE log_id = $1 FOR UPDATE`,
+        [head.logId]
+      );
+      if (existing.rows[0]) {
+        const prevSize = Number(existing.rows[0].tree_size);
+        const prevRoot = String(existing.rows[0].root_hash);
+        if (head.treeSize < prevSize) {
+          throw new WitnessRejectionError(
+            "WITNESS_ROLLBACK_DETECTED",
+            `Durable witness refused rollback from ${prevSize} to ${head.treeSize}`
+          );
+        }
+        if (head.treeSize === prevSize && head.rootHash !== prevRoot) {
+          throw new WitnessRejectionError(
+            "WITNESS_FORK_DETECTED",
+            `Durable witness refused conflicting root at treeSize ${prevSize}`
+          );
+        }
+      }
+      await client.query(
+        `INSERT INTO witness_observed_heads (log_id, tree_size, root_hash, receipt_json, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::timestamptz)
+         ON CONFLICT (log_id) DO UPDATE SET
+           tree_size = EXCLUDED.tree_size,
+           root_hash = EXCLUDED.root_hash,
+           receipt_json = EXCLUDED.receipt_json,
+           updated_at = EXCLUDED.updated_at`,
+        [head.logId, head.treeSize, head.rootHash, canonicalizeJson(head.receipt), head.receipt.witnessedAt]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export interface WitnessRawSigner {
+  keyId: string;
+  publicKeyPem: string;
+  signRaw(bytes: Uint8Array): Promise<string>;
+}
+
 export interface DurableCheckpointWitnessOptions {
   witnessId: string;
   trustDomain: WitnessTrustDomain;
@@ -158,6 +248,10 @@ export interface DurableCheckpointWitnessOptions {
   trustedLogKeys: () => Promise<CheckpointSigningKeyDescriptor[]> | CheckpointSigningKeyDescriptor[];
   now?: () => Date;
   keyId?: string;
+  /** Optional persistent PEM Ed25519 keypair (for split-container / staging witness). */
+  keyPair?: { publicKeyPem: string; privateKeyPem: string };
+  /** Optional external hardware/KMS Ed25519 signer (for production AWS Witness). */
+  rawSigner?: WitnessRawSigner;
 }
 
 /**
@@ -181,7 +275,8 @@ export class DurableCheckpointWitness implements CheckpointWitness {
   private readonly now: () => Date;
   private readonly keyId: string;
   private readonly publicKeyPem: string;
-  private readonly privateKeyPem: string;
+  private readonly privateKeyPem: string | null;
+  private readonly rawSigner?: WitnessRawSigner;
   private readonly createdAt: string;
 
   /** Programmable outage switch for D2.6 failure injection (failure #7). */
@@ -194,14 +289,25 @@ export class DurableCheckpointWitness implements CheckpointWitness {
     this.stateStore = opts.stateStore;
     this.trustedLogKeys = opts.trustedLogKeys;
     this.now = opts.now ?? (() => new Date());
-    this.keyId = opts.keyId ?? `${opts.witnessId}-ed25519-k1`;
     this.createdAt = this.now().toISOString();
-    const kp = generateKeyPairSync("ed25519", {
-      publicKeyEncoding: { type: "spki", format: "pem" },
-      privateKeyEncoding: { type: "pkcs8", format: "pem" },
-    });
-    this.publicKeyPem = kp.publicKey;
-    this.privateKeyPem = kp.privateKey;
+    if (opts.rawSigner) {
+      this.keyId = opts.rawSigner.keyId;
+      this.publicKeyPem = opts.rawSigner.publicKeyPem;
+      this.privateKeyPem = null;
+      this.rawSigner = opts.rawSigner;
+    } else if (opts.keyPair) {
+      this.keyId = opts.keyId ?? `${opts.witnessId}-ed25519-k1`;
+      this.publicKeyPem = opts.keyPair.publicKeyPem;
+      this.privateKeyPem = opts.keyPair.privateKeyPem;
+    } else {
+      this.keyId = opts.keyId ?? `${opts.witnessId}-ed25519-k1`;
+      const kp = generateKeyPairSync("ed25519", {
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      this.publicKeyPem = kp.publicKey;
+      this.privateKeyPem = kp.privateKey;
+    }
   }
 
   private async verifySubmittedSth(sth: SignedTreeHeadV1): Promise<void> {
@@ -307,7 +413,9 @@ export class DurableCheckpointWitness implements CheckpointWitness {
       signatureAlgorithm: CHECKPOINT_SIGNATURE_ALGORITHM,
     };
     const msgBytes = encodeWitnessReceiptSigningBytes(unsignedReceipt);
-    const signature = cryptoSign(null, msgBytes, this.privateKeyPem).toString("base64");
+    const signature = this.rawSigner
+      ? await this.rawSigner.signRaw(msgBytes)
+      : cryptoSign(null, msgBytes, this.privateKeyPem!).toString("base64");
     const receipt: WitnessReceiptV1 = { ...unsignedReceipt, signature };
 
     await this.stateStore.saveObservedHead({

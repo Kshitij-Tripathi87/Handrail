@@ -1,0 +1,69 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
+
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/checkpoint-service/package.json ./apps/checkpoint-service/
+COPY apps/control-plane-api/package.json ./apps/control-plane-api/
+COPY apps/edge-gateway/package.json ./apps/edge-gateway/
+COPY apps/web/package.json ./apps/web/
+COPY apps/workers/package.json ./apps/workers/
+COPY examples/demo-agent/package.json ./examples/demo-agent/
+COPY packages/action-contracts/package.json ./packages/action-contracts/
+COPY packages/billing/package.json ./packages/billing/
+COPY packages/billing-contracts/package.json ./packages/billing-contracts/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/db-adapters/package.json ./packages/db-adapters/
+COPY packages/edge-gateway/package.json ./packages/edge-gateway/
+COPY packages/evidence/package.json ./packages/evidence/
+COPY packages/mcp-server/package.json ./packages/mcp-server/
+COPY packages/notifications/package.json ./packages/notifications/
+COPY packages/observability/package.json ./packages/observability/
+COPY packages/policy/package.json ./packages/policy/
+COPY packages/proposal-domain/package.json ./packages/proposal-domain/
+COPY packages/sdk/package.json ./packages/sdk/
+COPY packages/verify/package.json ./packages/verify/
+COPY tests/package.json ./tests/
+
+RUN pnpm install --frozen-lockfile
+
+COPY tsconfig.json ./
+COPY packages/contracts ./packages/contracts
+COPY packages/action-contracts ./packages/action-contracts
+COPY packages/billing-contracts ./packages/billing-contracts
+COPY packages/billing ./packages/billing
+COPY packages/notifications ./packages/notifications
+COPY packages/policy ./packages/policy
+COPY packages/evidence ./packages/evidence
+COPY packages/observability ./packages/observability
+COPY packages/db-adapters ./packages/db-adapters
+COPY packages/edge-gateway ./packages/edge-gateway
+COPY packages/proposal-domain ./packages/proposal-domain
+COPY apps/workers ./apps/workers
+
+RUN pnpm --filter @handrail/workers... build \
+  && pnpm --filter @handrail/workers --prod --legacy deploy /prod
+
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV WORKER_HEALTH_PORT=3001
+
+RUN apk upgrade --no-cache \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn*
+
+COPY --from=builder --chown=node:node /prod/package.json ./package.json
+COPY --from=builder --chown=node:node /prod/dist ./dist
+COPY --from=builder --chown=node:node /prod/node_modules ./node_modules
+
+USER node
+EXPOSE 3001
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.WORKER_HEALTH_PORT || 3001) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "dist/index.js"]

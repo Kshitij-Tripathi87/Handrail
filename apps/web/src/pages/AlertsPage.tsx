@@ -46,8 +46,12 @@ const RULE_TYPE_LABELS: Record<AlertRuleType, string> = {
   dlq_non_empty: "Dead-letter outbox non-empty",
   reconciliation_required: "Proposal requires reconciliation",
   approval_sla_breach: "Approval SLA breach",
+  approval_expiring: "Pending approval expiring soon",
+  edge_credential_expiring: "Edge credential expiring soon",
   policy_denial_spike: "Policy denial spike",
+  evidence_chain_invalid: "Evidence hash chain invalid / tamper",
   checkpoint_unanchored_backlog: "Unanchored checkpoint backlog",
+  witness_stale_or_fork: "Witness stale, degraded, or fork detected",
   kill_switch_engaged: "Environment kill switch engaged",
 };
 

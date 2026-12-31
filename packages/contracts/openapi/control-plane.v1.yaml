@@ -231,6 +231,54 @@ components:
       properties:
         cancel_at_period_end: { type: boolean, default: true }
         reason: { type: string, minLength: 3, maxLength: 500, default: Customer requested cancellation }
+    AlertRuleType:
+      type: string
+      enum:
+        - edge_offline
+        - dlq_non_empty
+        - reconciliation_required
+        - approval_sla_breach
+        - approval_expiring
+        - edge_credential_expiring
+        - policy_denial_spike
+        - evidence_chain_invalid
+        - checkpoint_unanchored_backlog
+        - witness_stale_or_fork
+        - kill_switch_engaged
+    CreateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [name, rule_type]
+      properties:
+        name: { type: string, minLength: 3, maxLength: 120 }
+        environment_id: { type: [string, "null"], format: uuid }
+        rule_type: { $ref: "#/components/schemas/AlertRuleType" }
+        severity: { type: string, enum: [critical, warning, info], default: warning }
+        threshold: { type: integer, minimum: 1, maximum: 100000, default: 1 }
+        window_minutes: { type: integer, minimum: 1, maximum: 10080, default: 15 }
+        routing_channel: { type: string, minLength: 1, maxLength: 120, default: console_inbox }
+        enabled: { type: boolean, default: true }
+    UpdateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 3, maxLength: 120 }
+        severity: { type: string, enum: [critical, warning, info] }
+        threshold: { type: integer, minimum: 1, maximum: 100000 }
+        window_minutes: { type: integer, minimum: 1, maximum: 10080 }
+        routing_channel: { type: string, minLength: 1, maxLength: 120 }
+        enabled: { type: boolean }
+        expected_updated_at: { type: string, format: date-time, description: Optional optimistic-concurrency guard (returns 409 STATE_CONFLICT on mismatch). }
+    UpdateIncidentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [open, investigating, mitigated, resolved] }
+        severity: { type: string, enum: [sev1_critical, sev2_high, sev3_medium, sev4_low] }
+        owner_user_id: { type: [string, "null"], format: uuid }
+        resolution_summary: { type: [string, "null"], maxLength: 2000 }
+        reason: { type: string, minLength: 3, maxLength: 500, default: Updated incident status }
+        expected_updated_at: { type: string, format: date-time, description: Optional optimistic-concurrency guard (returns 409 STATE_CONFLICT on mismatch). }
 paths:
   /health:
     get:
@@ -1401,9 +1449,15 @@ paths:
           in: path
           required: true
           schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateAlertRuleRequest" }
       responses:
         "200": { description: Alert rule updated and audited }
         "404": { description: Alert rule not found }
+        "409": { description: Optimistic concurrency mismatch (STATE_CONFLICT) }
   /v1/alerts/evaluate:
     post:
       summary: Run deterministic alert rule evaluation against live tenant telemetry and auto-resolve cleared alerts
@@ -1488,8 +1542,15 @@ paths:
           in: path
           required: true
           schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateIncidentRequest" }
       responses:
         "200": { description: Incident updated and audited }
+        "404": { description: Incident not found }
+        "409": { description: Optimistic concurrency mismatch (STATE_CONFLICT) }
   /v1/incidents/{id}/notes:
     post:
       summary: Append an auditable investigation note to an incident timeline

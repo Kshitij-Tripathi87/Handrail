@@ -4493,10 +4493,12 @@ export class ControlPlaneService {
     if (!this.store.updateAlertRuleAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules storage is unavailable");
     }
+    const { expected_updated_at, ...rulePatch } = parsed.data;
     const updated = await this.store.updateAlertRuleAtomic({
       tenantId: human.tenantId,
       ruleId,
-      patch: parsed.data,
+      patch: rulePatch,
+      ...(expected_updated_at ? { expectedUpdatedAt: expected_updated_at } : {}),
       actorId: human.id,
       actorRole: human.role,
       nowIso: this.now().toISOString(),
@@ -4719,6 +4721,7 @@ export class ControlPlaneService {
         owner_user_id: parsed.data.owner_user_id,
         resolution_summary: parsed.data.resolution_summary,
       },
+      ...(parsed.data.expected_updated_at ? { expectedUpdatedAt: parsed.data.expected_updated_at } : {}),
       note: {
         id: randomUUID(),
         tenant_id: human.tenantId,

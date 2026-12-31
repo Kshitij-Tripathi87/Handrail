@@ -17,8 +17,12 @@ export const ALERT_RULE_TYPES = [
   "dlq_non_empty",
   "reconciliation_required",
   "approval_sla_breach",
+  "approval_expiring",
+  "edge_credential_expiring",
   "policy_denial_spike",
+  "evidence_chain_invalid",
   "checkpoint_unanchored_backlog",
+  "witness_stale_or_fork",
   "kill_switch_engaged",
 ] as const;
 export type AlertRuleType = (typeof ALERT_RULE_TYPES)[number];
@@ -60,6 +64,7 @@ export const UpdateAlertRuleRequestSchema = z
     window_minutes: z.number().int().min(1).max(10_080).optional(),
     routing_channel: z.string().trim().min(1).max(120).optional(),
     enabled: z.boolean().optional(),
+    expected_updated_at: z.string().datetime().optional(),
   })
   .strict();
 export type UpdateAlertRuleRequest = z.infer<typeof UpdateAlertRuleRequestSchema>;
@@ -102,6 +107,7 @@ export const UpdateIncidentRequestSchema = z
     owner_user_id: z.string().uuid().nullable().optional(),
     resolution_summary: z.string().trim().max(2000).nullable().optional(),
     reason: z.string().trim().min(3).max(500).default("Updated incident status"),
+    expected_updated_at: z.string().datetime().optional(),
   })
   .strict();
 export type UpdateIncidentRequest = z.infer<typeof UpdateIncidentRequestSchema>;
