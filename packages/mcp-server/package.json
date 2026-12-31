@@ -16,7 +16,7 @@
     "@handrail/action-contracts": "workspace:*",
     "@handrail/contracts": "workspace:*",
     "@handrail/sdk": "workspace:*",
-    "zod": "^3.23.8"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
