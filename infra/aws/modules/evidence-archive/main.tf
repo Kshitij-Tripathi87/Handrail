@@ -50,6 +50,9 @@ resource "aws_s3_bucket_versioning" "access_logs" {
   }
 }
 
+# S3 access log delivery requires SSE-S3. Only this destination is exempt.
+# https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-server-access-logging.html
+# trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "access_logs" {
   bucket = aws_s3_bucket.access_logs.id
   rule {

@@ -10,10 +10,10 @@ variable "sources" {
     error_message = "Supply explicit IPv4 networks /16 or narrower."
   }
 }
-variable "internal" { type = bool }
+variable "evidence" { type = bool }
 variable "cidr" { type = string }
 locals {
-  ports = var.internal ? tomap({ checkpoint = 3002, witness = 3003 }) : tomap({ api = 3000, web = 8080 })
+  ports = var.evidence ? tomap({ checkpoint = 3002, witness = 3003 }) : tomap({ api = 3000, web = 8080 })
 }
 resource "aws_security_group" "lb" {
   vpc_id      = var.vpc_id
@@ -37,7 +37,7 @@ resource "aws_security_group" "lb" {
   }
 }
 resource "aws_lb" "this" {
-  internal                   = var.internal
+  internal                   = true
   load_balancer_type         = "application"
   subnets                    = var.subnets
   security_groups            = [aws_security_group.lb.id]
@@ -51,7 +51,7 @@ resource "aws_lb_target_group" "service" {
   protocol    = "HTTP"
   port        = each.value
   health_check {
-    path    = var.internal ? "/healthz" : (each.key == "web" ? "/index.html" : "/health")
+    path    = var.evidence ? "/healthz" : (each.key == "web" ? "/index.html" : "/health")
     matcher = "200"
   }
 }
@@ -63,7 +63,7 @@ resource "aws_lb_listener" "tls" {
   certificate_arn   = var.certificate
   default_action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.service[var.internal ? "checkpoint" : "web"].arn
+    target_group_arn = aws_lb_target_group.service[var.evidence ? "checkpoint" : "web"].arn
   }
 }
 resource "aws_lb_listener_rule" "service" {
@@ -71,13 +71,13 @@ resource "aws_lb_listener_rule" "service" {
   priority     = 10
   action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.service[var.internal ? "witness" : "api"].arn
+    target_group_arn = aws_lb_target_group.service[var.evidence ? "witness" : "api"].arn
   }
   condition {
-    path_pattern { values = var.internal ? ["/v1/witness/*"] : ["/v1/*", "/auth/*", "/edge/*", "/health"] }
+    path_pattern { values = var.evidence ? ["/v1/witness/*"] : ["/v1/*", "/auth/*", "/edge/*", "/health"] }
   }
   dynamic "condition" {
-    for_each = var.internal ? [1] : []
+    for_each = var.evidence ? [1] : []
     content {
       source_ip { values = [var.cidr] }
     }

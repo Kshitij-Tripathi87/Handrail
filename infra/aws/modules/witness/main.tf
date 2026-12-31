@@ -34,10 +34,11 @@ variable "image_uri" {
   type = string
 }
 
+variable "start_services" { type = bool }
 variable "d5" { type = bool }
 variable "s3_prefix" { type = string }
 variable "target" { type = string }
-variable "checkpoint_service_sg_id" {
+variable "listener_sg_id" {
   type = string
 }
 
@@ -178,12 +179,12 @@ module "witness_ecs" {
   command                    = ["node", "dist/witness-main.js"]
   cpu                        = 256
   memory                     = 512
-  desired_count              = var.d5 ? 1 : 2
+  desired_count              = var.start_services ? (var.d5 ? 1 : 2) : 0
   s3_prefix                  = var.s3_prefix
   target_group_arn           = var.target
   task_role_arn              = aws_iam_role.witness_task.arn
   execution_role_arn         = aws_iam_role.witness_execution.arn
-  ingress_security_group_ids = [var.checkpoint_service_sg_id]
+  ingress_security_group_ids = [var.listener_sg_id]
   log_kms_key_arn            = var.log_kms_key_arn
 
   environment = {

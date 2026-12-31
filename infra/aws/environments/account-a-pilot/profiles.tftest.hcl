@@ -8,7 +8,7 @@ mock_provider "aws" {
 }
 variables {
   account_id  = "111111111111"
-  ingress     = { hostname = "service.example.org", zone_id = "Z123456789", certificate_arn = "arn:aws:acm:ap-south-1:111111111111:certificate/00000000-0000-0000-0000-000000000000" }
+  ingress     = { hostname = "service.example.org", certificate_arn = "arn:aws:acm:ap-south-1:111111111111:certificate/00000000-0000-0000-0000-000000000000" }
   secret_arns = { database_url = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:database_url-abcdef", cookie_secret = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:cookie_secret-abcdef", csrf_secret = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:csrf_secret-abcdef", signing_private_key = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:signing_private_key-abcdef", signing_public_key = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:signing_public_key-abcdef", notification_key_hex = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:notification_key_hex-abcdef", checkpoint_service_token = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:checkpoint_service_token-abcdef", edge_token = "arn:aws:secretsmanager:ap-south-1:111111111111:secret:edge_token-abcdef" }
 
   api_image_uri           = "111111111111.dkr.ecr.ap-south-1.amazonaws.com/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -43,5 +43,17 @@ run "pilot" {
   assert {
     condition     = length(module.api) == 1 && length(module.https) == 1
     error_message = "Pilot runtime missing"
+  }
+}
+
+run "initial_publisher" {
+  command = plan
+  variables {
+    publisher_only = true
+    pilot          = null
+  }
+  assert {
+    condition     = length(module.networking) == 0 && length(module.api) == 0
+    error_message = "Publisher bootstrap must not create the runtime."
   }
 }

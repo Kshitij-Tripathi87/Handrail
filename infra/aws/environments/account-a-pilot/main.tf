@@ -2,7 +2,7 @@
 # Handrail Account A — Pilot Control Plane Environment (Terraform Root)
 # =============================================================================
 # Hosts:
-#   - Private VPC with VPC Flow Logs & AWS Service VPC Endpoints
+#   - Private ALB with VPC Flow Logs & AWS Service VPC Endpoints
 #   - Multi-AZ RDS PostgreSQL 16 (encrypted, IAM auth, forced SSL, zero public IP)
 #   - Hardened ECS Fargate services: control-plane-api, control-plane-workers, web
 #   - CloudWatch SLO dashboard & KMS-encrypted SNS alert topic
@@ -84,10 +84,14 @@ variable "web_image_uri" {
 }
 
 variable "checkpoint_service_url" {
+  validation {
+    condition     = local.bootstrap || can(regex("^https://[a-zA-Z0-9.-]+$", var.checkpoint_service_url))
+    error_message = "Use the private HTTPS origin without a trailing slash."
+  }
   default = null
 
   type        = string
-  description = "PrivateLink HTTPS URL for Account B Checkpoint Service"
+  description = "Private peered HTTPS origin for Account B Checkpoint Service"
 }
 
 variable "account_b_sqs_queue_arn" {
@@ -128,6 +132,10 @@ variable "email_from" {
 }
 
 variable "secret_arns" {
+  validation {
+    condition     = local.bootstrap || try(alltrue([for arn in values(var.secret_arns) : startswith(arn, "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:")]), false)
+    error_message = "Use Secrets Manager ARNs from this account and region."
+  }
   default = null
 
   type = object({
@@ -150,7 +158,7 @@ locals {
 data "aws_caller_identity" "current" {}
 
 module "networking" {
-  count                 = local.d5 ? 0 : 1
+  count                 = local.bootstrap ? 0 : 1
   source                = "../../modules/networking"
   name_prefix           = local.name_prefix
   vpc_cidr              = "10.40.0.0/16"
@@ -159,7 +167,7 @@ module "networking" {
 }
 
 resource "aws_kms_key" "ecs_logs" {
-  count                   = local.d5 ? 0 : 1
+  count                   = local.bootstrap ? 0 : 1
   description             = "${local.name_prefix} ECS CloudWatch logs KMS key"
   deletion_window_in_days = 30
   enable_key_rotation     = true
@@ -186,7 +194,7 @@ resource "aws_kms_key" "ecs_logs" {
 }
 
 resource "aws_ecs_cluster" "this" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = "${local.name_prefix}-cluster"
   setting {
     name  = "containerInsights"
@@ -195,7 +203,7 @@ resource "aws_ecs_cluster" "this" {
 }
 
 resource "aws_iam_role" "ecs_execution" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = "${local.name_prefix}-ecs-exec-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -208,13 +216,13 @@ resource "aws_iam_role" "ecs_execution" {
 }
 
 resource "aws_iam_role_policy_attachment" "ecs_exec_managed" {
-  count      = local.d5 ? 0 : 1
+  count      = local.bootstrap ? 0 : 1
   role       = aws_iam_role.ecs_execution[0].name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
 resource "aws_iam_role_policy" "ecs_exec_secrets" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = "${local.name_prefix}-ecs-exec-secrets"
   role  = aws_iam_role.ecs_execution[0].id
   policy = jsonencode({
@@ -228,7 +236,7 @@ resource "aws_iam_role_policy" "ecs_exec_secrets" {
 }
 
 resource "aws_iam_role" "api_task" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = "${local.name_prefix}-api-task-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -254,7 +262,7 @@ resource "aws_iam_role" "workers_task" {
 
 # Account A Workers may ONLY send opaque leaf commitments to Account B's SQS FIFO queue.
 resource "aws_iam_role_policy" "workers_send_checkpoint" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = "${local.name_prefix}-workers-send-checkpoint"
   role  = aws_iam_role.workers_task.id
   policy = jsonencode({
@@ -273,7 +281,7 @@ resource "aws_iam_role_policy" "workers_send_checkpoint" {
 }
 
 module "api" {
-  count                      = local.d5 ? 0 : 1
+  count                      = local.bootstrap ? 0 : 1
   source                     = "../../modules/ecs-service"
   name_prefix                = local.name_prefix
   s3_prefix                  = module.networking[0].s3_prefix
@@ -289,7 +297,7 @@ module "api" {
   container_port             = 3000
   cpu                        = 512
   memory                     = 1024
-  desired_count              = 2
+  desired_count              = var.start_services ? 2 : 0
   task_role_arn              = aws_iam_role.api_task[0].arn
   execution_role_arn         = aws_iam_role.ecs_execution[0].arn
   log_kms_key_arn            = aws_kms_key.ecs_logs[0].arn
@@ -324,7 +332,7 @@ module "api" {
 }
 
 module "workers" {
-  count              = local.d5 ? 0 : 1
+  count              = local.bootstrap ? 0 : 1
   source             = "../../modules/ecs-service"
   name_prefix        = local.name_prefix
   s3_prefix          = module.networking[0].s3_prefix
@@ -338,7 +346,7 @@ module "workers" {
   container_port     = 3001
   cpu                = 512
   memory             = 1024
-  desired_count      = 2
+  desired_count      = var.start_services ? 2 : 0
   task_role_arn      = aws_iam_role.workers_task.arn
   execution_role_arn = aws_iam_role.ecs_execution[0].arn
   log_kms_key_arn    = aws_kms_key.ecs_logs[0].arn
@@ -356,7 +364,7 @@ module "workers" {
 }
 
 module "web" {
-  count                      = local.d5 ? 0 : 1
+  count                      = local.bootstrap ? 0 : 1
   source                     = "../../modules/ecs-service"
   name_prefix                = local.name_prefix
   s3_prefix                  = module.networking[0].s3_prefix
@@ -371,14 +379,14 @@ module "web" {
   container_port             = 8080
   cpu                        = 256
   memory                     = 512
-  desired_count              = 2
+  desired_count              = var.start_services ? 2 : 0
   task_role_arn              = aws_iam_role.api_task[0].arn
   execution_role_arn         = aws_iam_role.ecs_execution[0].arn
   log_kms_key_arn            = aws_kms_key.ecs_logs[0].arn
 }
 
 module "control_plane_db" {
-  count                      = local.d5 ? 0 : 1
+  count                      = local.bootstrap ? 0 : 1
   source                     = "../../modules/rds-postgres"
   name_prefix                = "${local.name_prefix}-cp"
   vpc_id                     = module.networking[0].vpc_id
@@ -391,7 +399,7 @@ module "control_plane_db" {
 }
 
 module "observability" {
-  count                   = local.d5 ? 0 : 1
+  count                   = local.bootstrap ? 0 : 1
   source                  = "../../modules/observability"
   name_prefix             = local.name_prefix
   rds_instance_identifier = "${local.name_prefix}-cp-pg16"
@@ -399,11 +407,11 @@ module "observability" {
 }
 
 output "vpc_id" {
-  value = local.d5 ? null : module.networking[0].vpc_id
+  value = local.bootstrap ? null : module.networking[0].vpc_id
 }
 
 output "ecs_cluster_arn" {
-  value = local.d5 ? null : aws_ecs_cluster.this[0].arn
+  value = local.bootstrap ? null : aws_ecs_cluster.this[0].arn
 }
 
 output "workers_publisher_role_arn" {
@@ -412,11 +420,11 @@ output "workers_publisher_role_arn" {
 }
 
 output "rds_endpoint" {
-  value = local.d5 ? null : module.control_plane_db[0].endpoint
+  value = local.bootstrap ? null : module.control_plane_db[0].endpoint
 }
 
 output "ops_alerts_sns_topic_arn" {
-  value = local.d5 ? null : module.observability[0].sns_topic_arn
+  value = local.bootstrap ? null : module.observability[0].sns_topic_arn
 }
 
 variable "profile" {
@@ -434,11 +442,16 @@ variable "account_id" {
     error_message = "Expected AWS account ID."
   }
 }
-locals { d5 = var.profile == "d5" }
+variable "publisher_only" {
+  type        = bool
+  default     = false
+  description = "Initial publisher IAM bootstrap before B creates the queue. Do not re-enable on running pilot state."
+}
+locals { bootstrap = var.profile == "d5" || var.publisher_only }
 variable "ingress" {
   default = null
 
-  type = object({ certificate_arn = string, hostname = string, zone_id = string })
+  type = object({ certificate_arn = string, hostname = string })
 }
 
 variable "observer" {
@@ -453,58 +466,58 @@ variable "pilot" {
     evidence_account = string, evidence_vpc = string, evidence_dns = string, evidence_zone = string
   })
   validation {
-    condition     = var.profile == "d5" ? true : try(var.pilot.evidence_account != var.account_id && length(var.pilot.external_https_cidrs) > 0 && alltrue([for c in var.pilot.external_https_cidrs : tonumber(split("/", c)[1]) >= 16]), false)
+    condition     = local.bootstrap ? true : try(var.pilot.evidence_account != var.account_id && length(var.pilot.external_https_cidrs) > 0 && alltrue([for c in var.pilot.external_https_cidrs : tonumber(split("/", c)[1]) >= 16]), false)
     error_message = "Use a different evidence account and explicit HTTPS destinations."
   }
 }
 module "https" {
-  count       = local.d5 ? 0 : 1
+  count       = local.bootstrap ? 0 : 1
   source      = "../../modules/https"
-  internal    = false
+  evidence    = false
   vpc_id      = module.networking[0].vpc_id
   cidr        = module.networking[0].vpc_cidr
-  subnets     = module.networking[0].public_subnet_ids
+  subnets     = module.networking[0].private_app_subnet_ids
   certificate = var.ingress.certificate_arn
   hostname    = var.ingress.hostname
-  zone        = var.ingress.zone_id
+  zone        = aws_route53_zone.console[0].zone_id
   sources     = var.pilot.client_cidrs
 }
 resource "aws_eip" "nat" {
-  count  = local.d5 ? 0 : 1
+  count  = local.bootstrap ? 0 : 1
   domain = "vpc"
 }
 resource "aws_nat_gateway" "outbound" {
-  count         = local.d5 ? 0 : 1
+  count         = local.bootstrap ? 0 : 1
   allocation_id = aws_eip.nat[0].id
   subnet_id     = module.networking[0].public_subnet_ids[0]
 }
 resource "aws_route" "approved_https" {
-  count                  = local.d5 ? 0 : 1
+  count                  = local.bootstrap ? 0 : 1
   route_table_id         = module.networking[0].private_route_table
   destination_cidr_block = "0.0.0.0/0"
   nat_gateway_id         = aws_nat_gateway.outbound[0].id
 }
 resource "aws_vpc_peering_connection" "evidence" {
-  count         = local.d5 ? 0 : 1
+  count         = local.bootstrap ? 0 : 1
   vpc_id        = module.networking[0].vpc_id
   peer_owner_id = var.pilot.evidence_account
   peer_vpc_id   = var.pilot.evidence_vpc
   auto_accept   = false
 }
 resource "aws_route" "evidence" {
-  count                     = local.d5 ? 0 : 1
+  count                     = local.bootstrap ? 0 : 1
   route_table_id            = module.networking[0].private_route_table
   destination_cidr_block    = "10.50.0.0/16"
   vpc_peering_connection_id = aws_vpc_peering_connection.evidence[0].id
 }
 output "peering_request" { value = one(aws_vpc_peering_connection.evidence[*].id) }
 resource "aws_route53_zone" "checkpoint" {
-  count = local.d5 ? 0 : 1
+  count = local.bootstrap ? 0 : 1
   name  = trimprefix(var.checkpoint_service_url, "https://")
   vpc { vpc_id = module.networking[0].vpc_id }
 }
 resource "aws_route53_record" "checkpoint" {
-  count   = local.d5 ? 0 : 1
+  count   = local.bootstrap ? 0 : 1
   zone_id = aws_route53_zone.checkpoint[0].zone_id
   name    = aws_route53_zone.checkpoint[0].name
   type    = "A"
@@ -517,8 +530,20 @@ resource "aws_route53_record" "checkpoint" {
 resource "terraform_data" "inputs" {
   lifecycle {
     precondition {
-      condition     = local.d5 || alltrue([var.api_image_uri != null, var.workers_image_uri != null, var.web_image_uri != null, var.checkpoint_service_url != null, var.account_b_sqs_queue_arn != null, var.oidc_issuer != null, var.oidc_client_id != null, var.oidc_redirect_uri != null, var.email_relay_url != null, var.email_from != null, var.secret_arns != null, var.ingress != null, var.observer != null, var.pilot != null])
+      condition     = local.bootstrap || alltrue([var.api_image_uri != null, var.workers_image_uri != null, var.web_image_uri != null, var.checkpoint_service_url != null, var.account_b_sqs_queue_arn != null, var.oidc_issuer != null, var.oidc_client_id != null, var.oidc_redirect_uri != null, var.email_relay_url != null, var.email_from != null, var.secret_arns != null, var.ingress != null, var.observer != null, var.pilot != null])
       error_message = "Pilot requires all runtime inputs."
     }
   }
+}
+resource "aws_route53_zone" "console" {
+  count = local.bootstrap ? 0 : 1
+  name  = var.ingress.hostname
+  vpc { vpc_id = module.networking[0].vpc_id }
+}
+output "api_sg" { value = one(module.api[*].security_group_id) }
+output "private_subnets" { value = local.bootstrap ? null : module.networking[0].private_app_subnet_ids }
+variable "start_services" {
+  type        = bool
+  default     = true
+  description = "Keep tasks stopped until the CP database and peering are ready."
 }

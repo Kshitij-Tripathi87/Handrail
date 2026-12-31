@@ -8,7 +8,7 @@ mock_provider "aws" {
 }
 variables {
   account_id  = "222222222222"
-  ingress     = { hostname = "service.example.org", zone_id = "Z123456789", certificate_arn = "arn:aws:acm:ap-south-1:222222222222:certificate/00000000-0000-0000-0000-000000000000" }
+  ingress     = { hostname = "service.example.org", certificate_arn = "arn:aws:acm:ap-south-1:222222222222:certificate/00000000-0000-0000-0000-000000000000" }
   secret_arns = { checkpoint_database_url = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:checkpoint_database_url-abcdef", checkpoint_auth_token = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:checkpoint_auth_token-abcdef", witness_database_url = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:witness_database_url-abcdef", witness_auth_token = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:witness_auth_token-abcdef", witness_trusted_log_keys = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:witness_trusted_log_keys-abcdef" }
 
   checkpoint_service_image_uri = "222222222222.dkr.ecr.ap-south-1.amazonaws.com/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -44,4 +44,18 @@ run "reject_false_independence" {
   command = plan
   variables { witness_trust_domain = "independent_external" }
   expect_failures = [var.witness_trust_domain]
+}
+
+run "reject_short_retention" {
+  command = plan
+  variables { retention_days = 89 }
+  expect_failures = [var.retention_days]
+}
+run "foundation" {
+  command = plan
+  variables { start_services = false }
+  assert {
+    condition     = module.checkpoint_ecs.replicas == 0 && module.witness.replicas == 0
+    error_message = "Do not start services before database bootstrap."
+  }
 }

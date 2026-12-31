@@ -35,15 +35,19 @@ resource "aws_route" "pilot" {
   destination_cidr_block    = "10.40.0.0/16"
   vpc_peering_connection_id = aws_vpc_peering_connection_accepter.pilot[0].id
 }
+resource "aws_route53_zone" "private" {
+  name = var.ingress.hostname
+  vpc { vpc_id = module.networking.vpc_id }
+}
 module "https" {
   source      = "../../modules/https"
-  internal    = true
+  evidence    = true
   vpc_id      = module.networking.vpc_id
   cidr        = module.networking.vpc_cidr
   subnets     = module.networking.private_app_subnet_ids
   certificate = var.ingress.certificate_arn
   hostname    = var.ingress.hostname
-  zone        = var.ingress.zone_id
+  zone        = aws_route53_zone.private.zone_id
   sources     = local.d5 ? [module.networking.vpc_cidr] : [module.networking.vpc_cidr, "10.40.0.0/16"]
 }
 resource "aws_iam_role" "qualifier" {
@@ -108,6 +112,7 @@ resource "aws_iam_role_policy" "qualifier" {
       { Effect = "Allow", Action = ["s3:ListBucket"], Resource = local.audit, Condition = { StringLike = { "s3:prefix" = "${local.audit_prefix}*" } } },
       { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${local.audit}/${local.audit_prefix}*" },
       { Effect = "Allow", Action = ["kms:Decrypt", "kms:GenerateDataKey"], Resource = module.evidence_kms.archive_sse_key_arn, Condition = { StringEquals = { "kms:ViaService" = "s3.${var.aws_region}.amazonaws.com" } } },
+      { Effect = "Allow", Action = ["kms:GetPublicKey"], Resource = module.witness.witness_kms_key_arn },
       { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = var.secret_arns.witness_auth_token }
     ]
   })

@@ -70,6 +70,10 @@ variable "archive_bucket_name" {
 }
 
 variable "retention_days" {
+  validation {
+    condition     = var.retention_days >= 90 && floor(var.retention_days) == var.retention_days
+    error_message = "Evidence retention requires at least 90 whole days."
+  }
   type    = number
   default = 90
 }
@@ -84,6 +88,10 @@ variable "account_a_publisher_role_arn" {
 }
 
 variable "security_admin_role_arn" {
+  validation {
+    condition     = startswith(var.security_admin_role_arn, "arn:aws:iam::${var.account_id}:role/")
+    error_message = "Security administrator must be in Account B."
+  }
   type        = string
   description = "Account B Security Administrator IAM role ARN (distinct from Account A admins)"
 }
@@ -103,6 +111,10 @@ variable "witness_trust_domain" {
 }
 
 variable "secret_arns" {
+  validation {
+    condition     = try(alltrue([for arn in values(var.secret_arns) : startswith(arn, "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:")]), false)
+    error_message = "Use Secrets Manager ARNs from this account and region."
+  }
   type = object({
     checkpoint_database_url  = string
     checkpoint_auth_token    = string
@@ -245,7 +257,7 @@ module "checkpoint_ecs" {
   command                    = ["node", "dist/main.js"]
   cpu                        = 512
   memory                     = 1024
-  desired_count              = local.d5 ? 1 : 2
+  desired_count              = var.start_services ? (local.d5 ? 1 : 2) : 0
   s3_prefix                  = module.networking.s3_prefix
   ingress_security_group_ids = [module.https.sg]
   target_group_arn           = module.https.targets["checkpoint"]
@@ -289,6 +301,7 @@ module "checkpoint_db" {
 }
 
 module "witness" {
+  start_services                      = var.start_services
   source                              = "../../modules/witness"
   name_prefix                         = local.name_prefix
   cluster_arn                         = aws_ecs_cluster.this.arn
@@ -297,7 +310,7 @@ module "witness" {
   app_subnet_ids                      = module.networking.private_app_subnet_ids
   data_subnet_ids                     = module.networking.private_data_subnet_ids
   image_uri                           = var.checkpoint_service_image_uri
-  checkpoint_service_sg_id            = module.https.sg
+  listener_sg_id                      = module.https.sg
   d5                                  = local.d5
   target                              = module.https.targets["witness"]
   s3_prefix                           = module.networking.s3_prefix
@@ -363,5 +376,16 @@ variable "account_id" {
 }
 locals { d5 = var.profile == "d5" }
 variable "ingress" {
-  type = object({ certificate_arn = string, hostname = string, zone_id = string })
+  type = object({ certificate_arn = string, hostname = string })
 }
+
+variable "start_services" {
+  type        = bool
+  default     = true
+  description = "Set false on first deployment until database migrations and public key pins are ready."
+}
+output "witness_id" { value = "${local.name_prefix}-witness-v1" }
+output "checkpoint_db_endpoint" { value = module.checkpoint_db.endpoint }
+output "witness_db_endpoint" { value = module.witness.witness_db_endpoint }
+output "checkpoint_sg" { value = module.checkpoint_ecs.security_group_id }
+output "witness_sg" { value = module.witness.witness_security_group_id }

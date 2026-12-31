@@ -8,7 +8,7 @@
  *   2. S3 Object Lock `COMPLIANCE` version-pinned write + readback checksum/retention verification.
  *   3. S3 Object Lock `DeleteObjectVersion` negative proof (MUST fail with AccessDenied / 403).
  *   4. S3 key-overwrite / version-substitution proof (pinned `VersionId` stays intact).
- *   5. Independent Witness HTTP submission + equivocation fork rejection (`409 WITNESS_FORK_DETECTED`).
+ *   5. Account B Witness HTTP submission + equivocation fork rejection (`409 WITNESS_FORK_DETECTED`).
  *   6. CloudTrail S3 Object data-event configuration verification.
  *
  * Usage:
@@ -18,7 +18,7 @@
  *     HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID=... HANDRAIL_WITNESS_URL=... HANDRAIL_WITNESS_AUTH_TOKEN=... \
  *     node scripts/d5/qualify-aws-evidence.mjs --output=reports/d5-aws-qualification.json
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createPublicKey, createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,6 +34,8 @@ const REQUIRED_ENV = [
   "HANDRAIL_CHECKPOINT_KMS_KEY_ID",
   "HANDRAIL_ARCHIVE_BUCKET",
   "HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID",
+  "HANDRAIL_WITNESS_ID",
+  "WITNESS_KMS_KEY_ID",
   "HANDRAIL_WITNESS_URL",
   "HANDRAIL_WITNESS_AUTH_TOKEN",
 ];
@@ -75,7 +77,7 @@ async function run() {
       { id: "D5-1", name: "KMS Ed25519 RAW sign + offline verify", status: "DRY_RUN_READY" },
       { id: "D5-2", name: "S3 Object Lock COMPLIANCE write + pinned VersionId readback", status: "DRY_RUN_READY" },
       { id: "D5-3", name: "S3 Object Lock COMPLIANCE DeleteObjectVersion denied (403)", status: "DRY_RUN_READY" },
-      { id: "D5-4", name: "Independent Witness HTTP receipt + 409 fork rejection", status: "DRY_RUN_READY" },
+      { id: "D5-4", name: "Account B Witness HTTP receipt + 409 fork rejection", status: "DRY_RUN_READY" },
       { id: "D5-3-CONTROL", name: "S3 DELETE 403 attribution with permitted unlocked synthetic control", status: "DRY_RUN_READY" },
       { id: "D5-5", name: "S3 key overwrite/version substitution negative proof", status: "DRY_RUN_READY" },
       { id: "D5-6", name: "CloudTrail actual S3 object data-event verification", status: "DRY_RUN_READY" },
@@ -102,6 +104,8 @@ async function run() {
   const kmsKeyId = process.env.HANDRAIL_CHECKPOINT_KMS_KEY_ID.trim();
   const bucket = process.env.HANDRAIL_ARCHIVE_BUCKET.trim();
   const sseKmsKeyId = process.env.HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID.trim();
+  const witnessKey = process.env.WITNESS_KMS_KEY_ID.trim();
+  const witnessId = process.env.HANDRAIL_WITNESS_ID.trim();
   const witnessUrl = process.env.HANDRAIL_WITNESS_URL.trim();
   const witnessToken = process.env.HANDRAIL_WITNESS_AUTH_TOKEN.trim();
   const logId = `d5-qual-${randomUUID()}`;
@@ -112,7 +116,8 @@ async function run() {
   const controlBucket = process.env.HANDRAIL_D5_CONTROL_BUCKET.trim();
   if (!/^\d{12}$/.test(accountA) || !/^\d{12}$/.test(account) || account === accountA ||
       !trail.startsWith(`arn:aws:cloudtrail:${region}:${account}:trail/`) ||
-      ![kmsKeyId, sseKmsKeyId].every(id => id.startsWith(`arn:aws:kms:${region}:${account}:key/`)) ||
+      new Set([kmsKeyId, sseKmsKeyId, witnessKey]).size !== 3 ||
+      ![kmsKeyId, sseKmsKeyId, witnessKey].every(id => id.startsWith(`arn:aws:kms:${region}:${account}:key/`)) ||
       controlBucket === bucket || !witnessUrl.startsWith("https://")) throw new Error("Invalid D5 staging configuration");
   const ctx = { region, account, principal, bucket, trail, start: Date.now() };
   const credentials = await ckpt.createDefaultAwsCredentialsProvider()();
@@ -192,15 +197,23 @@ async function run() {
   report.checks.push({ id: "D5-3", status: "PASS", httpStatus: deletion.status,
     name: "Archive version deletion denied (bucket policy also denies deletion)" });
 
-  // 4. Independent Witness submission + equivocation fork rejection (409)
+  // 4. Account B Witness submission + equivocation fork rejection (409)
   const witnessClient = new ckpt.HttpCheckpointWitnessClient({
-    witnessId: process.env.HANDRAIL_WITNESS_ID?.trim() || "handrail-independent-witness-v1",
+    witnessId,
     trustDomain: "account_b_co_located",
     baseUrl: witnessUrl,
     authToken: witnessToken,
   });
   const receipt = await witnessClient.submitTreeHead({ signedTreeHead: sth, consistencyProof: null });
-  if (receipt.trustDomain !== "account_b_co_located" || receipt.isTestDouble || receipt.logId !== logId || receipt.rootHash !== sth.rootHash || receipt.treeSize !== sth.treeSize) throw new Error("Unexpected Account B witness receipt");
+  const pub = await kmsClient.getPublicKey({ KeyId: witnessKey });
+  if (pub.KeyId !== witnessKey || !pub.PublicKey || receipt.keyId !== witnessKey ||
+      receipt.witnessId !== witnessId || receipt.trustDomain !== "account_b_co_located" ||
+      receipt.logId !== logId || receipt.rootHash !== sth.rootHash || receipt.treeSize !== sth.treeSize) {
+    throw new Error("Unexpected Account B witness receipt");
+  }
+  const pem = createPublicKey({ key: Buffer.from(pub.PublicKey), format: "der", type: "spki" })
+    .export({ format: "pem", type: "spki" }).toString();
+  if (!evidence.verifyWitnessReceiptSignature(receipt, pem).ok) throw new Error("Invalid witness signature");
   const forkSth = await signer.signTreeHead({
     protocolVersion: contracts.SIGNED_TREE_HEAD_PROTOCOL_V1,
     logId,
@@ -223,7 +236,7 @@ async function run() {
   }
   report.checks.push({
     id: "D5-4",
-    name: "Independent Witness HTTP receipt + 409 fork rejection",
+    name: "Account B Witness HTTP receipt + 409 fork rejection",
     status: "PASS",
     witnessId: receipt.witnessId,
     trustDomain: receipt.trustDomain,

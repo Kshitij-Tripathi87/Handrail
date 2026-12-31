@@ -25,7 +25,7 @@ variable "availability_zones" {
 variable "create_public_subnets" {
   type        = bool
   default     = false
-  description = "Create public subnets solely for an HTTPS ALB (Account A only; false in Account B)"
+  description = "Create public subnets for the allowlisted outbound NAT gateway (Account A only; false in Account B)"
 }
 
 variable "tags" {

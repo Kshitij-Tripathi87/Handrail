@@ -1,0 +1,20 @@
+profile = "d5"
+environment_name = "d5"
+account_id = "222222222222"
+start_services = false
+account_a_publisher_role_arn = "arn:aws:iam::111111111111:role/handrail-d5-acct-a-workers-task-role"
+security_admin_role_arn = "arn:aws:iam::222222222222:role/EvidenceAdmin"
+qualification_operator = "arn:aws:iam::222222222222:role/QualificationOperator"
+archive_bucket_name = "replace-unique-d5-archive"
+checkpoint_service_image_uri = "222222222222.dkr.ecr.ap-south-1.amazonaws.com/checkpoint@sha256:REPLACE"
+ingress = {
+ hostname = "evidence.example.org"
+ certificate_arn = "arn:aws:acm:ap-south-1:222222222222:certificate/REPLACE"
+}
+secret_arns = {
+ checkpoint_database_url = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:REPLACE1"
+ checkpoint_auth_token = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:REPLACE2"
+ witness_database_url = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:REPLACE3"
+ witness_auth_token = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:REPLACE4"
+ witness_trusted_log_keys = "arn:aws:secretsmanager:ap-south-1:222222222222:secret:REPLACE5"
+}
