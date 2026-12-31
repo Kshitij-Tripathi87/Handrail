@@ -65,20 +65,20 @@ export function ConfirmationDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="dialog-title"
     >
-      <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl border border-slate-200">
-        <h2 id="dialog-title" className="text-lg font-semibold text-slate-900">
+      <div className="w-full max-w-md rounded-xl bg-surface-elevated p-6 shadow-popover border border-border-strong">
+        <h2 id="dialog-title" className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
           {title}
         </h2>
-        <p className="mt-2 text-sm text-slate-600">{description}</p>
+        <p className="mt-2 text-[13px] text-ink-secondary leading-relaxed">{description}</p>
 
         {requireReason && (
           <div className="mt-4">
-            <label htmlFor="dialog-reason" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="dialog-reason" className="block text-[12px] font-medium text-ink-secondary mb-1.5">
               Audit Reason (required)
             </label>
             <input
@@ -88,13 +88,16 @@ export function ConfirmationDialog({
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               placeholder={reasonPlaceholder}
-              className="w-full rounded border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none"
+              className="field-input"
             />
           </div>
         )}
 
         {error && (
-          <div role="alert" className="mt-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          <div
+            role="alert"
+            className="mt-3 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger"
+          >
             {error}
           </div>
         )}
@@ -104,7 +107,7 @@ export function ConfirmationDialog({
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="rounded border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            className="btn-secondary"
           >
             Cancel
           </button>
@@ -113,11 +116,13 @@ export function ConfirmationDialog({
             type="button"
             disabled={busy || (requireReason && reason.trim().length === 0)}
             onClick={() => onConfirm(reason.trim())}
-            className={`rounded px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50 ${
-              danger ? "bg-rose-700 hover:bg-rose-800" : "bg-sky-700 hover:bg-sky-800"
-            }`}
+            className={
+              danger
+                ? "inline-flex h-8 items-center justify-center rounded-lg bg-status-danger px-3 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
+                : "btn-primary"
+            }
           >
-            {busy ? "Submitting..." : confirmLabel}
+            {busy ? "Submitting…" : confirmLabel}
           </button>
         </div>
       </div>

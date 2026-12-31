@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import {
   HandrailError,
@@ -6,10 +7,17 @@ import {
 } from "@handrail/contracts";
 import { renderInvitationEmail } from "@handrail/notifications";
 import { hasAuthenticatedHumanRole, type AuthenticatedHuman } from "@handrail/proposal-domain";
-import type { ControlPlaneRouteContext, HumanSession } from "./context.js";
+import { humanSessionCookieOptions, type ControlPlaneRouteContext, type HumanSession } from "./context.js";
 
 export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
-  const { opts, clockNow, requireHuman, requireFederatedIdentity } = ctx;
+  const {
+    opts,
+    clockNow,
+    requireHuman,
+    requireFederatedIdentity,
+    revokeHumanSession,
+    assertAuthRateLimit,
+  } = ctx;
 
   // ---------------------------------------------------------------------------
   // Hosted Identity Discovery, Organization Provisioning, Lifecycle, Invitations & Roles
@@ -32,6 +40,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const identity = await requireFederatedIdentity(req);
+      assertAuthRateLimit(`org_create:${identity.subject}`, 10, 60_000);
       if (process.env.NODE_ENV === "production") {
         const maxMfaAgeMs = (opts.oidc?.maxMfaAgeSeconds ?? 900) * 1000;
         const nowMs = clockNow();
@@ -48,6 +57,12 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
             "Creating an organization requires enabled organization administration and fresh IdP MFA"
           );
         }
+        if (!identity.verifiedEmail) {
+          throw new HandrailError(
+            "FORBIDDEN",
+            "A verified email address from your identity provider is required to create an organization"
+          );
+        }
       }
       const created = await opts.service.provisionOrganization(
         {
@@ -58,23 +73,25 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         req.body
       );
 
+      const issuedAtMs = clockNow();
+      await revokeHumanSession(req.cpSession, "org_created");
       const updatedSession: HumanSession = {
         ...req.cpSession,
+        sessionId: randomUUID(),
         userId: created.membership.user_id,
         tenantId: created.profile.tenant_id,
         identityId: identity.identityId ?? req.cpSession.identityId,
         issuer: identity.issuer ?? req.cpSession.issuer,
         role: "org_owner",
         roles: ["org_owner"],
+        issuedAtMs,
+        expiresAtMs: issuedAtMs + 30 * 60 * 1000,
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie(
+        "handrail_cp_session",
+        JSON.stringify(updatedSession),
+        humanSessionCookieOptions(req.cpSession.authMethod === "local_dev" ? "strict" : "lax")
+      );
 
       return reply.code(201).send({
         organization: created.profile,
@@ -108,23 +125,24 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
 
       const previousTenantId = req.cpSession.tenantId;
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => membership.roles.includes(r)) ?? "auditor";
+      await revokeHumanSession(req.cpSession, "org_switched");
       const updatedSession: HumanSession = {
         ...req.cpSession,
+        sessionId: randomUUID(),
         userId: membership.user.id,
         tenantId: parsed.data.tenant_id,
         identityId: identity.identityId,
         issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: membership.roles,
+        issuedAtMs: nowMs,
+        expiresAtMs: nowMs + 30 * 60 * 1000,
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie(
+        "handrail_cp_session",
+        JSON.stringify(updatedSession),
+        humanSessionCookieOptions(req.cpSession.authMethod === "local_dev" ? "strict" : "lax")
+      );
 
       const switchedHuman: AuthenticatedHuman = {
         id: membership.user.id,
@@ -149,6 +167,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const identity = await requireFederatedIdentity(req);
+      assertAuthRateLimit(`invite_accept:${identity.subject}`, 15, 60_000);
       if (!identity.identityId) {
         throw new HandrailError("FORBIDDEN", "An authenticated federated identity is required to accept invitations");
       }
@@ -161,25 +180,27 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         req.body
       );
 
-      // Bind the newly accepted organization into the signed session immediately.
+      // Bind the newly accepted organization into a freshly rotated signed session immediately.
+      const nowMs = clockNow();
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => res.membership.roles.includes(r)) ?? "auditor";
+      await revokeHumanSession(req.cpSession, "invitation_accepted");
       const updatedSession: HumanSession = {
         ...req.cpSession,
+        sessionId: randomUUID(),
         userId: res.membership.user_id,
         tenantId: res.membership.tenant_id,
         identityId: identity.identityId,
         issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: res.membership.roles,
+        issuedAtMs: nowMs,
+        expiresAtMs: nowMs + 30 * 60 * 1000,
       };
-      reply.setCookie("handrail_cp_session", JSON.stringify(updatedSession), {
-        path: "/",
-        httpOnly: true,
-        signed: true,
-        sameSite: "lax",
-        maxAge: 30 * 60,
-        secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-      });
+      reply.setCookie(
+        "handrail_cp_session",
+        JSON.stringify(updatedSession),
+        humanSessionCookieOptions(req.cpSession.authMethod === "local_dev" ? "strict" : "lax")
+      );
       return res;
     }
   );

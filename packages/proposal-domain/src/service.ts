@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   AcceptInvitationRequestSchema,
+  AcknowledgeAlertRequestSchema,
+  AddIncidentNoteRequestSchema,
   AgentRunLimitsSchema,
   ApprovalArtifactSchema,
   ApproveProposalRequestSchema,
@@ -8,35 +10,63 @@ import {
   assertValidTransition,
   canonicalizeJson,
   CreateAgentRunRequestSchema,
+  CreateAlertRuleRequestSchema,
   CreateChangeProposalRequestSchema,
   CreateDelegationRequestSchema,
   CreateEnvironmentRequestSchema,
+  CreateIncidentRequestSchema,
+  CreateIntegrationRequestSchema,
   CreateInvitationRequestSchema,
   CreateOrganizationRequestSchema,
+  DisconnectIntegrationRequestSchema,
   EdgeTaskAckRequestSchema,
   EnrollEdgeRequestSchema,
+  getIntegrationManifest,
   HandrailError,
+  hasHumanPermission,
   HumanRbacRole,
+  INTEGRATION_MANIFEST_CATALOG,
   ReconcileProposalRequestSchema,
   RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
+  ResolveAlertRequestSchema,
   RevokeEdgeRequestSchema,
   RevokeInvitationRequestSchema,
   RevokeMemberRoleRequestSchema,
   SetMemberRolesRequestSchema,
+  SilenceAlertRequestSchema,
   SimulatePolicyRequestSchema,
   TransitionOrganizationLifecycleRequestSchema,
   UndoProposalRequestSchema,
+  UpdateAlertRuleRequestSchema,
+  UpdateIncidentRequestSchema,
   UpdateMemberStatusRequestSchema,
   UpdateOrganizationRequestSchema,
   type AgentRunState,
   type AgentRunTrigger,
   type AgentRunUsage,
   type EdgeTaskAssignment,
+  type EvidenceBundleV2,
+  type HumanPermission,
+  type ProposalEvidenceStatusSummary,
   type ProposalState,
   type RbacRole,
   type SignedApprovalArtifact,
+  type TrustedWitnessKeyEntryV1,
 } from "@handrail/contracts";
+import { buildServerEvidenceBundleV2, deriveConsoleEvidenceFiveTruths } from "./evidence-bundle.js";
+import { computeConsoleActivity, computeConsoleAttention, computeConsoleOverview } from "./console-overview.js";
+import {
+  assertNonSecretIntegrationField,
+  evaluateIntegrationHealth,
+  formatIntegrationRecord,
+} from "./integrations.js";
+import {
+  buildAlertsOverview,
+  evaluateTenantAlertRules,
+  formatAlertRule,
+  formatIncident,
+} from "./alerts.js";
 import {
   ActionRegistry,
   DEFAULT_CUSTOMER_SET_SUPPORT_TIER_YAML,
@@ -44,16 +74,18 @@ import {
   verifyEnvelope,
   type SignedPolicyBundle,
 } from "@handrail/action-contracts";
-import { buildEventChain, verifyEventChain } from "@handrail/evidence";
+import { verifyEventChainDetailed } from "@handrail/evidence";
 import { evaluateProposalPolicy, PolicyRuleSetV2Schema, redactDiffRows, type PolicyRuleSetV2 } from "@handrail/policy";
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
-import type {
-  AgentRunRow,
-  ChangeProposalRow,
-  ControlPlaneStore,
-  DelegationChainRow,
-  OutboxEventRow,
-  PolicyVersionRow,
+import {
+  computeEdgeCompletionDigest,
+  type AgentRunRow,
+  type ChangeProposalRow,
+  type ControlPlaneStore,
+  type DelegationChainRow,
+  type EdgeCompletionIdempotencyRow,
+  type OutboxEventRow,
+  type PolicyVersionRow,
 } from "./store.js";
 import {
   generateAgentToken,
@@ -88,6 +120,11 @@ export interface ControlPlaneConfig {
   rateLimitWindowMs?: number;
   maxDelegationDepth?: number;
   onOutboxEnqueued?: (tenantId: string, environmentId: string) => void;
+  /** Optional read-only provider for locally persisted witness public keys (D3; never calls remote AWS on GET). */
+  witnessKeysProvider?: () => Promise<TrustedWitnessKeyEntryV1[]> | TrustedWitnessKeyEntryV1[];
+  /** Optional out-of-band pinned trust store root fingerprint & version metadata. */
+  trustRootFingerprintSha256?: string | null;
+  trustStoreVersion?: number | null;
 }
 
 export interface AuthenticatedAgent {
@@ -117,6 +154,10 @@ export function hasAuthenticatedHumanRole(human: AuthenticatedHuman, ...allowed:
   return allowed.some((role) => human.roles?.includes(role) ?? human.role === role);
 }
 
+export function hasAuthenticatedHumanPermission(human: AuthenticatedHuman, permission: HumanPermission): boolean {
+  return hasHumanPermission(human.roles ?? [human.role], permission);
+}
+
 export class ControlPlaneService {
   private signingKid: string;
   private signingPrivateKeyPem: string;
@@ -136,8 +177,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: this.signingKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "active",
+      not_before: null,
       not_after: null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: this.now().toISOString(),
     });
   }
@@ -154,8 +200,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: previousKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "grace",
+      not_before: null,
       not_after: notAfter,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: now.toISOString(),
     });
     this.signingKid = params.newKid;
@@ -164,8 +215,13 @@ export class ControlPlaneService {
     await this.store.upsertSigningKey({
       kid: this.signingKid,
       public_key_pem: this.signingPublicKeyPem,
+      purpose: "approval",
       status: "active",
+      not_before: null,
       not_after: null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
       created_at: now.toISOString(),
     });
     return { previousKid, activeKid: this.signingKid };
@@ -520,14 +576,31 @@ export class ControlPlaneService {
     ) {
       throw new HandrailError("NOT_FOUND", "Proposal not found");
     }
-    const [snapshot, approval, executions, attempts, compensations, environment] = await Promise.all([
-      this.store.getSnapshot(tenantId, proposalId),
-      this.store.getLatestApproval(tenantId, proposalId),
-      this.store.listExecutionRecords ? this.store.listExecutionRecords(tenantId, proposalId) : Promise.resolve([]),
-      this.store.listExecutionAttempts ? this.store.listExecutionAttempts(tenantId, proposalId) : Promise.resolve([]),
-      this.store.listCompensationRecords ? this.store.listCompensationRecords(tenantId, proposalId) : Promise.resolve([]),
-      this.store.getEnvironmentById(tenantId, proposal.environment_id),
-    ]);
+    const [snapshot, approval, executions, attempts, compensations, environment, events, anchors, outboxRows, maxTreeSize] =
+      await Promise.all([
+        this.store.getSnapshot(tenantId, proposalId),
+        this.store.getLatestApproval(tenantId, proposalId),
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(tenantId, proposalId) : Promise.resolve([]),
+        this.store.getEnvironmentById(tenantId, proposal.environment_id),
+        this.store.getAuditEvents(tenantId, proposalId),
+        this.store.listCheckpointAnchors ? this.store.listCheckpointAnchors(tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCheckpointOutboxForAggregates
+          ? this.store.listCheckpointOutboxForAggregates(tenantId, [proposalId])
+          : Promise.resolve([]),
+        this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(tenantId) : Promise.resolve(null),
+      ]);
+    const derived = deriveConsoleEvidenceFiveTruths({
+      proposal,
+      executions,
+      attempts,
+      compensations,
+      events,
+      anchors,
+      outboxRows,
+      latestKnownTreeSize: maxTreeSize,
+    });
     return {
       proposal,
       snapshot,
@@ -543,6 +616,7 @@ export class ControlPlaneService {
             kill_switch_state: environment.kill_switch_state,
           }
         : null,
+      evidence_assurance: derived.fiveTruths,
     };
   }
 
@@ -569,6 +643,10 @@ export class ControlPlaneService {
     const mapped = rows.map((r) => ({
       organizationId: r.tenant_id,
       actionId: r.aggregate_id,
+      eventId: r.id,
+      actorId: r.actor_id,
+      actorRole: r.actor_role,
+      hashVersion: r.hash_version,
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
@@ -576,10 +654,16 @@ export class ControlPlaneService {
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
+    const verified = verifyEventChainDetailed(mapped);
     return {
       proposal_id: proposalId,
       events: rows,
-      chain_valid: verifyEventChain(mapped),
+      chain_valid: verified.valid ? { valid: true } : { valid: false, brokenAt: verified.brokenAt },
+      protocol_summary: {
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
+      },
       next_cursor: null as number | null,
     };
   }
@@ -605,6 +689,10 @@ export class ControlPlaneService {
     const mapped = full.map((r) => ({
       organizationId: r.tenant_id,
       actionId: r.aggregate_id,
+      eventId: r.id,
+      actorId: r.actor_id,
+      actorRole: r.actor_role,
+      hashVersion: r.hash_version,
       seq: r.sequence,
       eventType: r.event_type,
       payload: r.payload,
@@ -612,11 +700,17 @@ export class ControlPlaneService {
       eventDigest: r.digest,
       createdAt: r.occurred_at,
     }));
+    const verified = verifyEventChainDetailed(mapped);
     const page = await this.store.getAuditEventsPage(tenantId, proposalId, cursor, limit);
     return {
       proposal_id: proposalId,
       events: page.events,
-      chain_valid: verifyEventChain(mapped),
+      chain_valid: verified.valid ? { valid: true } : { valid: false, brokenAt: verified.brokenAt },
+      protocol_summary: {
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
+      },
       next_cursor: page.nextCursor,
     };
   }
@@ -1053,7 +1147,7 @@ export class ControlPlaneService {
       });
     }
 
-    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired keys).
+    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired/wrong-purpose keys).
     const keyRows = await this.store.getSigningKeys(true);
     const signingKey = keyRows.find((k) => k.kid === artifact.kid);
     if (!signingKey) {
@@ -1062,12 +1156,28 @@ export class ControlPlaneService {
         kid: artifact.kid,
       });
     }
+    if (signingKey.purpose && signingKey.purpose !== "approval") {
+      return rejectDispatch("FORBIDDEN", "Approval artifact signing key has wrong purpose", {
+        approval_id: approval.id,
+        kid: artifact.kid,
+        key_purpose: signingKey.purpose,
+      });
+    }
     if (signingKey.status !== "active" && signingKey.status !== "grace") {
       return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not active for dispatch", {
         approval_id: approval.id,
         kid: artifact.kid,
         key_status: signingKey.status,
       });
+    }
+    if (signingKey.not_before) {
+      const notBeforeMs = Date.parse(signingKey.not_before);
+      if (!Number.isFinite(notBeforeMs) || artifactApprovedAtMs < notBeforeMs) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not yet valid (before not_before)", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
     }
     if (signingKey.not_after !== null) {
       const notAfterMs = Date.parse(signingKey.not_after);
@@ -1314,9 +1424,7 @@ export class ControlPlaneService {
   }
 
   async revokeAgent(human: AuthenticatedHuman, agentId: string) {
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke agent tokens");
-    }
+    this.assertHumanPermissionForAction(human, "agents.manage", "revoke agent tokens");
     const nowIso = this.now().toISOString();
     const ok = await this.store.revokeAgent(human.tenantId, agentId, nowIso);
     if (!ok) throw new HandrailError("NOT_FOUND", "Agent not found");
@@ -1701,33 +1809,72 @@ export class ControlPlaneService {
       byAgg.set(ev.aggregate_id, list);
     }
 
+    const protocols = new Set<"v1" | "v2">();
+    const brokenAggregates: string[] = [];
+    let totalLegacyV1 = 0;
+
     const chainSummary = [...byAgg.entries()].map(([aggregateId, evs]) => {
-      const mapped = evs.map((r) => ({
+      const sorted = [...evs].sort((a, b) => a.sequence - b.sequence);
+      const mapped = sorted.map((r) => ({
         organizationId: r.tenant_id,
         actionId: r.aggregate_id,
+        eventId: r.id,
+        actorId: r.actor_id,
+        actorRole: r.actor_role,
+        hashVersion: r.hash_version,
         seq: r.sequence,
         eventType: r.event_type,
         payload: r.payload,
-        prevDigest: r.prev_hash ?? undefined,
+        prevDigest: r.prev_hash,
         eventDigest: r.digest,
         createdAt: r.occurred_at,
       }));
-      const chain = buildEventChain(mapped);
+      const verified = verifyEventChainDetailed(mapped);
+      for (const hv of verified.hashVersions) {
+        protocols.add(hv);
+      }
+      totalLegacyV1 += verified.legacyV1Count;
+      if (!verified.valid) {
+        brokenAggregates.push(aggregateId);
+      }
+      const lastEv = sorted[sorted.length - 1];
       return {
         aggregate_id: aggregateId,
-        count: evs.length,
-        last_seq: chain[chain.length - 1]?.seq ?? 0,
-        last_digest: chain[chain.length - 1]?.eventDigest ?? null,
+        count: sorted.length,
+        last_seq: lastEv?.sequence ?? 0,
+        last_digest: lastEv?.digest ?? null,
+        chain_valid: verified.valid,
+        broken_at: verified.brokenAt ?? null,
+        hash_versions: verified.hashVersions,
+        v2_count: verified.v2Count,
+        legacy_v1_count: verified.legacyV1Count,
       };
     });
 
+    const limitations: string[] = [
+      "Export reflects Control Plane state; independent externally signed checkpoints (ADR-015) are required to detect privileged database rewrites.",
+    ];
+    if (totalLegacyV1 > 0) {
+      limitations.push(
+        `${totalLegacyV1} legacy v1 event(s) in this export do not cryptographically bind tenant_id, aggregate_id, event id, or actor metadata.`
+      );
+    }
+    if (brokenAggregates.length > 0) {
+      limitations.push(
+        `CRITICAL: ${brokenAggregates.length} aggregate chain(s) failed stored-digest verification during export.`
+      );
+    }
+
     if (format === "csv") {
-      const header = "id,aggregate_id,sequence,event_type,actor_id,actor_role,digest,prev_hash,occurred_at";
+      const header =
+        "id,tenant_id,aggregate_id,sequence,hash_version,event_type,actor_id,actor_role,digest,prev_hash,occurred_at";
       const lines = events.map((e) =>
         [
           e.id,
+          e.tenant_id,
           e.aggregate_id,
           e.sequence,
+          e.hash_version,
           e.event_type,
           e.actor_id,
           e.actor_role,
@@ -1738,21 +1885,220 @@ export class ControlPlaneService {
           .map((v) => `"${String(v).replace(/"/g, '""')}"`)
           .join(",")
       );
+      const body = [header, ...lines].join("\n");
       return {
         contentType: "text/csv",
-        body: [header, ...lines].join("\n"),
+        body,
+        events,
         chainSummary,
+        chain_verified: brokenAggregates.length === 0,
+        broken_aggregates: brokenAggregates,
+        protocols: [...protocols],
+        export_sha256: createHash("sha256").update(body, "utf8").digest("hex"),
+        limitations,
       };
     }
 
+    const body = events.map((e) => JSON.stringify(e)).join("\n");
     return {
       contentType: "application/x-ndjson",
-      body: events.map((e) => JSON.stringify(e)).join("\n"),
+      body,
+      events,
       chainSummary,
+      chain_verified: brokenAggregates.length === 0,
+      broken_aggregates: brokenAggregates,
+      protocols: [...protocols],
+      export_sha256: createHash("sha256").update(body, "utf8").digest("hex"),
+      limitations,
+    };
+  }
+
+  async listEvidenceKeyHistory(human: AuthenticatedHuman) {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Evidence key history requires auditor, security_admin, or org_owner");
+    }
+    const rows = await this.store.getSigningKeys(true);
+    return {
+      keys: rows.map((k) => ({
+        kid: k.kid,
+        public_key_pem: k.public_key_pem,
+        purpose: k.purpose ?? "approval",
+        status: k.status,
+        not_before: k.not_before ?? null,
+        not_after: k.not_after,
+        revoked_at: k.revoked_at ?? null,
+        compromised_at: k.compromised_at ?? null,
+        revocation_reason: k.revocation_reason ?? null,
+        created_at: k.created_at,
+      })),
       limitations: [
-        "Export reflects Control Plane state; independent external checkpoint storage is required to detect privileged database rewrites.",
+        "Key history reflects Control Plane database state and is not an independent trust root (ADR-015, D3.4). Auditors must pin an independently signed EvidenceTrustStoreV1 and root fingerprint out-of-band before offline verification.",
       ],
     };
+  }
+
+  /**
+   * Server-side deterministic EvidenceBundleV2 export (ADR-015, D3.1/D3.2).
+   * - Tenant-scoped from authenticated human session; non-disclosing 404 on cross-tenant IDs.
+   * - Standard export requires auditor, security_admin, or org_owner; fails closed (409) if stored chain is corrupt.
+   * - Forensic export (?forensic=true) requires elevated security_admin or org_owner and marks bundle INVALID_FORENSIC_ONLY.
+   * - Uses persisted D1/D2 records only; performs ZERO remote AWS KMS/S3 calls.
+   */
+  async exportProposalEvidenceBundle(
+    human: AuthenticatedHuman,
+    proposalId: string,
+    options: { forensic?: boolean } = {}
+  ): Promise<{ bundle: EvidenceBundleV2; forensic: boolean; chain_verified: boolean }> {
+    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
+      throw new HandrailError("FORBIDDEN", "Evidence bundle export requires auditor, security_admin, or org_owner");
+    }
+    const forensic = Boolean(options.forensic);
+    if (forensic && !hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        "Forensic evidence export requires security_admin or org_owner"
+      );
+    }
+
+    const proposal = await this.store.getProposal(human.tenantId, proposalId);
+    if (!proposal) {
+      throw new HandrailError("NOT_FOUND", "Proposal not found");
+    }
+
+    const [environment, approval, executions, attempts, compensations, events, anchors, outboxRows, signingKeys, maxTreeSize, witnessKeys] =
+      await Promise.all([
+        this.store.getEnvironmentById(human.tenantId, proposal.environment_id),
+        this.store.getLatestApproval(human.tenantId, proposalId),
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.getAuditEvents(human.tenantId, proposalId),
+        this.store.listCheckpointAnchors ? this.store.listCheckpointAnchors(human.tenantId, proposalId) : Promise.resolve([]),
+        this.store.listCheckpointOutboxForAggregates
+          ? this.store.listCheckpointOutboxForAggregates(human.tenantId, [proposalId])
+          : Promise.resolve([]),
+        this.store.getSigningKeys(true),
+        this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(human.tenantId) : Promise.resolve(null),
+        this.config.witnessKeysProvider ? Promise.resolve(this.config.witnessKeysProvider()) : Promise.resolve([]),
+      ]);
+
+    const built = buildServerEvidenceBundleV2({
+      proposal,
+      environment,
+      approval,
+      executions,
+      attempts,
+      compensations,
+      events,
+      anchors,
+      outboxRows,
+      signingKeys,
+      witnessKeys,
+      latestKnownTreeSize: maxTreeSize,
+      trustRootFingerprintSha256: this.config.trustRootFingerprintSha256 ?? null,
+      trustStoreVersion: this.config.trustStoreVersion ?? null,
+      forensic,
+      exportedAtIso: this.now().toISOString(),
+    });
+
+    if (!built.chainVerified && !forensic) {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        `Evidence bundle export blocked: stored audit event chain failed verification at sequence #${
+          built.bundle.event_chain.broken_at_sequence ?? "?"
+        }. Use ?forensic=true as security_admin/org_owner to download an explicitly marked INVALID_FORENSIC_ONLY export.`
+      );
+    }
+
+    return {
+      bundle: built.bundle,
+      forensic: forensic && !built.chainVerified,
+      chain_verified: built.chainVerified,
+    };
+  }
+
+  /**
+   * Bounded batched five-truths evidence assurance status lookup (D4.6).
+   * Avoids N+1 queries and omits non-tenant IDs without disclosing cross-tenant existence.
+   */
+  async getEvidenceStatusBatch(
+    human: AuthenticatedHuman,
+    proposalIds: string[]
+  ): Promise<{ statuses: Record<string, ProposalEvidenceStatusSummary> }> {
+    const uniqueIds = Array.from(new Set(proposalIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0 || uniqueIds.length > 50) {
+      throw new HandrailError("INVALID_REQUEST", "proposal_ids must contain between 1 and 50 identifiers");
+    }
+    for (const id of uniqueIds) {
+      if (id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+        throw new HandrailError("INVALID_REQUEST", `Invalid proposal identifier '${id}'`);
+      }
+    }
+
+    const [allTenantProposals, allTenantEvents, anchors, outboxRows, maxTreeSize] = await Promise.all([
+      this.store.listProposals(human.tenantId),
+      this.store.getAllTenantAuditEvents(human.tenantId),
+      this.store.listCheckpointAnchorsForAggregates
+        ? this.store.listCheckpointAnchorsForAggregates(human.tenantId, uniqueIds)
+        : Promise.resolve([]),
+      this.store.listCheckpointOutboxForAggregates
+        ? this.store.listCheckpointOutboxForAggregates(human.tenantId, uniqueIds)
+        : Promise.resolve([]),
+      this.store.getMaxAnchoredTreeSize ? this.store.getMaxAnchoredTreeSize(human.tenantId) : Promise.resolve(null),
+    ]);
+
+    const wantedSet = new Set(uniqueIds);
+    const matchingProposals = allTenantProposals.filter((p) => wantedSet.has(p.id));
+
+    const eventsByAgg = new Map<string, typeof allTenantEvents>();
+    for (const ev of allTenantEvents) {
+      if (!wantedSet.has(ev.aggregate_id)) continue;
+      const list = eventsByAgg.get(ev.aggregate_id) ?? [];
+      list.push(ev);
+      eventsByAgg.set(ev.aggregate_id, list);
+    }
+
+    const anchorsByAgg = new Map<string, typeof anchors>();
+    for (const a of anchors) {
+      const list = anchorsByAgg.get(a.aggregate_id) ?? [];
+      list.push(a);
+      anchorsByAgg.set(a.aggregate_id, list);
+    }
+
+    const outboxByAgg = new Map<string, typeof outboxRows>();
+    for (const o of outboxRows) {
+      const list = outboxByAgg.get(o.aggregate_id) ?? [];
+      list.push(o);
+      outboxByAgg.set(o.aggregate_id, list);
+    }
+
+    const statuses: Record<string, ProposalEvidenceStatusSummary> = {};
+    for (const proposal of matchingProposals) {
+      const [executions, attempts, compensations] = await Promise.all([
+        this.store.listExecutionRecords ? this.store.listExecutionRecords(human.tenantId, proposal.id) : Promise.resolve([]),
+        this.store.listExecutionAttempts ? this.store.listExecutionAttempts(human.tenantId, proposal.id) : Promise.resolve([]),
+        this.store.listCompensationRecords ? this.store.listCompensationRecords(human.tenantId, proposal.id) : Promise.resolve([]),
+      ]);
+      const derived = deriveConsoleEvidenceFiveTruths({
+        proposal,
+        executions,
+        attempts,
+        compensations,
+        events: eventsByAgg.get(proposal.id) ?? [],
+        anchors: anchorsByAgg.get(proposal.id) ?? [],
+        outboxRows: outboxByAgg.get(proposal.id) ?? [],
+        latestKnownTreeSize: maxTreeSize,
+      });
+      statuses[proposal.id] = {
+        proposal_id: proposal.id,
+        anchor_status: derived.anchorStatus,
+        anchored_through_sequence: derived.anchoredThroughSequence,
+        unanchored_tail_events: derived.unanchoredTailEvents,
+        five_truths: derived.fiveTruths,
+      };
+    }
+
+    return { statuses };
   }
 
   async registerWebhook(human: AuthenticatedHuman, url: string, secret: string) {
@@ -1779,6 +2125,7 @@ export class ControlPlaneService {
     const rows = await this.store.getSigningKeys(false);
     const out: Record<string, string> = {};
     for (const r of rows) {
+      if (r.purpose === "evidence_checkpoint") continue;
       out[r.kid] = r.public_key_pem;
     }
     return out;
@@ -1960,13 +2307,10 @@ export class ControlPlaneService {
     tenantId: string,
     payload: EdgeWorkCompletionPayload,
     edgeContext?: { edgeId: string; environmentId: string; shadowOnly?: boolean }
-  ) {
+  ): Promise<{ proposal_id: string; status?: string; idempotent_replay?: boolean; late_receipt_accepted?: boolean }> {
     const outbox: OutboxEventRow | null = await this.store.getOutboxByLease(tenantId, payload.lease_id);
     if (!outbox) {
       throw new HandrailError("NOT_FOUND", "Unknown lease_id");
-    }
-    if (outbox.delivery_state !== "leased") {
-      throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
     }
     if (outbox.proposal_id !== payload.proposal_id || outbox.task_type !== payload.task_type) {
       throw new HandrailError("FORBIDDEN", "Completion payload does not match leased proposal_id or task_type");
@@ -1980,19 +2324,277 @@ export class ControlPlaneService {
       }
     }
 
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const completionDigest = computeEdgeCompletionDigest({
+      tenantId,
+      environmentId: outbox.environment_id,
+      outboxId: outbox.id,
+      leaseId: payload.lease_id,
+      epoch: payload.epoch,
+      proposalId: payload.proposal_id,
+      taskType: payload.task_type,
+      outcome: payload.outcome,
+      errorCode: payload.error_code ?? null,
+      policyDecision: payload.policy_decision ?? null,
+      rowCount: payload.row_count ?? null,
+      previewDigest: payload.preview_digest ?? null,
+      targetSetDigest: payload.target_set_digest ?? null,
+      receipt: payload.receipt ?? null,
+    });
+
+    // R1: Atomic completion idempotency check BEFORE rejecting completed/dead_letter leases.
+    // Same (tenant, outbox, epoch) + same digest => deterministic idempotent replay (zero duplicate effects/audit).
+    // Same (tenant, outbox, epoch) + different digest => fail closed 409 IDEMPOTENCY_CONFLICT + security audit.
+    const existingIdem = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+    if (existingIdem) {
+      if (existingIdem.completion_digest === completionDigest) {
+        return {
+          ...(existingIdem.response as { proposal_id: string; status?: string }),
+          idempotent_replay: true,
+        };
+      }
+      await this.store.appendAuditEvent?.({
+        id: randomUUID(),
+        tenant_id: tenantId,
+        aggregate_id: payload.proposal_id,
+        event_type: "edge.completion_idempotency_conflict",
+        actor_id: edgeContext?.edgeId ?? "edge_gateway",
+        actor_role: "edge_gateway",
+        payload: {
+          outbox_id: outbox.id,
+          lease_id: payload.lease_id,
+          epoch: payload.epoch,
+          expected_digest: existingIdem.completion_digest,
+          received_digest: completionDigest,
+        },
+        occurred_at: nowIso,
+      });
+      throw new HandrailError(
+        "IDEMPOTENCY_CONFLICT",
+        `Conflicting Edge completion payload for already accepted lease '${payload.lease_id}' epoch ${payload.epoch}`
+      );
+    }
+
     const proposal = await this.store.getProposal(tenantId, payload.proposal_id);
     if (!proposal) throw new HandrailError("NOT_FOUND", "Proposal not found");
 
-    // Epoch + mandatory lease_token fencing: reject missing or mismatched lease_token/epoch
-    // unless a target execution receipt provides post-commit reconciliation evidence on APPLY/RECONCILE/UNDO.
-    const canBypassFenceWithReceipt = payload.task_type !== "PREVIEW" && Boolean(payload.receipt);
-    const tokenMismatch = Boolean(outbox.lease_token && payload.lease_token !== outbox.lease_token);
-    if ((payload.epoch < outbox.epoch || tokenMismatch) && !canBypassFenceWithReceipt) {
-      throw new HandrailError("STATE_CONFLICT", "Stale lease epoch or token rejected by fencing check");
+    // R1: Narrow, strictly validated late receipt-bearing completion acceptance BEFORE rejecting dead_letter rows.
+    let isLateReceiptRecovery = false;
+    if (outbox.delivery_state === "dead_letter") {
+      const eligibleLateReceipt =
+        payload.task_type !== "PREVIEW" &&
+        Boolean(payload.receipt) &&
+        (payload.outcome === "APPLIED" || payload.outcome === "UNDONE");
+      if (!eligibleLateReceipt || !payload.receipt) {
+        throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
+      }
+
+      // 1. Verify exact historical execution_attempts binding (tenant, outbox, lease_id, token, epoch, edge_id)
+      const histAttempt = await this.store.getExecutionAttemptByLease?.(tenantId, payload.lease_id);
+      if (histAttempt) {
+        const edgeMatches = !edgeContext || histAttempt.edge_id === edgeContext.edgeId;
+        const tokenMatches = Boolean(payload.lease_token && payload.lease_token === histAttempt.lease_token);
+        if (
+          histAttempt.proposal_id !== proposal.id ||
+          histAttempt.outbox_id !== outbox.id ||
+          histAttempt.lease_epoch !== payload.epoch ||
+          !tokenMatches ||
+          !edgeMatches
+        ) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "Late receipt completion failed historical execution_attempt binding verification"
+          );
+        }
+      } else if (outbox.lease_token && payload.lease_token !== outbox.lease_token) {
+        throw new HandrailError("STATE_CONFLICT", "Late receipt completion failed lease_token verification");
+      }
+
+      // 2. Verify target receipt binds to exact proposal, operation kind, and request_digest
+      const expectedReceiptKind = payload.outcome === "UNDONE" ? "undo" : "apply";
+      if (
+        payload.receipt.proposalId !== proposal.id ||
+        payload.receipt.requestDigest !== proposal.request_digest ||
+        payload.receipt.kind !== expectedReceiptKind ||
+        !payload.receipt.receiptId ||
+        !payload.receipt.effectDigest
+      ) {
+        await this.store.appendAuditEvent?.({
+          id: randomUUID(),
+          tenant_id: tenantId,
+          aggregate_id: proposal.id,
+          event_type: "edge.late_receipt_binding_rejected",
+          actor_id: edgeContext?.edgeId ?? "edge_gateway",
+          actor_role: "edge_gateway",
+          payload: {
+            outbox_id: outbox.id,
+            lease_id: payload.lease_id,
+            epoch: payload.epoch,
+            receipt_id: payload.receipt.receiptId,
+          },
+          occurred_at: nowIso,
+        });
+        throw new HandrailError(
+          "DIGEST_MISMATCH",
+          "Late target receipt does not match proposal logical operation key or request digest"
+        );
+      }
+
+      // 3. Check proposal state compatibility: converge identically if same receipt already applied;
+      // reject and audit conflicts instead of silently overwriting terminal decisions.
+      if (payload.outcome === "APPLIED") {
+        if (proposal.status === "APPLIED") {
+          const existingExecs = (await this.store.listExecutionRecords?.(tenantId, proposal.id)) ?? [];
+          const matchingExec = existingExecs.find(
+            (e) => e.receipt_id === payload.receipt!.receiptId && e.effect_digest === payload.receipt!.effectDigest
+          );
+          if (matchingExec) {
+            const response = { proposal_id: proposal.id, status: "APPLIED" };
+            await this.store.saveEdgeCompletionIdempotency?.({
+              tenant_id: tenantId,
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              lease_epoch: payload.epoch,
+              proposal_id: proposal.id,
+              task_type: payload.task_type,
+              completion_digest: completionDigest,
+              response,
+              accepted_at: nowIso,
+            });
+            return { ...response, idempotent_replay: true };
+          }
+          await this.store.appendAuditEvent?.({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: "edge.late_receipt_conflict",
+            actor_id: edgeContext?.edgeId ?? "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              receipt_id: payload.receipt.receiptId,
+              current_status: proposal.status,
+            },
+            occurred_at: nowIso,
+          });
+          throw new HandrailError("STATE_CONFLICT", "Conflicting late receipt for already APPLIED proposal");
+        }
+        if (proposal.status !== "APPLYING") {
+          await this.store.appendAuditEvent?.({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type: "edge.late_receipt_conflict",
+            actor_id: edgeContext?.edgeId ?? "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              receipt_id: payload.receipt.receiptId,
+              current_status: proposal.status,
+            },
+            occurred_at: nowIso,
+          });
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Late APPLY receipt cannot overwrite proposal in '${proposal.status}' state; operator reconciliation required`
+          );
+        }
+      } else {
+        // payload.outcome === "UNDONE"
+        if (proposal.status === "UNDONE") {
+          const existingComps = (await this.store.listCompensationRecords?.(tenantId, proposal.id)) ?? [];
+          const matchingComp = existingComps.find((c) => c.undo_digest === payload.receipt!.effectDigest);
+          if (matchingComp) {
+            const response = { proposal_id: proposal.id, status: "UNDONE" };
+            await this.store.saveEdgeCompletionIdempotency?.({
+              tenant_id: tenantId,
+              outbox_id: outbox.id,
+              lease_id: payload.lease_id,
+              lease_epoch: payload.epoch,
+              proposal_id: proposal.id,
+              task_type: payload.task_type,
+              completion_digest: completionDigest,
+              response,
+              accepted_at: nowIso,
+            });
+            return { ...response, idempotent_replay: true };
+          }
+          throw new HandrailError("STATE_CONFLICT", "Conflicting late undo receipt for already UNDONE proposal");
+        }
+        if (proposal.status !== "UNDO_PENDING") {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Late UNDO receipt cannot overwrite proposal in '${proposal.status}' state; operator reconciliation required`
+          );
+        }
+      }
+
+      isLateReceiptRecovery = true;
+    } else if (outbox.delivery_state !== "leased") {
+      throw new HandrailError("STATE_CONFLICT", `Lease '${payload.lease_id}' is not actively leased`);
+    } else {
+      // Active lease fencing: reject missing or mismatched lease_token/epoch
+      const tokenMismatch = Boolean(outbox.lease_token && payload.lease_token !== outbox.lease_token);
+      if (payload.epoch < outbox.epoch || tokenMismatch) {
+        throw new HandrailError("STATE_CONFLICT", "Stale lease epoch or token rejected by fencing check");
+      }
     }
 
-    const now = this.now();
-    const nowIso = now.toISOString();
+    const makeIdem = (response: Record<string, unknown>): EdgeCompletionIdempotencyRow => ({
+      tenant_id: tenantId,
+      outbox_id: outbox.id,
+      lease_id: payload.lease_id,
+      lease_epoch: payload.epoch,
+      proposal_id: proposal.id,
+      task_type: payload.task_type,
+      completion_digest: completionDigest,
+      response,
+      accepted_at: nowIso,
+    });
+
+    const finalizeTransition = async (
+      transitionInput: Parameters<ControlPlaneStore["transitionProposalAtomic"]>[0],
+      response: { proposal_id: string; status?: string }
+    ): Promise<{ proposal_id: string; status?: string; idempotent_replay?: boolean; late_receipt_accepted?: boolean }> => {
+      try {
+        const applied = await this.store.transitionProposalAtomic({
+          ...transitionInput,
+          completionIdempotency: makeIdem(response),
+          ...(isLateReceiptRecovery ? { supersedePendingReconcile: true } : {}),
+        });
+        if (!applied) {
+          const raced = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+          if (raced) {
+            if (raced.completion_digest === completionDigest) {
+              return { ...(raced.response as { proposal_id: string; status?: string }), idempotent_replay: true };
+            }
+            throw new HandrailError(
+              "IDEMPOTENCY_CONFLICT",
+              `Conflicting concurrent completion for lease '${payload.lease_id}' epoch ${payload.epoch}`
+            );
+          }
+          throw new HandrailError("STATE_CONFLICT", "Proposal revision changed concurrently during completion");
+        }
+      } catch (err) {
+        if (err instanceof HandrailError) throw err;
+        // Handle unique constraint race on edge_completion_idempotency
+        const raced = await this.store.getEdgeCompletionIdempotency?.(tenantId, outbox.id, payload.epoch);
+        if (raced) {
+          if (raced.completion_digest === completionDigest) {
+            return { ...(raced.response as { proposal_id: string; status?: string }), idempotent_replay: true };
+          }
+          throw new HandrailError(
+            "IDEMPOTENCY_CONFLICT",
+            `Conflicting concurrent completion for lease '${payload.lease_id}' epoch ${payload.epoch}`
+          );
+        }
+        throw err;
+      }
+      return { ...response, ...(isLateReceiptRecovery ? { late_receipt_accepted: true } : {}) };
+    };
 
     if (payload.task_type === "PREVIEW") {
       if (proposal.status !== "PROPOSED") {
@@ -2001,62 +2603,68 @@ export class ControlPlaneService {
 
       if (payload.outcome === "PREVIEW_DENIED") {
         const isPolicyDeny = payload.error_code === "POLICY_DENY" || payload.error_code === "ACTION_NOT_ALLOWED";
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: isPolicyDeny ? "REJECTED" : "FAILED",
-          ...(isPolicyDeny ? { terminalReason: "policy_denied" as const, decisionSource: "policy" as const } : {}),
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "completed",
-            verificationStatus: "verified",
-            errorCode: payload.error_code ?? null,
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: isPolicyDeny ? "REJECTED" : "FAILED",
+            ...(isPolicyDeny ? { terminalReason: "policy_denied" as const, decisionSource: "policy" as const } : {}),
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "completed",
+              verificationStatus: "verified",
+              errorCode: payload.error_code ?? null,
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: isPolicyDeny ? "proposal.policy_denied" : "proposal.preview_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? null, message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: isPolicyDeny ? "proposal.policy_denied" : "proposal.preview_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? null, message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: isPolicyDeny ? "REJECTED" : "FAILED" }
+        );
       }
 
       if (payload.outcome === "FAILED") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "FAILED",
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "FAILED",
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.preview_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.preview_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "FAILED" }
+        );
       }
 
       // PREVIEW_OK -> evaluate policy rules deterministically
@@ -2112,98 +2720,104 @@ export class ControlPlaneService {
 
       // Shadow proposals (or shadow-only environments) stay in PROPOSED with redacted snapshot recorded
       if (proposal.mode === "shadow" || !env?.write_enabled) {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "PROPOSED",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type:
-              effectiveDecision === "NO_OP"
-                ? "proposal.shadow_no_op_recorded"
-                : "proposal.shadow_preview_recorded",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              preview_digest: payload.preview_digest ?? null,
-              policy_decision: effectiveDecision,
-              no_op: effectiveDecision === "NO_OP",
-              mode: "shadow",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "PROPOSED",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type:
+                effectiveDecision === "NO_OP"
+                  ? "proposal.shadow_no_op_recorded"
+                  : "proposal.shadow_preview_recorded",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                preview_digest: payload.preview_digest ?? null,
+                policy_decision: effectiveDecision,
+                no_op: effectiveDecision === "NO_OP",
+                mode: "shadow",
+              },
+              occurred_at: nowIso,
             },
-            occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "PROPOSED" }
+        );
       }
 
       if (effectiveDecision === "NO_OP") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "REJECTED",
-          terminalReason: "no_op",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.no_op_recorded",
-            actor_id: "system",
-            actor_role: "system",
-            payload: {
-              reason: policyEval.reason,
-              policy_decision: "NO_OP",
-              terminal_reason: "no_op",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "REJECTED",
+            terminalReason: "no_op",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.no_op_recorded",
+              actor_id: "system",
+              actor_role: "system",
+              payload: {
+                reason: policyEval.reason,
+                policy_decision: "NO_OP",
+                terminal_reason: "no_op",
+              },
+              occurred_at: nowIso,
             },
-            occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "REJECTED" }
+        );
       }
 
       if (effectiveDecision === "DENY") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "REJECTED",
-          terminalReason: policyEval.terminalReason ?? "policy_denied",
-          decisionSource: "policy",
-          previewDigest: payload.preview_digest ?? null,
-          targetSetDigest: payload.target_set_digest ?? null,
-          updatedAt: nowIso,
-          snapshot,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: previewAttemptOk,
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.policy_denied",
-            actor_id: "system",
-            actor_role: "system",
-            payload: { reason: policyEval.reason, rule_id: policyEval.ruleId },
-            occurred_at: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "REJECTED",
+            terminalReason: policyEval.terminalReason ?? "policy_denied",
+            decisionSource: "policy",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.policy_denied",
+              actor_id: "system",
+              actor_role: "system",
+              payload: { reason: policyEval.reason, rule_id: policyEval.ruleId },
+              occurred_at: nowIso,
+            },
           },
-        });
-        return { proposal_id: proposal.id };
+          { proposal_id: proposal.id, status: "REJECTED" }
+        );
       }
 
       if (effectiveDecision === "ALLOW") {
@@ -2218,117 +2832,126 @@ export class ControlPlaneService {
           now,
           expiresAt: proposal.expires_at,
         });
-        await this.store.transitionProposalAtomic({
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPROVED",
+            decisionSource: "auto_non_production",
+            previewDigest: payload.preview_digest ?? null,
+            targetSetDigest: payload.target_set_digest ?? null,
+            updatedAt: nowIso,
+            snapshot,
+            approval: {
+              id: autoArtifact.artifact_id,
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              decision: "approved",
+              reviewer_id: POLICY_AUTO_APPROVER_UUID,
+              exact_preview_digest: payload.preview_digest ?? "",
+              policy_version: proposal.policy_version,
+              artifact_json: autoArtifact as unknown as Record<string, unknown>,
+              reason: policyEval.reason,
+              consumed_at: null,
+              expires_at: proposal.expires_at,
+              created_at: nowIso,
+            },
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: previewAttemptOk,
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.auto_approved_non_prod",
+              actor_id: "system",
+              actor_role: "system",
+              payload: { artifact_id: autoArtifact.artifact_id },
+              occurred_at: nowIso,
+            },
+          },
+          { proposal_id: proposal.id, status: "APPROVED" }
+        );
+      }
+
+      // REQUIRE_APPROVAL -> PENDING_REVIEW
+      return finalizeTransition(
+        {
           tenantId,
           proposalId: proposal.id,
           expectedRevision: proposal.revision,
-          nextStatus: "APPROVED",
-          decisionSource: "auto_non_production",
+          nextStatus: "PENDING_REVIEW",
           previewDigest: payload.preview_digest ?? null,
           targetSetDigest: payload.target_set_digest ?? null,
           updatedAt: nowIso,
           snapshot,
-          approval: {
-            id: autoArtifact.artifact_id,
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            decision: "approved",
-            reviewer_id: POLICY_AUTO_APPROVER_UUID,
-            exact_preview_digest: payload.preview_digest ?? "",
-            policy_version: proposal.policy_version,
-            artifact_json: autoArtifact as unknown as Record<string, unknown>,
-            reason: policyEval.reason,
-            consumed_at: null,
-            expires_at: proposal.expires_at,
-            created_at: nowIso,
-          },
           completeLeaseId: payload.lease_id,
           attemptUpdate: previewAttemptOk,
           event: {
             id: randomUUID(),
             tenant_id: tenantId,
             aggregate_id: proposal.id,
-            event_type: "proposal.auto_approved_non_prod",
-            actor_id: "system",
-            actor_role: "system",
-            payload: { artifact_id: autoArtifact.artifact_id },
+            event_type: "proposal.pending_review",
+            actor_id: "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: { preview_digest: payload.preview_digest ?? null, rule_id: policyEval.ruleId },
             occurred_at: nowIso,
           },
-        });
-        return { proposal_id: proposal.id };
-      }
-
-      // REQUIRE_APPROVAL -> PENDING_REVIEW
-      await this.store.transitionProposalAtomic({
-        tenantId,
-        proposalId: proposal.id,
-        expectedRevision: proposal.revision,
-        nextStatus: "PENDING_REVIEW",
-        previewDigest: payload.preview_digest ?? null,
-        targetSetDigest: payload.target_set_digest ?? null,
-        updatedAt: nowIso,
-        snapshot,
-        completeLeaseId: payload.lease_id,
-        attemptUpdate: previewAttemptOk,
-        event: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          aggregate_id: proposal.id,
-          event_type: "proposal.pending_review",
-          actor_id: "edge_gateway",
-          actor_role: "edge_gateway",
-          payload: { preview_digest: payload.preview_digest ?? null, rule_id: policyEval.ruleId },
-          occurred_at: nowIso,
         },
-      });
-      return { proposal_id: proposal.id };
+        { proposal_id: proposal.id, status: "PENDING_REVIEW" }
+      );
     }
 
     if (payload.task_type === "APPLY" || payload.task_type === "RECONCILE") {
       if (payload.task_type === "RECONCILE" && proposal.status === "UNDO_PENDING") {
         const nextStatus = payload.outcome === "UNDONE" && payload.receipt ? "UNDONE" : "FAILED";
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus,
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: nextStatus === "UNDONE" ? "completed" : "failed",
-            verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
-            targetReceiptDigest: payload.receipt?.effectDigest ?? null,
-            errorCode: nextStatus === "UNDONE" ? null : payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
-          },
-          compensation: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            status: nextStatus,
-            changed_columns: [],
-            undo_digest: payload.receipt?.effectDigest ?? null,
-            blocked_reason: nextStatus === "FAILED" ? payload.message ?? "Reconciliation confirmed no undo receipt" : null,
-            actor_id: EDGE_SYSTEM_ACTOR_UUID,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: nextStatus === "UNDONE" ? "proposal.reconciled_undone" : "proposal.reconciled_undo_failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              receipt_id: payload.receipt?.receiptId ?? null,
-              message: payload.message ?? "",
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus,
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: nextStatus === "UNDONE" ? "completed" : "failed",
+              verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
+              targetReceiptDigest: payload.receipt?.effectDigest ?? null,
+              errorCode: nextStatus === "UNDONE" ? null : payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            compensation: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              status: nextStatus,
+              changed_columns: [],
+              undo_digest: payload.receipt?.effectDigest ?? null,
+              blocked_reason: nextStatus === "FAILED" ? payload.message ?? "Reconciliation confirmed no undo receipt" : null,
+              actor_id: EDGE_SYSTEM_ACTOR_UUID,
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: nextStatus === "UNDONE" ? "proposal.reconciled_undone" : "proposal.reconciled_undo_failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                receipt_id: payload.receipt?.receiptId ?? null,
+                late_receipt_recovery: isLateReceiptRecovery,
+                message: payload.message ?? "",
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
-        return { proposal_id: proposal.id, status: nextStatus };
+          { proposal_id: proposal.id, status: nextStatus }
+        );
       }
       if (proposal.status !== "APPLYING") {
         return { proposal_id: proposal.id, status: proposal.status };
@@ -2337,175 +2960,210 @@ export class ControlPlaneService {
         const undoExpiresAt = new Date(
           now.getTime() + (this.config.undoWindowSeconds ?? 86_400) * 1000
         ).toISOString();
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "APPLIED",
-          reconciliationRequired: false,
-          undoExpiresAt,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "completed",
-            verificationStatus: "verified",
-            targetReceiptDigest: payload.receipt.effectDigest,
-            finishedAt: nowIso,
-          },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "APPLIED",
-            receipt_id: payload.receipt.receiptId,
-            affected_row_count: payload.receipt.affectedCount,
-            effect_digest: payload.receipt.effectDigest,
-            error_code: null,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: payload.task_type === "RECONCILE" ? "proposal.reconciled_applied" : "proposal.applied",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              receipt_id: payload.receipt.receiptId,
-              effect_digest: payload.receipt.effectDigest,
-              affected_count: payload.receipt.affectedCount,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPLIED",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            undoExpiresAt,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "completed",
+              verificationStatus: "verified",
+              targetReceiptDigest: payload.receipt.effectDigest,
+              stage: "terminal",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "APPLIED",
+              receipt_id: payload.receipt.receiptId,
+              affected_row_count: payload.receipt.affectedCount,
+              effect_digest: payload.receipt.effectDigest,
+              error_code: null,
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type:
+                payload.task_type === "RECONCILE" || isLateReceiptRecovery
+                  ? "proposal.reconciled_applied"
+                  : "proposal.applied",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                receipt_id: payload.receipt.receiptId,
+                effect_digest: payload.receipt.effectDigest,
+                affected_count: payload.receipt.affectedCount,
+                late_receipt_recovery: isLateReceiptRecovery,
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
+          { proposal_id: proposal.id, status: "APPLIED" }
+        );
       } else if (payload.outcome === "STALE") {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "STALE",
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: "STALE",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "STALE",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: "STALE",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "STALE",
+              receipt_id: null,
+              affected_row_count: 0,
+              effect_digest: null,
+              error_code: "STALE",
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.stale",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { message: payload.message ?? "Row or target set changed since preview" },
+              occurred_at: nowIso,
+            },
           },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "STALE",
-            receipt_id: null,
-            affected_row_count: 0,
-            effect_digest: null,
-            error_code: "STALE",
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.stale",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { message: payload.message ?? "Row or target set changed since preview" },
-            occurred_at: nowIso,
-          },
-        });
+          { proposal_id: proposal.id, status: "STALE" }
+        );
       } else if (payload.outcome === "RECONCILIATION_REQUIRED") {
         const nextAttempts = proposal.reconciliation_attempts + 1;
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "APPLYING",
-          reconciliationRequired: true,
-          reconciliationAttempts: nextAttempts,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "reconciliation_required",
-            verificationStatus: "reconciliation_required",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
-          },
-          outboxTask: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            environment_id: proposal.environment_id,
-            proposal_id: proposal.id,
-            task_type: "RECONCILE",
-            next_attempt_at: nowIso,
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.reconciliation_required",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: {
-              attempt: nextAttempts,
-              error_code: payload.error_code ?? "INTERNAL_ERROR",
-              message: payload.message ?? "Ambiguous post-commit outcome requires target receipt reconciliation",
+        const maxReconcileAttempts = 5;
+        const exceededMax = nextAttempts > maxReconcileAttempts;
+        const result = await finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "APPLYING",
+            reconciliationRequired: true,
+            reconciliationAttempts: exceededMax ? proposal.reconciliation_attempts : nextAttempts,
+            operatorInterventionRequired: exceededMax,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "reconciliation_required",
+              verificationStatus: "reconciliation_required",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: exceededMax ? "operator_required" : "reconciliation_required",
+              finishedAt: nowIso,
             },
-            occurred_at: nowIso,
+            ...(exceededMax
+              ? {}
+              : {
+                  outboxTask: {
+                    id: randomUUID(),
+                    tenant_id: tenantId,
+                    environment_id: proposal.environment_id,
+                    proposal_id: proposal.id,
+                    task_type: "RECONCILE" as const,
+                    next_attempt_at: nowIso,
+                    created_at: nowIso,
+                  },
+                }),
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: exceededMax
+                ? "proposal.operator_intervention_required"
+                : "proposal.reconciliation_required",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: {
+                attempt: nextAttempts,
+                max_reconciliation_attempts: maxReconcileAttempts,
+                error_code: payload.error_code ?? "INTERNAL_ERROR",
+                message: payload.message ?? "Ambiguous post-commit outcome requires target receipt reconciliation",
+              },
+              occurred_at: nowIso,
+            },
           },
-        });
-        this.emitOutboxWakeup(tenantId, proposal.environment_id);
+          { proposal_id: proposal.id, status: "APPLYING" }
+        );
+        if (!exceededMax && !result.idempotent_replay) {
+          this.emitOutboxWakeup(tenantId, proposal.environment_id);
+        }
+        return result;
       } else {
-        await this.store.transitionProposalAtomic({
-          tenantId,
-          proposalId: proposal.id,
-          expectedRevision: proposal.revision,
-          nextStatus: "FAILED",
-          reconciliationRequired: false,
-          updatedAt: nowIso,
-          completeLeaseId: payload.lease_id,
-          attemptUpdate: {
-            leaseId: payload.lease_id,
-            status: "failed",
-            verificationStatus: "failed",
-            errorCode: payload.error_code ?? "INTERNAL_ERROR",
-            finishedAt: nowIso,
+        return finalizeTransition(
+          {
+            tenantId,
+            proposalId: proposal.id,
+            expectedRevision: proposal.revision,
+            nextStatus: "FAILED",
+            reconciliationRequired: false,
+            operatorInterventionRequired: false,
+            updatedAt: nowIso,
+            completeLeaseId: payload.lease_id,
+            attemptUpdate: {
+              leaseId: payload.lease_id,
+              status: "failed",
+              verificationStatus: "failed",
+              errorCode: payload.error_code ?? "INTERNAL_ERROR",
+              stage: "terminal",
+              finishedAt: nowIso,
+            },
+            execution: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              proposal_id: proposal.id,
+              lease_id: payload.lease_id,
+              epoch: payload.epoch,
+              status: "FAILED",
+              receipt_id: null,
+              affected_row_count: 0,
+              effect_digest: null,
+              error_code: payload.error_code ?? "INTERNAL_ERROR",
+              created_at: nowIso,
+            },
+            event: {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: proposal.id,
+              event_type: "proposal.failed",
+              actor_id: "edge_gateway",
+              actor_role: "edge_gateway",
+              payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
+              occurred_at: nowIso,
+            },
           },
-          execution: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            proposal_id: proposal.id,
-            lease_id: payload.lease_id,
-            epoch: payload.epoch,
-            status: "FAILED",
-            receipt_id: null,
-            affected_row_count: 0,
-            effect_digest: null,
-            error_code: payload.error_code ?? "INTERNAL_ERROR",
-            created_at: nowIso,
-          },
-          event: {
-            id: randomUUID(),
-            tenant_id: tenantId,
-            aggregate_id: proposal.id,
-            event_type: "proposal.failed",
-            actor_id: "edge_gateway",
-            actor_role: "edge_gateway",
-            payload: { error_code: payload.error_code ?? "INTERNAL_ERROR", message: payload.message ?? "" },
-            occurred_at: nowIso,
-          },
-        });
+          { proposal_id: proposal.id, status: "FAILED" }
+        );
       }
-      return { proposal_id: proposal.id };
     }
 
     if (payload.task_type === "UNDO") {
@@ -2519,48 +3177,60 @@ export class ControlPlaneService {
           ? "UNDO_BLOCKED"
           : "FAILED";
 
-      await this.store.transitionProposalAtomic({
-        tenantId,
-        proposalId: proposal.id,
-        expectedRevision: proposal.revision,
-        nextStatus,
-        updatedAt: nowIso,
-        completeLeaseId: payload.lease_id,
-        attemptUpdate: {
-          leaseId: payload.lease_id,
-          status: nextStatus === "UNDONE" ? "completed" : "failed",
-          verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
-          targetReceiptDigest: payload.receipt?.effectDigest ?? null,
-          errorCode: nextStatus === "UNDO_BLOCKED" ? "UNDO_BLOCKED" : payload.error_code ?? null,
-          finishedAt: nowIso,
+      return finalizeTransition(
+        {
+          tenantId,
+          proposalId: proposal.id,
+          expectedRevision: proposal.revision,
+          nextStatus,
+          reconciliationRequired: false,
+          operatorInterventionRequired: false,
+          updatedAt: nowIso,
+          completeLeaseId: payload.lease_id,
+          attemptUpdate: {
+            leaseId: payload.lease_id,
+            status: nextStatus === "UNDONE" ? "completed" : "failed",
+            verificationStatus: nextStatus === "UNDONE" ? "verified" : "failed",
+            targetReceiptDigest: payload.receipt?.effectDigest ?? null,
+            errorCode: nextStatus === "UNDO_BLOCKED" ? "UNDO_BLOCKED" : payload.error_code ?? null,
+            stage: "terminal",
+            finishedAt: nowIso,
+          },
+          compensation: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            proposal_id: proposal.id,
+            status: nextStatus,
+            changed_columns: [],
+            undo_digest: payload.receipt?.effectDigest ?? null,
+            blocked_reason: payload.outcome === "UNDO_BLOCKED" ? payload.message ?? "Later edit detected" : null,
+            actor_id: EDGE_SYSTEM_ACTOR_UUID,
+            created_at: nowIso,
+          },
+          event: {
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: proposal.id,
+            event_type:
+              nextStatus === "UNDONE"
+                ? isLateReceiptRecovery
+                  ? "proposal.reconciled_undone"
+                  : "proposal.undone"
+                : nextStatus === "UNDO_BLOCKED"
+                ? "proposal.undo_blocked"
+                : "proposal.undo_failed",
+            actor_id: "edge_gateway",
+            actor_role: "edge_gateway",
+            payload: {
+              message: payload.message ?? "",
+              receipt_id: payload.receipt?.receiptId ?? null,
+              late_receipt_recovery: isLateReceiptRecovery,
+            },
+            occurred_at: nowIso,
+          },
         },
-        compensation: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          proposal_id: proposal.id,
-          status: nextStatus,
-          changed_columns: [],
-          undo_digest: payload.receipt?.effectDigest ?? null,
-          blocked_reason: payload.outcome === "UNDO_BLOCKED" ? payload.message ?? "Later edit detected" : null,
-          actor_id: EDGE_SYSTEM_ACTOR_UUID,
-          created_at: nowIso,
-        },
-        event: {
-          id: randomUUID(),
-          tenant_id: tenantId,
-          aggregate_id: proposal.id,
-          event_type:
-            nextStatus === "UNDONE"
-              ? "proposal.undone"
-              : nextStatus === "UNDO_BLOCKED"
-              ? "proposal.undo_blocked"
-              : "proposal.undo_failed",
-          actor_id: "edge_gateway",
-          actor_role: "edge_gateway",
-          payload: { message: payload.message ?? "", receipt_id: payload.receipt?.receiptId ?? null },
-          occurred_at: nowIso,
-        },
-      });
+        { proposal_id: proposal.id, status: nextStatus }
+      );
     }
 
     return { proposal_id: proposal.id };
@@ -2610,6 +3280,23 @@ export class ControlPlaneService {
       throw new HandrailError("FORBIDDEN", `Only org_owner or security_admin can ${actionLabel}`);
     }
     if (!human.mfaVerified) {
+      throw new HandrailError("FORBIDDEN", `Fresh MFA verification is required to ${actionLabel}`);
+    }
+  }
+
+  private assertHumanPermissionForAction(
+    human: AuthenticatedHuman,
+    permission: HumanPermission,
+    actionLabel: string,
+    options: { requireFreshMfa?: boolean } = {}
+  ): void {
+    if (!hasAuthenticatedHumanPermission(human, permission)) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Insufficient permissions (${permission}) to ${actionLabel}`
+      );
+    }
+    if (options.requireFreshMfa && !human.mfaVerified) {
       throw new HandrailError("FORBIDDEN", `Fresh MFA verification is required to ${actionLabel}`);
     }
   }
@@ -3178,7 +3865,7 @@ export class ControlPlaneService {
   }
 
   async registerAgent(human: AuthenticatedHuman, rawBody: unknown) {
-    this.assertOrgAdminWithFreshMfa(human, "register agent identities");
+    this.assertHumanPermissionForAction(human, "agents.manage", "register agent identities", { requireFreshMfa: true });
     await this.assertOrganizationActiveForOperations(human.tenantId, "register agent identities");
     const parsed = RegisterAgentRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -3235,6 +3922,31 @@ export class ControlPlaneService {
       },
       token: generated.token,
       notice: "Copy this bearer token now. Handrail stores only a SHA-256 hash and will not show it again.",
+    };
+  }
+
+  async listPolicyVersions(human: AuthenticatedHuman, environmentId: string) {
+    const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Environment not found");
+    }
+    const rows = await this.store.listPolicyVersions(human.tenantId, env.id);
+    return {
+      environment_id: env.id,
+      environment_name: env.name,
+      write_enabled: env.write_enabled,
+      active_version: rows[0]?.version ?? null,
+      versions: rows.map((r) => ({
+        id: r.id,
+        environment_id: r.environment_id,
+        version: r.version,
+        digest: r.digest,
+        kid: r.kid,
+        valid_until: r.valid_until,
+        published_by: r.published_by,
+        published_at: r.published_at,
+        rules: r.rules,
+      })),
     };
   }
 
@@ -3472,5 +4184,591 @@ export class ControlPlaneService {
       credential_id: revoked.id,
       revoked_at: revoked.revoked_at,
     };
+  }
+
+  async getConsoleOverview(
+    human: AuthenticatedHuman,
+    query: { range?: string; from?: string; to?: string; environmentId?: string }
+  ) {
+    return computeConsoleOverview({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  async getConsoleAttention(
+    human: AuthenticatedHuman,
+    query: { environmentId?: string }
+  ) {
+    return computeConsoleAttention({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  async listActivity(
+    human: AuthenticatedHuman,
+    query: {
+      environmentId?: string;
+      from?: string;
+      to?: string;
+      eventType?: string;
+      q?: string;
+      cursor?: number;
+      limit?: number;
+    }
+  ) {
+    return computeConsoleActivity({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Integration Manifest & Connector Health Registry (Slice 4)
+  // ---------------------------------------------------------------------------
+  private async getEnvNameMap(tenantId: string): Promise<Map<string, string>> {
+    const envs = this.store.listEnvironments ? await this.store.listEnvironments(tenantId) : [];
+    return new Map(envs.map((e) => [e.id, e.name]));
+  }
+
+  async listIntegrations(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) {
+        throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      }
+      envMap.set(env.id, env.name);
+    }
+    const rows = this.store.listIntegrations
+      ? await this.store.listIntegrations(human.tenantId, options.environmentId)
+      : [];
+    return {
+      integrations: rows.map((r) => formatIntegrationRecord(r, envMap)),
+      catalog: INTEGRATION_MANIFEST_CATALOG,
+      shadow_only_beta: true,
+      target_writes_authorized: false,
+    };
+  }
+
+  async getIntegration(human: AuthenticatedHuman, integrationId: string) {
+    if (!this.store.getIntegrationById) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const row = await this.store.getIntegrationById(human.tenantId, integrationId);
+    if (!row) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      integration: formatIntegrationRecord(row, envMap),
+      manifest: getIntegrationManifest(row.connector_id),
+    };
+  }
+
+  async createIntegration(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertHumanPermissionForAction(human, "integrations.manage", "register integrations", { requireFreshMfa: true });
+    await this.assertOrganizationActiveForOperations(human.tenantId, "register integrations");
+    const parsed = CreateIntegrationRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid integration payload");
+    }
+    assertNonSecretIntegrationField("display_name", parsed.data.display_name);
+    assertNonSecretIntegrationField("secret_ref", parsed.data.secret_ref);
+
+    const env = await this.store.getEnvironmentById(human.tenantId, parsed.data.environment_id);
+    if (!env) {
+      throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (!this.store.createIntegrationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+
+    const manifest = getIntegrationManifest(parsed.data.connector_id);
+    const nowIso = this.now().toISOString();
+    const secretRef = parsed.data.secret_ref && parsed.data.secret_ref.trim().length > 0
+      ? parsed.data.secret_ref.trim()
+      : null;
+
+    const scopes =
+      parsed.data.scopes && parsed.data.scopes.length > 0
+        ? parsed.data.scopes
+        : [...manifest.default_scopes];
+
+    const saved = await this.store.createIntegrationAtomic({
+      integration: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: env.id,
+        connector_id: manifest.connector_id,
+        category: manifest.category,
+        display_name: parsed.data.display_name,
+        version: manifest.version,
+        auth_type: manifest.auth_type,
+        scopes,
+        supported_operations: [...manifest.supported_operations],
+        capabilities: {
+          read: manifest.capabilities.read,
+          preview: manifest.capabilities.preview,
+          verify: manifest.capabilities.verify,
+          mutate: false,
+        },
+        secret_ref: secretRef,
+        data_classification: parsed.data.data_classification,
+        region_handling: parsed.data.region_handling,
+        health_status: "unverified",
+        last_health_check_at: null,
+        last_health_detail: null,
+        disconnected_at: null,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+
+    const envMap = new Map<string, string>([[env.id, env.name]]);
+    return {
+      integration: formatIntegrationRecord(saved, envMap),
+      manifest,
+      notice:
+        "Integration registered in 'unverified' state. Run an explicit health check to verify Edge/agent connectivity before relying on this connector.",
+    };
+  }
+
+  async testIntegrationHealth(human: AuthenticatedHuman, integrationId: string) {
+    this.assertHumanPermissionForAction(human, "integrations.manage", "run integration health checks");
+    if (!this.store.getIntegrationById || !this.store.recordIntegrationHealthCheckAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+    const existing = await this.store.getIntegrationById(human.tenantId, integrationId);
+    if (!existing) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+
+    const nowMs = this.now().getTime();
+    const checkedAtIso = new Date(nowMs).toISOString();
+    const evaluation = await evaluateIntegrationHealth({
+      store: this.store,
+      tenantId: human.tenantId,
+      integration: existing,
+      nowMs,
+    });
+
+    const updated =
+      existing.disconnected_at !== null
+        ? existing
+        : await this.store.recordIntegrationHealthCheckAtomic({
+            tenantId: human.tenantId,
+            integrationId: existing.id,
+            healthStatus: evaluation.status,
+            detail: evaluation.detail,
+            checkedAtIso,
+            actorId: human.id,
+            actorRole: human.role,
+          });
+    if (!updated) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      integration: formatIntegrationRecord(updated, envMap),
+      health_status: evaluation.status,
+      detail: evaluation.detail,
+      checked_at: checkedAtIso,
+      checks: evaluation.checks,
+    };
+  }
+
+  async disconnectIntegration(human: AuthenticatedHuman, integrationId: string, rawBody: unknown) {
+    this.assertHumanPermissionForAction(human, "integrations.manage", "disconnect integrations", { requireFreshMfa: true });
+    const parsed = DisconnectIntegrationRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid disconnect payload");
+    }
+    if (!this.store.disconnectIntegrationAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry storage is unavailable");
+    }
+    const updated = await this.store.disconnectIntegrationAtomic({
+      tenantId: human.tenantId,
+      integrationId,
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) {
+      throw new HandrailError("NOT_FOUND", "Integration not found");
+    }
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return {
+      disconnected: true,
+      integration: formatIntegrationRecord(updated, envMap),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Alerts & Auditable Incidents (Slice 6)
+  // ---------------------------------------------------------------------------
+  private assertOperationalResponder(human: AuthenticatedHuman, actionLabel: string): void {
+    this.assertHumanPermissionForAction(human, "alerts.respond", actionLabel);
+  }
+
+  async getAlertsOverview(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      envMap.set(env.id, env.name);
+    }
+    const [rules, alerts] = await Promise.all([
+      this.store.listAlertRules ? this.store.listAlertRules(human.tenantId, options.environmentId) : Promise.resolve([]),
+      this.store.listAlertInstances
+        ? this.store.listAlertInstances(human.tenantId, options.environmentId)
+        : Promise.resolve([]),
+    ]);
+    return buildAlertsOverview({
+      rules,
+      alerts,
+      envMap,
+      nowMs: this.now().getTime(),
+    });
+  }
+
+  async createAlertRule(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "create alert rules");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "create alert rules");
+    const parsed = CreateAlertRuleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid alert rule payload");
+    }
+    if (parsed.data.environment_id) {
+      const env = await this.store.getEnvironmentById(human.tenantId, parsed.data.environment_id);
+      if (!env) throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (!this.store.createAlertRuleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules storage is unavailable");
+    }
+    const nowIso = this.now().toISOString();
+    const saved = await this.store.createAlertRuleAtomic({
+      rule: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        environment_id: parsed.data.environment_id ?? null,
+        name: parsed.data.name,
+        rule_type: parsed.data.rule_type,
+        severity: parsed.data.severity,
+        threshold: parsed.data.threshold,
+        window_minutes: parsed.data.window_minutes,
+        routing_channel: parsed.data.routing_channel,
+        enabled: parsed.data.enabled,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { rule: formatAlertRule(saved, envMap) };
+  }
+
+  async updateAlertRule(human: AuthenticatedHuman, ruleId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "update alert rules");
+    const parsed = UpdateAlertRuleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid alert rule update");
+    }
+    if (!this.store.updateAlertRuleAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules storage is unavailable");
+    }
+    const { expected_updated_at, ...rulePatch } = parsed.data;
+    const updated = await this.store.updateAlertRuleAtomic({
+      tenantId: human.tenantId,
+      ruleId,
+      patch: rulePatch,
+      ...(expected_updated_at ? { expectedUpdatedAt: expected_updated_at } : {}),
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert rule not found");
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { rule: formatAlertRule(updated, envMap) };
+  }
+
+  async evaluateAlertRules(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    this.assertHumanPermissionForAction(human, "alerts.respond", "evaluate alert rules");
+    if (options.environmentId) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+    }
+    const evalResult = await evaluateTenantAlertRules({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      environmentId: options.environmentId,
+    });
+    const overview = await this.getAlertsOverview(human, options);
+    return { evaluation: evalResult, ...overview };
+  }
+
+  async acknowledgeAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "acknowledge alerts");
+    const parsed = AcknowledgeAlertRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid acknowledgement payload");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "ack",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async silenceAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOrgAdminWithFreshMfa(human, "silence alerts");
+    const parsed = SilenceAlertRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid silence request");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const nowMs = this.now().getTime();
+    const silencedUntilIso = new Date(nowMs + parsed.data.duration_minutes * 60_000).toISOString();
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "silence",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      silencedUntilIso,
+      nowIso: new Date(nowMs).toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async resolveAlert(human: AuthenticatedHuman, alertId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "resolve alerts");
+    const parsed = ResolveAlertRequestSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid resolve payload");
+    }
+    if (!this.store.transitionAlertInstanceAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert storage is unavailable");
+    }
+    const updated = await this.store.transitionAlertInstanceAtomic({
+      tenantId: human.tenantId,
+      alertId,
+      action: "resolve",
+      reason: parsed.data.reason,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Alert not found");
+    return { alert: updated };
+  }
+
+  async listIncidents(human: AuthenticatedHuman, options: { environmentId?: string } = {}) {
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    if (options.environmentId && !envMap.has(options.environmentId)) {
+      const env = await this.store.getEnvironmentById(human.tenantId, options.environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Environment not found in this organization");
+      envMap.set(env.id, env.name);
+    }
+    const rows = this.store.listIncidents
+      ? await this.store.listIncidents(human.tenantId, options.environmentId)
+      : [];
+    const incidents = rows.map((r) => formatIncident(r, envMap));
+    return {
+      incidents,
+      summary: {
+        open_count: incidents.filter((i) => i.status === "open").length,
+        investigating_count: incidents.filter((i) => i.status === "investigating").length,
+        mitigated_count: incidents.filter((i) => i.status === "mitigated").length,
+        resolved_count: incidents.filter((i) => i.status === "resolved").length,
+      },
+    };
+  }
+
+  async getIncident(human: AuthenticatedHuman, incidentId: string) {
+    if (!this.store.getIncidentById) {
+      throw new HandrailError("NOT_FOUND", "Incident not found");
+    }
+    const row = await this.store.getIncidentById(human.tenantId, incidentId);
+    if (!row) throw new HandrailError("NOT_FOUND", "Incident not found");
+    const [notes, envMap] = await Promise.all([
+      this.store.listIncidentNotes ? this.store.listIncidentNotes(human.tenantId, incidentId) : Promise.resolve([]),
+      this.getEnvNameMap(human.tenantId),
+    ]);
+    return { incident: formatIncident(row, envMap), notes };
+  }
+
+  async createIncident(human: AuthenticatedHuman, rawBody: unknown) {
+    this.assertOperationalResponder(human, "declare incidents");
+    await this.assertOrganizationActiveForOperations(human.tenantId, "declare incidents");
+    const parsed = CreateIncidentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident payload");
+    }
+    let environmentId = parsed.data.environment_id ?? null;
+    let linkedProposalId = parsed.data.linked_proposal_id ?? null;
+
+    if (parsed.data.linked_alert_id) {
+      const alert = this.store.getAlertInstanceById
+        ? await this.store.getAlertInstanceById(human.tenantId, parsed.data.linked_alert_id)
+        : null;
+      if (!alert) throw new HandrailError("NOT_FOUND", "Linked alert not found in this organization");
+      environmentId = environmentId ?? alert.environment_id;
+      linkedProposalId = linkedProposalId ?? alert.linked_proposal_id;
+    }
+    if (environmentId) {
+      const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
+      if (!env) throw new HandrailError("NOT_FOUND", "Target environment not found in this organization");
+    }
+    if (linkedProposalId) {
+      const prop = await this.store.getProposal(human.tenantId, linkedProposalId);
+      if (!prop) throw new HandrailError("NOT_FOUND", "Linked proposal not found in this organization");
+    }
+    if (!this.store.createIncidentAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+
+    const nowIso = this.now().toISOString();
+    const incidentId = randomUUID();
+    const saved = await this.store.createIncidentAtomic({
+      incident: {
+        id: incidentId,
+        tenant_id: human.tenantId,
+        environment_id: environmentId,
+        title: parsed.data.title,
+        summary: parsed.data.summary,
+        severity: parsed.data.severity,
+        status: "open",
+        owner_user_id: human.id,
+        linked_alert_id: parsed.data.linked_alert_id ?? null,
+        linked_proposal_id: linkedProposalId,
+        resolution_summary: null,
+        created_by_user_id: human.id,
+        created_at: nowIso,
+        updated_at: nowIso,
+        resolved_at: null,
+      },
+      initialNote: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: "status_change",
+        body: `Incident declared (${parsed.data.severity}): ${parsed.data.summary}`,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { incident: formatIncident(saved, envMap) };
+  }
+
+  async updateIncident(human: AuthenticatedHuman, incidentId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "update incidents");
+    const parsed = UpdateIncidentRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident update");
+    }
+    if (!this.store.updateIncidentAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+    const nowIso = this.now().toISOString();
+    const noteKind =
+      parsed.data.status === "resolved"
+        ? "resolution"
+        : parsed.data.status === "mitigated"
+          ? "mitigation"
+          : "status_change";
+    const updated = await this.store.updateIncidentAtomic({
+      tenantId: human.tenantId,
+      incidentId,
+      patch: {
+        status: parsed.data.status,
+        severity: parsed.data.severity,
+        owner_user_id: parsed.data.owner_user_id,
+        resolution_summary: parsed.data.resolution_summary,
+      },
+      ...(parsed.data.expected_updated_at ? { expectedUpdatedAt: parsed.data.expected_updated_at } : {}),
+      note: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: noteKind,
+        body: parsed.data.status
+          ? `Status -> ${parsed.data.status}: ${parsed.data.reason}${
+              parsed.data.resolution_summary ? ` — ${parsed.data.resolution_summary}` : ""
+            }`
+          : parsed.data.reason,
+        created_at: nowIso,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso,
+    });
+    if (!updated) throw new HandrailError("NOT_FOUND", "Incident not found");
+    const envMap = await this.getEnvNameMap(human.tenantId);
+    return { incident: formatIncident(updated, envMap) };
+  }
+
+  async addIncidentNote(human: AuthenticatedHuman, incidentId: string, rawBody: unknown) {
+    this.assertOperationalResponder(human, "add incident timeline notes");
+    const parsed = AddIncidentNoteRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid incident note");
+    }
+    if (!this.store.addIncidentNoteAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incident storage is unavailable");
+    }
+    const saved = await this.store.addIncidentNoteAtomic({
+      note: {
+        id: randomUUID(),
+        tenant_id: human.tenantId,
+        incident_id: incidentId,
+        actor_id: human.id,
+        actor_role: human.role,
+        kind: parsed.data.kind,
+        body: parsed.data.body,
+        created_at: this.now().toISOString(),
+      },
+      actorId: human.id,
+      actorRole: human.role,
+    });
+    if (!saved) throw new HandrailError("NOT_FOUND", "Incident not found");
+    return { note: saved };
   }
 }

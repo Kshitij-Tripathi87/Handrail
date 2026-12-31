@@ -25,6 +25,14 @@ services:
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
       - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
       - ../../db/migrations/008_durable_notification_envelopes.sql:/docker-entrypoint-initdb.d/008_durable_notification_envelopes.sql:ro
+      - ../../db/migrations/009_durable_billing_and_seat_caps.sql:/docker-entrypoint-initdb.d/009_durable_billing_and_seat_caps.sql:ro
+      - ../../db/migrations/010_evidence_v2_and_key_lifecycle.sql:/docker-entrypoint-initdb.d/010_evidence_v2_and_key_lifecycle.sql:ro
+      - ../../db/migrations/011_checkpoint_outbox_and_anchors.sql:/docker-entrypoint-initdb.d/011_checkpoint_outbox_and_anchors.sql:ro
+      - ../../db/migrations/012_durable_restart_recovery.sql:/docker-entrypoint-initdb.d/012_durable_restart_recovery.sql:ro
+      - ../../db/migrations/013_integrations_registry.sql:/docker-entrypoint-initdb.d/013_integrations_registry.sql:ro
+      - ../../db/migrations/014_alerts_and_incidents.sql:/docker-entrypoint-initdb.d/014_alerts_and_incidents.sql:ro
+      - ../../db/migrations/015_developer_role_and_session_revocation.sql:/docker-entrypoint-initdb.d/015_developer_role_and_session_revocation.sql:ro
+      - ../../db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql:/docker-entrypoint-initdb.d/016_alert_signals_worker_health_and_tenant_fks.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/999_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]
@@ -86,6 +94,36 @@ services:
     networks:
       - cp-data-net
       - cp-app-net
+
+  control-plane-workers:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.workers
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      cp-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      WORKER_HEALTH_PORT: "3001"
+      DATABASE_URL_FILE: /run/secrets/cp_database_url
+      HANDRAIL_WORKER_SWEEP_INTERVAL_MS: ${HANDRAIL_WORKER_SWEEP_INTERVAL_MS:-5000}
+      HANDRAIL_WORKER_ALERT_INTERVAL_MS: ${HANDRAIL_WORKER_ALERT_INTERVAL_MS:-30000}
+      HANDRAIL_WORKER_EVIDENCE_INTERVAL_MS: ${HANDRAIL_WORKER_EVIDENCE_INTERVAL_MS:-60000}
+      HANDRAIL_CHECKPOINT_SERVICE_URL: ${HANDRAIL_CHECKPOINT_SERVICE_URL:-}
+      HANDRAIL_CHECKPOINT_SERVICE_TOKEN_FILE: ${HANDRAIL_CHECKPOINT_SERVICE_TOKEN_CONTAINER_PATH:-}
+    secrets:
+      - cp_database_url
+    networks:
+      - cp-data-net
 
   control-plane-web:
     build:

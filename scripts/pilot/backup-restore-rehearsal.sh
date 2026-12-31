@@ -30,8 +30,8 @@ pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$RESTORE_DB_
 END_RESTORE=$(date +%s)
 echo "Restore completed in $((END_RESTORE - START_RESTORE))s"
 
-echo "[3/4] Comparing row counts across critical audit, identity, edge, and billing tables..."
-for tbl in tenants environments agent_clients policy_versions change_proposals audit_events identity_accounts identity_memberships user_role_bindings organization_invitations usage_ledger_events edge_credentials; do
+echo "[3/4] Comparing row counts across critical audit, identity, edge, billing, alerts, evidence, and worker tables..."
+for tbl in tenants environments agent_clients policy_versions change_proposals audit_events identity_accounts identity_memberships user_role_bindings organization_invitations usage_ledger_events edge_credentials alert_rules alert_instances incidents checkpoint_outbox checkpoint_anchors tenant_integrations revoked_sessions worker_heartbeats; do
   SRC_CNT=$(psql "$SOURCE_DB_URL" -Atc "SELECT count(*) FROM $tbl;")
   DST_CNT=$(psql "$RESTORE_DB_URL" -Atc "SELECT count(*) FROM $tbl;")
   echo "  $tbl: source=$SRC_CNT restored=$DST_CNT"

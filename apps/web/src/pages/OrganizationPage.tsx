@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Building2, CreditCard, Lock, PlusCircle, RefreshCw } from "lucide-react";
+import { CreditCard, Lock, PlusCircle, RefreshCw } from "lucide-react";
+import { PageHeader } from "../components/ui/ConsolePrimitives";
 import {
   consoleApi,
   ConsoleApiError,
-  type IdentityOrganizationInfo,
   type NotificationDeliveryInfo,
   type OrganizationInvitationInfo,
   type OrganizationMemberInfo,
@@ -28,7 +28,6 @@ export function OrganizationPage({
   onSessionChange: (s: SessionInfo | null) => void;
 }) {
   const [org, setOrg] = useState<OrganizationProfileInfo | null>(null);
-  const [identityOrgs, setIdentityOrgs] = useState<IdentityOrganizationInfo[]>([]);
   const [members, setMembers] = useState<OrganizationMemberInfo[]>([]);
   const [invitations, setInvitations] = useState<OrganizationInvitationInfo[]>([]);
   const [notifications, setNotifications] = useState<NotificationDeliveryInfo[]>([]);
@@ -98,12 +97,6 @@ export function OrganizationPage({
       setSubInfo(subRes);
       setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
       setOrgAudit(Array.isArray(auditRes?.events) ? auditRes.events : []);
-      try {
-        const discovered = await consoleApi.listIdentityOrganizations();
-        setIdentityOrgs(Array.isArray(discovered.organizations) ? discovered.organizations : []);
-      } catch {
-        setIdentityOrgs([]);
-      }
     } catch (e) {
       setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Failed to load organization data");
     } finally {
@@ -123,22 +116,6 @@ export function OrganizationPage({
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
-
-  const handleSwitchOrg = async (tenantId: string) => {
-    setBusy(true);
-    setErr(null);
-    setMsg(null);
-    try {
-      await consoleApi.switchActiveOrganization(tenantId);
-      const updatedMe = await consoleApi.me();
-      onSessionChange(updatedMe);
-      setMsg("Switched active organization. Server resolved current roles.");
-    } catch (e) {
-      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Organization switch failed");
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleCreateOrg = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -301,8 +278,8 @@ export function OrganizationPage({
   if (!session) {
     return (
       <div className="space-y-4">
-        <h1 className="text-xl font-semibold text-slate-900">Organization &amp; Team</h1>
-        <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+        <PageHeader title="Team & Access" subtitle="Tenant memberships, invitations, and least-privilege RBAC" />
+        <div className="rounded-xl border border-status-warn-border bg-status-warn-bg p-4 text-[13px] text-status-warn">
           Sign in on the{" "}
           <Link to="/settings" className="underline font-semibold">
             Settings
@@ -316,64 +293,31 @@ export function OrganizationPage({
   const pendingInvitationsCount = invitations.filter((inv) => inv.status === "pending").length;
 
   return (
-    <div className="space-y-5 min-w-0 overflow-x-hidden">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <Building2 className="w-5 h-5 text-[#0b5cad]" />
-            Organization, Team &amp; Access
-          </h1>
-          <p className="text-xs text-slate-600 mt-0.5">
-            Tenant scope, memberships, and roles are resolved server-side per request under PostgreSQL FORCE RLS.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {identityOrgs.length > 1 && (
-            <label className="flex items-center gap-2 text-xs text-slate-700">
-              <span>Organization:</span>
-              <select
-                aria-label="Switch active organization"
-                disabled={busy}
-                value={session.tenant_id}
-                onChange={(e) => void handleSwitchOrg(e.target.value)}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-              >
-                {identityOrgs.map((item) => (
-                  <option key={item.tenant_id} value={item.tenant_id}>
-                    {item.organization_name} ({item.lifecycle_status})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
-          <button
-            type="button"
-            onClick={() => setCreateOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
-          >
-            <PlusCircle className="w-3.5 h-3.5 text-[#0b5cad]" />
-            Create organization
-          </button>
-        </div>
-      </div>
+    <div className="space-y-6 min-w-0 overflow-x-hidden">
+      <PageHeader
+        title="Team & Access"
+        subtitle="Memberships, invitations, and server-resolved RBAC under PostgreSQL FORCE RLS"
+        actions={
+          <>
+            <button type="button" disabled={loading} onClick={() => void loadAll()} className="btn-secondary">
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+            <button type="button" onClick={() => setCreateOpen((v) => !v)} className="btn-primary">
+              <PlusCircle className="w-3.5 h-3.5" />
+              Create organization
+            </button>
+          </>
+        }
+      />
 
       {msg && (
-        <div role="status" className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+        <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3.5 py-2.5 text-[12.5px] text-status-ok">
           {msg}
         </div>
       )}
       {err && (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-2.5 text-[12.5px] text-status-danger">
           {err}
         </div>
       )}
@@ -381,13 +325,15 @@ export function OrganizationPage({
       {createOpen && (
         <form
           onSubmit={(e) => void handleCreateOrg(e)}
-          className="rounded-lg border border-sky-200 bg-sky-50/50 p-4 space-y-3 max-w-xl"
+          className="console-card p-5 space-y-3.5 max-w-xl border-accent-border"
         >
-          <div className="text-sm font-semibold text-slate-900">Provision a new organization</div>
-          <p className="text-xs text-slate-600">
-            Creates an isolated tenant with a server-locked read-only <code>pilot-shadow</code> environment, default
-            signed policy v1, and binds your identity as <code>org_owner</code>.
-          </p>
+          <div>
+            <div className="text-[14px] font-semibold text-ink">Provision a new organization</div>
+            <p className="text-[12px] text-ink-muted mt-0.5">
+              Creates an isolated tenant with read-only <code className="text-ink-secondary">pilot-shadow</code>,
+              signed policy v1, and <code className="text-ink-secondary">org_owner</code> role
+            </p>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <input
               type="text"
@@ -395,51 +341,43 @@ export function OrganizationPage({
               value={newOrgName}
               onChange={(e) => setNewOrgName(e.target.value)}
               placeholder="Organization name"
-              className="sm:col-span-2 rounded border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              className="field-input sm:col-span-2"
             />
             <input
               type="text"
               value={newOrgRegion}
               onChange={(e) => setNewOrgRegion(e.target.value)}
-              placeholder="Region metadata (us-east-1)"
-              className="rounded border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              placeholder="Region (us-east-1)"
+              className="field-input font-mono"
             />
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <label className="text-xs text-slate-700 flex items-center gap-2">
-              Retention (days):
+            <label className="text-[12px] text-ink-secondary flex items-center gap-2">
+              Retention (days)
               <input
                 type="number"
                 min={7}
                 max={3650}
                 value={newOrgRetention}
                 onChange={(e) => setNewOrgRetention(e.target.value)}
-                className="w-24 rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                className="field-input w-24 h-8 tabular-nums"
               />
             </label>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded bg-[#0b5cad] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
-            >
+            <button type="submit" disabled={busy} className="btn-primary">
               Provision organization
             </button>
-            <button
-              type="button"
-              onClick={() => setCreateOpen(false)}
-              className="rounded border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
-            >
+            <button type="button" onClick={() => setCreateOpen(false)} className="btn-secondary">
               Cancel
             </button>
           </div>
         </form>
       )}
 
-      <div className="rounded-md border border-[#dce3ec] bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="text-slate-600">
-          Track live shadow environment, Edge heartbeat, agent registration, and first proposal readiness on Overview.
+      <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <span className="text-ink-secondary">
+          Track live shadow environment, Edge heartbeat, and first proposal readiness on Overview.
         </span>
-        <Link to="/" className="font-medium text-[#0b5cad] underline">
+        <Link to="/" className="font-medium text-accent-ink hover:underline">
           Organization onboarding progress
         </Link>
       </div>
@@ -469,68 +407,69 @@ export function OrganizationPage({
           onLifecycleTransition={handleLifecycleTransition}
         />
 
-        <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3 text-sm">
-          <h2 className="font-semibold text-slate-900 flex items-center gap-1.5">
-            <Lock className="w-4 h-4 text-slate-700" />
+        <section className="console-card p-5 space-y-3 text-[13px]">
+          <h2 className="font-semibold text-ink flex items-center gap-2">
+            <Lock className="w-4 h-4 text-ink-muted" />
             Gate G7 Readiness (Read-Only)
           </h2>
-          <p className="text-xs text-slate-600 leading-relaxed">
+          <p className="text-[12px] text-ink-secondary leading-relaxed">
             Customer target writes require an independent signed Gate G7 launch decision, DBA-reviewed action schemas,
             and fresh IdP MFA. Commercial plans and RBAC roles never enable customer writes.
           </p>
-          <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+          <div className="rounded-lg border border-status-warn-border bg-status-warn-bg px-3 py-2 text-[12px] font-medium text-status-warn">
             Customer Target Writes:{" "}
             {subInfo?.g7_customer_writes_enabled ? "ENABLED (Signed G7)" : "DISABLED (Shadow-Only Boundary)"}
           </div>
-          <div className="rounded border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-            <strong>Deployment separation:</strong> Local synthetic demos run strictly against disposable test data.
-            Partner shadow pilots run read-only with zero mutations.
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3 text-[12px] text-ink-secondary">
+            <strong className="text-ink">Deployment separation:</strong> Local synthetic demos run against disposable
+            data; partner shadow pilots run read-only with zero mutations.
           </div>
         </section>
       </div>
 
-      <section className="rounded-lg border border-[#dce3ec] bg-white p-5 space-y-3">
+      <section className="console-card p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-            <CreditCard className="w-4 h-4 text-[#0b5cad]" />
+          <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+            <CreditCard className="w-4 h-4 text-accent-ink" />
             Usage, Quotas &amp; Plan Limits
           </h2>
-          <Link to="/billing" className="text-xs font-medium text-[#0b5cad] hover:underline">
+          <Link to="/billing" className="text-[12px] font-medium text-accent-ink hover:underline">
             Open Usage &amp; Billing details
           </Link>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="rounded border border-slate-200 p-3">
-            <div className="text-slate-500">Current plan</div>
-            <div className="font-semibold text-slate-900 mt-1">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[12px]">
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3.5">
+            <div className="text-ink-muted">Current plan</div>
+            <div className="font-semibold text-ink mt-1">
               {subInfo?.plan.display_name ?? "Shadow Pilot"}
             </div>
-            <div className="font-mono text-slate-500 mt-0.5">
+            <div className="font-mono text-ink-muted mt-0.5">
               {subInfo?.subscription.plan_code ?? "shadow_pilot_v1"} ({subInfo?.subscription.state ?? "trialing"})
             </div>
-            <div className="mt-1 text-slate-600 tabular-nums">
+            <div className="mt-1.5 text-ink-secondary tabular-nums">
               Current active human seats:{" "}
-              <strong>{typeof subInfo?.active_human_seats === "number" ? subInfo.active_human_seats : "Unavailable"}</strong>
+              <strong className="text-ink">
+                {typeof subInfo?.active_human_seats === "number" ? subInfo.active_human_seats : "Unavailable"}
+              </strong>
               {pendingInvitationsCount > 0 ? ` · ${pendingInvitationsCount} pending invite(s) excluded` : ""}
             </div>
           </div>
-          <div className="rounded border border-slate-200 p-3">
-            <div className="text-slate-500">Monthly proposal usage ({usage?.period_key ?? "current"})</div>
-            <div className="font-semibold text-slate-900 mt-1 tabular-nums">
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3.5">
+            <div className="text-ink-muted">Monthly proposal usage ({usage?.period_key ?? "current"})</div>
+            <div className="font-semibold text-ink mt-1 tabular-nums">
               {usage?.totals_by_metric?.["proposal.submitted"] ?? 0} /{" "}
               {usage?.monthly_proposal_quota ?? subInfo?.plan.monthly_proposal_quota ?? 10000}
             </div>
-            <div className="text-slate-500 mt-0.5 tabular-nums">
+            <div className="text-ink-muted mt-0.5 tabular-nums">
               Approvals: {usage?.totals_by_metric?.["approval.task_created"] ?? 0} · Verified executions:{" "}
               {usage?.totals_by_metric?.["execution.verified"] ?? 0}
             </div>
           </div>
-          <div className="rounded border border-slate-200 p-3">
-            <div className="text-slate-500">Commercial scope</div>
-            <div className="font-semibold text-slate-900 mt-1">Zero write authority</div>
-            <div className="text-slate-500 mt-0.5">
-              Payment checkout &amp; monthly seat-day invoicing deferred. Read-only fallback:{" "}
-              {subInfo?.subscription.read_only_enforced ? "ENFORCED" : "Inactive"}
+          <div className="rounded-lg border border-hairline bg-surface-subtle p-3.5">
+            <div className="text-ink-muted">Commercial scope</div>
+            <div className="font-semibold text-ink mt-1">Zero write authority</div>
+            <div className="text-ink-muted mt-0.5">
+              Read-only fallback: <strong className="text-ink">{subInfo?.subscription.read_only_enforced ? "Enforced" : "Inactive"}</strong>
             </div>
           </div>
         </div>

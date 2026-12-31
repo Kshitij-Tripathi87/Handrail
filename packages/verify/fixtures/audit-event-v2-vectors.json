@@ -1,0 +1,203 @@
+{
+  "description": "Canonical cross-package golden test vectors for Handrail audit-event hashing (ADR-015, Track 1). Must match byte-for-byte across @handrail/proposal-domain, @handrail/evidence, @handrail/verify, and apps/web.",
+  "protocol_v2": "handrail.audit-event.v2",
+  "canonicalization_spec": "Handrail custom deterministic JSON: recursive UTF-16 code-unit key sort (JS Array.prototype.sort), ES2015+ JSON.stringify string/number encoding, undefined object properties omitted, non-finite numbers/-0/undefined array entries rejected, UTC RFC 3339 millisecond timestamps.",
+  "v2_chain": [
+    {
+      "id": "33333333-3333-4333-8333-333333333301",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "aggregate_id": "22222222-2222-4222-8222-222222222222",
+      "sequence": 1,
+      "hash_version": "v2",
+      "event_type": "proposal.created",
+      "actor_id": "agent-alpha",
+      "actor_role": "agent",
+      "payload": {
+        "z": [
+          1,
+          {
+            "b": true,
+            "a": "shadow"
+          }
+        ],
+        "action": "customer.set_support_tier"
+      },
+      "prev_hash": null,
+      "occurred_at": "2026-12-28T16:00:00.123Z",
+      "digest": "9ffd7db59c312958dbbf48d4eebd10264bbd632afd0bc19cbff62db2ff6add92"
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333333302",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "aggregate_id": "22222222-2222-4222-8222-222222222222",
+      "sequence": 2,
+      "hash_version": "v2",
+      "event_type": "proposal.shadow_preview_recorded",
+      "actor_id": "edge-gw-01",
+      "actor_role": "edge_gateway",
+      "payload": {
+        "mode": "shadow",
+        "policy_decision": "REQUIRE_APPROVAL",
+        "matched_rows": 1
+      },
+      "prev_hash": "9ffd7db59c312958dbbf48d4eebd10264bbd632afd0bc19cbff62db2ff6add92",
+      "occurred_at": "2026-12-28T16:00:02.456Z",
+      "digest": "e89a9d3f82080bad56819bd7059ac22ae78b663ed0acbe41722a85bf77801138"
+    }
+  ],
+  "v1_to_v2_upgrade_chain": [
+    {
+      "id": "55555555-5555-4555-8555-555555555501",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "aggregate_id": "44444444-4444-4444-8444-444444444444",
+      "sequence": 1,
+      "hash_version": "v1",
+      "event_type": "proposal.created",
+      "actor_id": "legacy-agent",
+      "actor_role": "agent",
+      "payload": {
+        "mode": "shadow",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "prev_hash": null,
+      "occurred_at": "2026-12-26T10:00:00.000Z",
+      "digest": "a841dd8246a1f4028cc7e63e593d0f178bf0579b9f1f5f3aba534d5179cb76eb"
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555502",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "aggregate_id": "44444444-4444-4444-8444-444444444444",
+      "sequence": 2,
+      "hash_version": "v2",
+      "event_type": "approval.granted",
+      "actor_id": "reviewer-1",
+      "actor_role": "reviewer",
+      "payload": {
+        "decision": "approved",
+        "policy_version": 1
+      },
+      "prev_hash": "a841dd8246a1f4028cc7e63e593d0f178bf0579b9f1f5f3aba534d5179cb76eb",
+      "occurred_at": "2026-12-28T16:05:00.000Z",
+      "digest": "612d6e8e6797a2d8f1293e7f0db64f93116a12614fcaa495db548b3f7e3d89f6"
+    }
+  ],
+  "v2_edge_case_event": {
+    "id": "66666666-6666-4666-8666-666666666601",
+    "tenant_id": "11111111-1111-4111-8111-111111111111",
+    "aggregate_id": "77777777-7777-4777-8777-777777777777",
+    "sequence": 1,
+    "hash_version": "v2",
+    "event_type": "proposal.canonicalization_vector",
+    "actor_id": "canonical-tester",
+    "actor_role": "system",
+    "payload": {
+      "unicode_bmp_and_surrogate": "नमस्ते 🚀 café",
+      "unicode_nfc_vs_nfd": [
+        "é",
+        "é"
+      ],
+      "escaped_chars": "quote\"slash\\nl\ncr\rtab\tnul\u0000",
+      "primitives": {
+        "nil": null,
+        "yes": true,
+        "no": false,
+        "empty_str": ""
+      },
+      "numbers": {
+        "zero": 0,
+        "neg_one": -1,
+        "max_safe_int": 9007199254740991,
+        "fraction": 3.14159,
+        "small_fraction": 0.000001,
+        "large_exp": 1e+21
+      },
+      "empty_containers": {
+        "arr": [],
+        "obj": {}
+      },
+      "nested_order": {
+        "ÿ": 2,
+        "a": 1,
+        "B": 0
+      }
+    },
+    "prev_hash": null,
+    "occurred_at": "2028-02-29T23:59:59.999Z",
+    "digest": "4da57be7f72f9f559b8fed431730e8794f84651b0cb9f08d1c280e2df83328ca"
+  },
+  "v2_edge_case_canonical_preimage": "{\"actorId\":\"canonical-tester\",\"actorRole\":\"system\",\"aggregateId\":\"77777777-7777-4777-8777-777777777777\",\"eventId\":\"66666666-6666-4666-8666-666666666601\",\"eventType\":\"proposal.canonicalization_vector\",\"occurredAt\":\"2028-02-29T23:59:59.999Z\",\"payload\":{\"empty_containers\":{\"arr\":[],\"obj\":{}},\"escaped_chars\":\"quote\\\"slash\\\\nl\\ncr\\rtab\\tnul\\u0000\",\"nested_order\":{\"B\":0,\"a\":1,\"ÿ\":2},\"numbers\":{\"fraction\":3.14159,\"large_exp\":1e+21,\"max_safe_int\":9007199254740991,\"neg_one\":-1,\"small_fraction\":0.000001,\"zero\":0},\"primitives\":{\"empty_str\":\"\",\"nil\":null,\"no\":false,\"yes\":true},\"unicode_bmp_and_surrogate\":\"नमस्ते 🚀 café\",\"unicode_nfc_vs_nfd\":[\"é\",\"é\"]},\"previousDigest\":null,\"protocol\":\"handrail.audit-event.v2\",\"sequence\":1,\"tenantId\":\"11111111-1111-4111-8111-111111111111\"}",
+  "canonicalization_edge_cases": [
+    {
+      "name": "unicode_bmp_and_surrogate",
+      "input": {
+        "text": "नमस्ते 🚀 café",
+        "nfc": "é",
+        "nfd": "é"
+      },
+      "canonical_json": "{\"nfc\":\"é\",\"nfd\":\"é\",\"text\":\"नमस्ते 🚀 café\"}",
+      "sha256": "c9a4913ac116d197e8eeaf238f31c490c66ad2f11f6475cfd0b787f5d83acaa3"
+    },
+    {
+      "name": "escaped_control_and_quotes",
+      "input": {
+        "s": "quote\"slash\\nl\ncr\rtab\tnul\u0000"
+      },
+      "canonical_json": "{\"s\":\"quote\\\"slash\\\\nl\\ncr\\rtab\\tnul\\u0000\"}",
+      "sha256": "509c8cca05487d9dbbb7ef71c88456b2388cd630cfc081e87f84b2b8010ac235"
+    },
+    {
+      "name": "primitives_and_empty_containers",
+      "input": {
+        "a": null,
+        "b": true,
+        "c": false,
+        "d": "",
+        "e": [],
+        "f": {}
+      },
+      "canonical_json": "{\"a\":null,\"b\":true,\"c\":false,\"d\":\"\",\"e\":[],\"f\":{}}",
+      "sha256": "bae3ac5be322c676b743ae9c63d2ec3bd43e79b3d17a3252748aee65336a79c5"
+    },
+    {
+      "name": "numbers_int_fraction_exp",
+      "input": {
+        "z": 0,
+        "n": -1,
+        "max": 9007199254740991,
+        "pi": 3.14159,
+        "tiny": 0.000001,
+        "big": 1e+21
+      },
+      "canonical_json": "{\"big\":1e+21,\"max\":9007199254740991,\"n\":-1,\"pi\":3.14159,\"tiny\":0.000001,\"z\":0}",
+      "sha256": "8104ca5601ce219c7eb0255795f057644ca69537b607cda54c360a073c68f8df"
+    },
+    {
+      "name": "utf16_key_order",
+      "input": {
+        "ÿ": 2,
+        "a": 1,
+        "B": 0,
+        "\u0001": -1
+      },
+      "canonical_json": "{\"\\u0001\":-1,\"B\":0,\"a\":1,\"ÿ\":2}",
+      "sha256": "f0c24b7c68c90a4433e073ad642a2ad09cb1477478174fd1c4fd52dd9b8be0cb"
+    }
+  ],
+  "timestamp_normalization_cases": [
+    {
+      "input": "2026-12-28T21:30:00+05:30",
+      "expected_utc_ms": "2026-12-28T16:00:00.000Z"
+    },
+    {
+      "input": "2028-02-29T23:59:59.999Z",
+      "expected_utc_ms": "2028-02-29T23:59:59.999Z"
+    },
+    {
+      "input": "2026-01-01T00:00:00Z",
+      "expected_utc_ms": "2026-01-01T00:00:00.000Z"
+    }
+  ]
+}

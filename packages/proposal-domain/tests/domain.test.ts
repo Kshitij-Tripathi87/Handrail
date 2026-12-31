@@ -3,9 +3,11 @@ import {
   assertProductionSecretsSafe,
   generateAgentToken,
   generateEdgeToken,
+  hashAuditEventV2,
   parseAgentToken,
   parseEdgeToken,
   timingSafeStringEqual,
+  toPgIso,
   validateWebhookUrl,
   verifyTokenHash,
 } from "../src/index.js";
@@ -51,5 +53,38 @@ describe("@handrail/proposal-domain security primitives", () => {
       expect(() => validateWebhookUrl(blocked), `expected ${blocked} to be blocked`).toThrow();
     }
     expect(validateWebhookUrl("https://hooks.example.com/handrail").hostname).toBe("hooks.example.com");
+  });
+
+  it("preserves exact millisecond precision when normalizing pg Date instances via toPgIso", () => {
+    // node-postgres returns JS Date instances for timestamptz columns; String(date) strips milliseconds.
+    const pgReturnedDate = new Date("2026-12-28T16:10:00.250Z");
+    expect(toPgIso(pgReturnedDate)).toBe("2026-12-28T16:10:00.250Z");
+    expect(toPgIso("2026-12-28T16:10:01.500Z")).toBe("2026-12-28T16:10:01.500Z");
+
+    const digestOriginal = hashAuditEventV2({
+      tenantId: "11111111-1111-4111-8111-111111111111",
+      aggregateId: "22222222-2222-4222-8222-222222222222",
+      eventId: "33333333-3333-4333-8333-333333333333",
+      sequence: 1,
+      eventType: "proposal.created",
+      actorId: "agent-pg-1",
+      actorRole: "agent",
+      payload: { customer_id: "cus_101", support_tier: "priority" },
+      previousDigest: null,
+      occurredAt: "2026-12-28T16:10:00.250Z",
+    });
+    const digestAfterPgRoundTrip = hashAuditEventV2({
+      tenantId: "11111111-1111-4111-8111-111111111111",
+      aggregateId: "22222222-2222-4222-8222-222222222222",
+      eventId: "33333333-3333-4333-8333-333333333333",
+      sequence: 1,
+      eventType: "proposal.created",
+      actorId: "agent-pg-1",
+      actorRole: "agent",
+      payload: { customer_id: "cus_101", support_tier: "priority" },
+      previousDigest: null,
+      occurredAt: toPgIso(pgReturnedDate),
+    });
+    expect(digestAfterPgRoundTrip).toBe(digestOriginal);
   });
 });

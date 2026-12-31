@@ -1,0 +1,226 @@
+{
+  "description": "Independent RFC 9162 binary Merkle tree golden test vectors and Handrail privacy-preserving leaf commitment vector (ADR-015, D2.1).",
+  "rfc_reference": "RFC 9162 (Experimental) section 2.1 algorithmic reference only",
+  "raw_leaf_hex_inputs": [
+    "",
+    "00",
+    "10",
+    "2021",
+    "303132",
+    "40414243",
+    "5051525354",
+    "606162636465"
+  ],
+  "leaf_hashes": [
+    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+    "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+    "0298d122906dcfc10892cb53a73992fc5b9f493ea4c9badb27b791b4127a7fe7",
+    "07506a85fd9dd2f120eb694f86011e5bb4662e5c415a62917033d4a9624487e7",
+    "1aacd70936b2bd3f244450d4f545e94a426eadd739ddf04ec52e0319cc12c6f5",
+    "4271a26be0d8a84f0bd54c8c302e7cb3a3b5d1fa6780a40bcce2873477dab658",
+    "01ccb341c1578b00371602a5afca19664ecb9c4e6a0a1586f98a675efe15570c",
+    "1bc79ec0a5212c77b88347e9887ea41456ff0b2f03b8ebe7baf677057b368cea"
+  ],
+  "roots_by_size": {
+    "0": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "1": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+    "2": "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+    "3": "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+    "4": "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+    "5": "712c6b3ad4815bb9efd1ff8349a398e46fee6f235042d73c02fd382a1d8cf1f6",
+    "6": "418db7f10a828dd945115e233576b2f60d9a5ddab3ef6c8bfea5d42ab8311b48",
+    "7": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+    "8": "1e28c5448b9a734b88692cc974c0defa69e6738c3c427464f3484ec04a4e9608"
+  },
+  "inclusion_proofs": [
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 0,
+      "treeSize": 1,
+      "leafHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "rootHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "hashes": []
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 0,
+      "treeSize": 2,
+      "leafHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "rootHash": "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+      "hashes": [
+        "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 1,
+      "treeSize": 2,
+      "leafHash": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+      "rootHash": "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+      "hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 2,
+      "treeSize": 3,
+      "leafHash": "0298d122906dcfc10892cb53a73992fc5b9f493ea4c9badb27b791b4127a7fe7",
+      "rootHash": "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+      "hashes": [
+        "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 4,
+      "treeSize": 5,
+      "leafHash": "1aacd70936b2bd3f244450d4f545e94a426eadd739ddf04ec52e0319cc12c6f5",
+      "rootHash": "712c6b3ad4815bb9efd1ff8349a398e46fee6f235042d73c02fd382a1d8cf1f6",
+      "hashes": [
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 4,
+      "treeSize": 7,
+      "leafHash": "1aacd70936b2bd3f244450d4f545e94a426eadd739ddf04ec52e0319cc12c6f5",
+      "rootHash": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+      "hashes": [
+        "4271a26be0d8a84f0bd54c8c302e7cb3a3b5d1fa6780a40bcce2873477dab658",
+        "01ccb341c1578b00371602a5afca19664ecb9c4e6a0a1586f98a675efe15570c",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 6,
+      "treeSize": 7,
+      "leafHash": "01ccb341c1578b00371602a5afca19664ecb9c4e6a0a1586f98a675efe15570c",
+      "rootHash": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+      "hashes": [
+        "8b7e251ec95458dab539523fbf261273e56d1a8f7dc07fd37fc40960ec6720be",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-inclusion-proof.v1",
+      "logId": "handrail-log-v1",
+      "leafIndex": 7,
+      "treeSize": 8,
+      "leafHash": "1bc79ec0a5212c77b88347e9887ea41456ff0b2f03b8ebe7baf677057b368cea",
+      "rootHash": "1e28c5448b9a734b88692cc974c0defa69e6738c3c427464f3484ec04a4e9608",
+      "hashes": [
+        "01ccb341c1578b00371602a5afca19664ecb9c4e6a0a1586f98a675efe15570c",
+        "8b7e251ec95458dab539523fbf261273e56d1a8f7dc07fd37fc40960ec6720be",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    }
+  ],
+  "consistency_proofs": [
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 1,
+      "secondTreeSize": 1,
+      "firstRootHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "secondRootHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "hashes": []
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 1,
+      "secondTreeSize": 2,
+      "firstRootHash": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "secondRootHash": "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+      "hashes": [
+        "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 2,
+      "secondTreeSize": 4,
+      "firstRootHash": "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+      "secondRootHash": "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+      "hashes": [
+        "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 3,
+      "secondTreeSize": 7,
+      "firstRootHash": "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+      "secondRootHash": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+      "hashes": [
+        "0298d122906dcfc10892cb53a73992fc5b9f493ea4c9badb27b791b4127a7fe7",
+        "07506a85fd9dd2f120eb694f86011e5bb4662e5c415a62917033d4a9624487e7",
+        "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+        "77f3dfd9d69498b7f98f3b8635251e4c5e83aac51fe7c03c3a95b3b12d32ff36"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 4,
+      "secondTreeSize": 7,
+      "firstRootHash": "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+      "secondRootHash": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+      "hashes": [
+        "77f3dfd9d69498b7f98f3b8635251e4c5e83aac51fe7c03c3a95b3b12d32ff36"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 5,
+      "secondTreeSize": 8,
+      "firstRootHash": "712c6b3ad4815bb9efd1ff8349a398e46fee6f235042d73c02fd382a1d8cf1f6",
+      "secondRootHash": "1e28c5448b9a734b88692cc974c0defa69e6738c3c427464f3484ec04a4e9608",
+      "hashes": [
+        "1aacd70936b2bd3f244450d4f545e94a426eadd739ddf04ec52e0319cc12c6f5",
+        "4271a26be0d8a84f0bd54c8c302e7cb3a3b5d1fa6780a40bcce2873477dab658",
+        "c72ff416887881869b5dd6d7bfc7888dbaa0317c265120e0817f32622e885ba3",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    },
+    {
+      "protocolVersion": "handrail.merkle-consistency-proof.v1",
+      "logId": "handrail-log-v1",
+      "firstTreeSize": 6,
+      "secondTreeSize": 7,
+      "firstRootHash": "418db7f10a828dd945115e233576b2f60d9a5ddab3ef6c8bfea5d42ab8311b48",
+      "secondRootHash": "3d7a7808ac7c95d113201477e1ce07fdc7249adff455ffc6457262423205b56f",
+      "hashes": [
+        "8b7e251ec95458dab539523fbf261273e56d1a8f7dc07fd37fc40960ec6720be",
+        "01ccb341c1578b00371602a5afca19664ecb9c4e6a0a1586f98a675efe15570c",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+      ]
+    }
+  ],
+  "privacy_leaf_commitment": {
+    "opening": {
+      "protocol": "handrail.checkpoint-leaf.v1",
+      "tenantId": "11111111-1111-4111-8111-111111111111",
+      "aggregateId": "22222222-2222-4222-8222-222222222222",
+      "sequence": 2,
+      "eventDigest": "e89a9d3f82080bad56819bd7059ac22ae78b663ed0acbe41722a85bf77801138",
+      "hashVersion": "v2",
+      "checkpointId": "88888888-8888-4888-8888-888888888801",
+      "nonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "leaf_hash": "f40bdcad57c6017e5ed082180ca111e8156692064bce564c50ac78d0c88f89ef"
+  }
+}

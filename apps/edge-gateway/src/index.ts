@@ -305,10 +305,11 @@ async function main() {
 
   const shutdown = async () => {
     const res = await pool.stop();
+    const recovery = gateway.getLocalRecoveryMetrics();
     await closeTargetConnection().catch(() => undefined);
     localStore.close();
-    console.log(JSON.stringify({ ts: new Date().toISOString(), edgeId, event: "shutdown", ...res }));
-    process.exit(0);
+    console.log(JSON.stringify({ ts: new Date().toISOString(), edgeId, event: "shutdown", ...res, ...recovery }));
+    process.exit(res.drainedCleanly && res.remainingInFlight === 0 ? 0 : 1);
   };
   process.once("SIGTERM", () => void shutdown());
   process.once("SIGINT", () => void shutdown());

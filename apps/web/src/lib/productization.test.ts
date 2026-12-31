@@ -1,10 +1,24 @@
 // @vitest-environment jsdom
+import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { assessEdgeConnection, edgeStatus } from "./edgeStatus";
 import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart } from "./sdkSnippets";
-import { buildPortableEvidenceBundle, verifyEvidenceBundleInBrowser } from "./evidenceBundle";
+import {
+  buildPortableEvidenceBundle,
+  computeCheckpointLeafHashBrowser,
+  verifyEvidenceBundleInBrowser,
+  verifyMerkleInclusionProofBrowser,
+} from "./evidenceBundle";
 import type { EdgeCredentialInfo, EdgeGatewayInfo, ProposalDetailResponse, ProposalEventRow } from "../api";
-import { canonicalizeJson } from "@handrail/contracts";
+import {
+  canonicalizeJson,
+  type CheckpointLeafOpeningV1,
+  type EvidenceBundleV2,
+  type EvidenceTrustStoreV1,
+  type MerkleInclusionProofV1,
+} from "@handrail/contracts";
 
 const NOW = Date.parse("2026-12-28T10:00:00.000Z");
 
@@ -204,5 +218,309 @@ describe("Portable evidence bundle builder & offline browser verifier", () => {
     const badReport = await verifyEvidenceBundleInBrowser(JSON.stringify(corrupted));
     expect(badReport.ok).toBe(false);
     expect(badReport.manifestStatus).toBe("invalid");
+  });
+
+  it("verifies cross-package v2 golden vectors in browser WebCrypto and rejects metadata tampering or v2->v1 downgrade", async () => {
+    const vectors = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/audit-event-v2-vectors.json"),
+        "utf8"
+      )
+    ) as {
+      v2_chain: ProposalEventRow[];
+      v1_to_v2_upgrade_chain: ProposalEventRow[];
+    };
+
+    const report = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({
+        proposal: { id: vectors.v2_chain[0].aggregate_id, tenant_id: vectors.v2_chain[0].tenant_id },
+        events: vectors.v2_chain,
+      })
+    );
+    expect(report.ok).toBe(true);
+    expect(report.chainValid).toBe(true);
+    expect(report.hashVersions).toEqual(["v2"]);
+    expect(report.v2Events).toBe(2);
+    expect(report.legacyV1Events).toBe(0);
+
+    // Mutate actor_id on v2 event -> browser verifier MUST fail
+    const tamperedActor = vectors.v2_chain.map((ev, idx) =>
+      idx === 0 ? { ...ev, actor_id: "spoofed-actor" } : ev
+    );
+    const badActor = await verifyEvidenceBundleInBrowser(JSON.stringify({ events: tamperedActor }));
+    expect(badActor.ok).toBe(false);
+    expect(badActor.chainValid).toBe(false);
+    expect(badActor.brokenAtSequence).toBe(1);
+
+    // Monotonic v1 -> v2 upgrade verifies and flags legacy v1 count honestly
+    const upgradeReport = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({ events: vectors.v1_to_v2_upgrade_chain })
+    );
+    expect(upgradeReport.ok).toBe(true);
+    expect(upgradeReport.hashVersions).toEqual(["v1", "v2"]);
+    expect(upgradeReport.legacyV1Events).toBe(1);
+    expect(upgradeReport.v2Events).toBe(1);
+    expect(upgradeReport.limitations.join(" ")).toMatch(/legacy v1/i);
+
+    // Expanded Unicode / escaping / numeric / empty-container / leap-day edge-case vector verifies in WebCrypto
+    const fullVectors = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/audit-event-v2-vectors.json"),
+        "utf8"
+      )
+    ) as { v2_edge_case_event: ProposalEventRow };
+    const edgeReport = await verifyEvidenceBundleInBrowser(
+      JSON.stringify({ events: [fullVectors.v2_edge_case_event] })
+    );
+    expect(edgeReport.ok).toBe(true);
+    expect(edgeReport.chainValid).toBe(true);
+    expect(edgeReport.v2Events).toBe(1);
+  });
+
+  it("matches RFC 9162 golden vectors and verifies anchored EvidenceBundleV2 + EvidenceTrustStoreV1 via Web Crypto Ed25519", async () => {
+    const merkleVec = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/merkle-rfc9162-vectors.json"),
+        "utf8"
+      )
+    ) as {
+      inclusion_proofs: MerkleInclusionProofV1[];
+      privacy_leaf_commitment: { opening: CheckpointLeafOpeningV1; leaf_hash: string };
+    };
+    const eventVec = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/verify/fixtures/audit-event-v2-vectors.json"),
+        "utf8"
+      )
+    ) as { v2_chain: ProposalEventRow[] };
+
+    // Shared RFC 9162 inclusion proof & privacy leaf commitment golden parity
+    for (const p of merkleVec.inclusion_proofs) {
+      expect(await verifyMerkleInclusionProofBrowser(p)).toEqual({ ok: true });
+    }
+    expect(await computeCheckpointLeafHashBrowser(merkleVec.privacy_leaf_commitment.opening)).toBe(
+      merkleVec.privacy_leaf_commitment.leaf_hash
+    );
+
+    // Construct a complete signed EvidenceBundleV2 + independently signed EvidenceTrustStoreV1
+    const rootKp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const cpKp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const witKp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    const opening = merkleVec.privacy_leaf_commitment.opening;
+    const leafHash = merkleVec.privacy_leaf_commitment.leaf_hash;
+    const issuedAt = "2026-12-29T08:00:00.000Z";
+    const unsignedSth = {
+      protocolVersion: "handrail.signed-tree-head.v1" as const,
+      logId: "handrail-log-browser-test",
+      treeSize: 1,
+      rootHash: leafHash,
+      issuedAt,
+      keyId: "evcp-web-k1",
+      signatureAlgorithm: "ED25519_SHA_512" as const,
+    };
+    const sthSig = nodeSign(
+      null,
+      Buffer.from(`handrail.signed-tree-head.v1\n${canonicalizeJson(unsignedSth)}`, "utf8"),
+      cpKp.privateKey
+    ).toString("base64");
+
+    const unsignedWitness = {
+      protocolVersion: "handrail.witness-receipt.v1" as const,
+      witnessId: "witness-ext-web",
+      trustDomain: "independent_external" as const,
+      logId: "handrail-log-browser-test",
+      treeSize: 1,
+      rootHash: leafHash,
+      previousTreeSize: 0,
+      previousRootHash: null,
+      consistencyVerified: true as const,
+      witnessedAt: "2026-12-29T08:00:01.000Z",
+      keyId: "wit-web-k1",
+      signatureAlgorithm: "ED25519_SHA_512" as const,
+    };
+    const witSig = nodeSign(
+      null,
+      Buffer.from(`handrail.witness-receipt.v1\n${canonicalizeJson(unsignedWitness)}`, "utf8"),
+      witKp.privateKey
+    ).toString("base64");
+
+    const unsignedTrust = {
+      schema_version: 1 as const,
+      protocol_version: "handrail.evidence-trust-store.v1" as const,
+      store_version: 1,
+      issued_at: issuedAt,
+      root_key_id: "root-web-k1",
+      root_public_key_pem: rootKp.publicKey,
+      checkpoint_keys: [
+        {
+          kid: "evcp-web-k1",
+          public_key_pem: cpKp.publicKey,
+          purpose: "evidence_checkpoint" as const,
+          algorithm: "ED25519_SHA_512" as const,
+          status: "active" as const,
+          not_before: null,
+          not_after: null,
+          revoked_at: null,
+          compromised_at: null,
+        },
+      ],
+      witness_keys: [
+        {
+          kid: "wit-web-k1",
+          witness_id: "witness-ext-web",
+          trust_domain: "independent_external" as const,
+          public_key_pem: witKp.publicKey,
+          algorithm: "ED25519_SHA_512" as const,
+          status: "active" as const,
+          not_before: null,
+          not_after: null,
+          revoked_at: null,
+          compromised_at: null,
+        },
+      ],
+      signature_algorithm: "ED25519_SHA_512" as const,
+    };
+    const trustStore: EvidenceTrustStoreV1 = {
+      ...unsignedTrust,
+      signature: nodeSign(
+        null,
+        Buffer.from(`handrail.evidence-trust-store.v1\n${canonicalizeJson(unsignedTrust)}`, "utf8"),
+        rootKp.privateKey
+      ).toString("base64"),
+    };
+
+    const unsignedBundle = {
+      schema_version: 2 as const,
+      export: {
+        export_id: "11111111-1111-4111-8111-111111111111",
+        exported_at: issuedAt,
+        protocol_version: "handrail.evidence-bundle.v2" as const,
+        producer: "Handrail" as const,
+        integrity_mode: "STANDARD" as const,
+      },
+      proposal: {
+        id: opening.aggregateId,
+        tenant_id: opening.tenantId,
+        action: "customer.set_support_tier@1",
+        action_name: "customer.set_support_tier",
+        action_version: 1,
+        environment_id: "env-shadow",
+        environment: "pilot-shadow",
+        mode: "shadow" as const,
+        status: "PROPOSED",
+        terminal_reason: null,
+        decision_source: "policy",
+        reconciliation_required: false,
+        parameters: { customer_id: "cus_101", support_tier: "priority" },
+        request_digest: "a".repeat(64),
+        preview_digest: "b".repeat(64),
+        target_set_digest: "c".repeat(64),
+        policy_version: 1,
+        policy_digest: "d".repeat(64),
+        expires_at: "2026-12-30T08:00:00.000Z",
+        created_at: issuedAt,
+        updated_at: issuedAt,
+      },
+      approval: null,
+      execution: { source_authenticity: "control_plane_recorded_source_record" as const, receipts: [] },
+      readback: { attempts: [], compensations: [] },
+      events: eventVec.v2_chain,
+      event_chain: {
+        protocols: ["v2" as const],
+        event_count: 2,
+        v2_events: 2,
+        legacy_v1_events: 0,
+        last_sequence: 2,
+        last_digest: eventVec.v2_chain[1].digest,
+        chain_valid: true,
+        broken_at_sequence: null,
+        failure_reason: null,
+      },
+      anchor_status: "ANCHORED" as const,
+      anchored_through_sequence: 2,
+      unanchored_tail_events: 0,
+      anchor: {
+        leafOpening: opening,
+        signedTreeHead: { ...unsignedSth, signature: sthSig },
+        inclusionProof: {
+          protocolVersion: "handrail.merkle-inclusion-proof.v1" as const,
+          logId: "handrail-log-browser-test",
+          leafIndex: 0,
+          treeSize: 1,
+          leafHash,
+          rootHash: leafHash,
+          hashes: [],
+        },
+        consistencyProof: null,
+        archiveRecord: {
+          protocolVersion: "handrail.checkpoint-archive-ref.v1" as const,
+          provider: "local_object_lock_double" as const,
+          bucket: "handrail-worm",
+          objectKey: "checkpoints/log/tree-1.json",
+          versionId: "v-web-1",
+          etag: '"abc"',
+          sha256Checksum: "e".repeat(64),
+          sha256ChecksumBase64: "AAAA",
+          objectLockMode: "COMPLIANCE" as const,
+          retainUntilDate: "2027-03-30T08:00:00.000Z",
+          retentionDays: 90,
+          kmsEncryptionKeyId: "sym-sse-k1",
+          verifiedAt: issuedAt,
+          verifiedReadbackBytes: 512,
+        },
+        witnessReceipt: { ...unsignedWitness, signature: witSig },
+      },
+      checkpoint_key_history: trustStore.checkpoint_keys,
+      witness_key_history: trustStore.witness_keys,
+      trust: {
+        bootstrap_required: true as const,
+        root_fingerprint_sha256: null,
+        trust_store_version: 1,
+        note: "Supply trust store out-of-band.",
+      },
+      limitations: [],
+    };
+    const manifestDigest = await sha256Hex(unsignedBundle);
+    const fullBundle = {
+      ...unsignedBundle,
+      manifest: {
+        algorithm: "SHA-256" as const,
+        canonicalization: "handrail.canonical-json.v1" as const,
+        digest: manifestDigest,
+      },
+    } as unknown as EvidenceBundleV2;
+
+    // 1. Anchored v2 bundle + valid trust store -> VERIFIED_ANCHORED!
+    const okRes = await verifyEvidenceBundleInBrowser(JSON.stringify(fullBundle), {
+      trustStoreJson: JSON.stringify(trustStore),
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.overallStatus).toBe("VERIFIED_ANCHORED");
+    expect(okRes.checkpointStatus).toBe("anchored");
+    expect(okRes.trustStoreVerified).toBe(true);
+    expect(okRes.witnessVerified).toBe(true);
+
+    // 2. Anchored v2 bundle WITHOUT trust store -> UNTRUSTED_KEY_BOOTSTRAP!
+    const noTrustRes = await verifyEvidenceBundleInBrowser(JSON.stringify(fullBundle));
+    expect(noTrustRes.ok).toBe(false);
+    expect(noTrustRes.overallStatus).toBe("UNTRUSTED_KEY_BOOTSTRAP");
+
+    // 3. Tampered manifest -> INVALID!
+    const badManifest = { ...fullBundle, proposal: { ...fullBundle.proposal, status: "APPLIED" } };
+    const badRes = await verifyEvidenceBundleInBrowser(JSON.stringify(badManifest), {
+      trustStoreJson: JSON.stringify(trustStore),
+    });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.manifestStatus).toBe("invalid");
   });
 });

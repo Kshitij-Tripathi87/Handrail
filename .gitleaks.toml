@@ -1,0 +1,11 @@
+title = "Handrail Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public AWS KMS KeySpec enum literal ECC_NIST_EDWARDS25519 (not a secret)"
+regexTarget = "secret"
+regexes = [
+  '''^ECC_NIST_EDWARDS25519$''',
+]

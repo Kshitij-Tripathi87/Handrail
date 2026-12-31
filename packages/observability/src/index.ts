@@ -22,6 +22,27 @@ export const HANDRAIL_CORE_METRICS = [
   "handrail_undo_blocked_total",
   "handrail_reconciliation_required_total",
   "handrail_kill_switch_activations_total",
+  "handrail_checkpoint_outbox_enqueued_total",
+  "handrail_checkpoint_outbox_dispatch_failed_total",
+  "handrail_checkpoint_leaves_appended_total",
+  "handrail_checkpoint_signed_total",
+  "handrail_checkpoint_sign_failed_total",
+  "handrail_checkpoint_archived_total",
+  "handrail_checkpoint_archive_failed_total",
+  "handrail_checkpoint_witnessed_total",
+  "handrail_checkpoint_witness_pending_total",
+  "handrail_checkpoint_fork_detected_total",
+  "handrail_checkpoint_anchored_total",
+  "handrail_checkpoint_degraded_unwitnessed_total",
+  "handrail_checkpoint_reconcile_failed_total",
+  "handrail_evidence_bundle_export_total",
+  "handrail_evidence_chain_invalid_total",
+  "handrail_evidence_proof_verification_failures_total",
+  "handrail_evidence_key_trust_failures_total",
+  "handrail_alert_eval_runs_total",
+  "handrail_alert_eval_failures_total",
+  "handrail_notifications_drained_total",
+  "handrail_worker_tick_errors_total",
 ] as const;
 
 export type HandrailCounterName = (typeof HANDRAIL_CORE_METRICS)[number];
@@ -30,11 +51,12 @@ export type HandrailHistogramName =
   | "handrail_proposal_execution_duration_ms"
   | "handrail_edge_heartbeat_age_ms"
   | "handrail_api_request_duration_ms"
-  | "handrail_model_call_duration_ms";
+  | "handrail_model_call_duration_ms"
+  | "handrail_evidence_bundle_export_duration_ms";
 
 export const DEFAULT_HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
 
-const FORBIDDEN_ATTR_PATTERN = /(email|phone|payment|secret|token|password|authorization|cookie|preimage)/i;
+const FORBIDDEN_ATTR_PATTERN = /(email|phone|payment|secret|token|password|authorization|cookie|preimage|nonce)/i;
 const SENSITIVE_VALUE_PATTERN = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|edg|del|inv)_[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,})\b/i;
 
 const HIGH_CARDINALITY_LABEL_KEYS = new Set([

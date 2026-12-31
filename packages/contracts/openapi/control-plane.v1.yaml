@@ -25,7 +25,12 @@ components:
       type: apiKey
       in: cookie
       name: handrail_cp_session
-      description: Signed HTTP-only OIDC observer session cookie (30-min TTL).
+      description: Signed HTTP-only human session cookie (30-min TTL).
+    CsrfToken:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+      description: CSRF token returned by GET /auth/csrf for cookie-authenticated state changes.
   schemas:
     ErrorResponse:
       type: object
@@ -147,6 +152,133 @@ components:
         status: { $ref: "#/components/schemas/ProposalState" }
         request_digest: { type: string }
         duplicate: { type: boolean }
+    LocalLoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        username: { type: string, minLength: 1 }
+        password: { type: string, format: password, writeOnly: true }
+      description: Local development login only; this endpoint is disabled in production.
+    LocalRegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        password: { type: string, format: password, minLength: 12, maxLength: 128, writeOnly: true }
+      description: Local development self-serve account registration; strictly disabled in production.
+    LocalLoginResponse:
+      type: object
+      required: [id, tenant_id, role, mfa_verified, subject]
+      properties:
+        id: { type: string }
+        tenant_id: { type: string, format: uuid }
+        role: { type: string }
+        mfa_verified: { type: boolean }
+        subject: { type: string }
+    PolicyRuleSetV2:
+      type: object
+      additionalProperties: false
+      required: [schema_version, policy_id, version, environment, valid_until, default_decision, rules]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        policy_id: { type: string, minLength: 1 }
+        version: { type: integer, minimum: 1 }
+        environment: { type: string, minLength: 1 }
+        valid_until: { type: string, format: date-time }
+        default_decision: { type: string, const: deny }
+        rules:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [action, decision]
+            properties:
+              action: { type: string, minLength: 1 }
+              allowed_environments:
+                type: array
+                items: { type: string, minLength: 1 }
+              max_rows_override: { type: integer, minimum: 1 }
+              decision: { type: string, enum: [allow, deny, require_approval] }
+              approver_role: { type: string, minLength: 1, default: reviewer }
+              approval_ttl_seconds: { type: integer, minimum: 1, default: 900 }
+    KillSwitchRequest:
+      type: object
+      required: [active]
+      properties:
+        active: { type: boolean }
+        reason: { type: string }
+    WebhookSubscriptionRequest:
+      type: object
+      required: [url, secret]
+      properties:
+        url: { type: string, format: uri }
+        secret: { type: string, minLength: 1, writeOnly: true }
+    BillingCheckoutRequest:
+      type: object
+      additionalProperties: false
+      required: [plan_code]
+      properties:
+        provider: { type: string, minLength: 1, maxLength: 64, default: razorpay }
+        plan_code: { type: string, minLength: 1, maxLength: 64 }
+        currency: { type: string, enum: [INR, USD], default: INR }
+        seat_count: { type: integer, minimum: 1, maximum: 10000 }
+        customer_email: { type: string, format: email }
+    BillingCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        cancel_at_period_end: { type: boolean, default: true }
+        reason: { type: string, minLength: 3, maxLength: 500, default: Customer requested cancellation }
+    AlertRuleType:
+      type: string
+      enum:
+        - edge_offline
+        - dlq_non_empty
+        - reconciliation_required
+        - approval_sla_breach
+        - approval_expiring
+        - edge_credential_expiring
+        - policy_denial_spike
+        - evidence_chain_invalid
+        - checkpoint_unanchored_backlog
+        - witness_stale_or_fork
+        - kill_switch_engaged
+    CreateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [name, rule_type]
+      properties:
+        name: { type: string, minLength: 3, maxLength: 120 }
+        environment_id: { type: [string, "null"], format: uuid }
+        rule_type: { $ref: "#/components/schemas/AlertRuleType" }
+        severity: { type: string, enum: [critical, warning, info], default: warning }
+        threshold: { type: integer, minimum: 1, maximum: 100000, default: 1 }
+        window_minutes: { type: integer, minimum: 1, maximum: 10080, default: 15 }
+        routing_channel: { type: string, minLength: 1, maxLength: 120, default: console_inbox }
+        enabled: { type: boolean, default: true }
+    UpdateAlertRuleRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 3, maxLength: 120 }
+        severity: { type: string, enum: [critical, warning, info] }
+        threshold: { type: integer, minimum: 1, maximum: 100000 }
+        window_minutes: { type: integer, minimum: 1, maximum: 10080 }
+        routing_channel: { type: string, minLength: 1, maxLength: 120 }
+        enabled: { type: boolean }
+        expected_updated_at: { type: string, format: date-time, description: Optional optimistic-concurrency guard (returns 409 STATE_CONFLICT on mismatch). }
+    UpdateIncidentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [open, investigating, mitigated, resolved] }
+        severity: { type: string, enum: [sev1_critical, sev2_high, sev3_medium, sev4_low] }
+        owner_user_id: { type: [string, "null"], format: uuid }
+        resolution_summary: { type: [string, "null"], maxLength: 2000 }
+        reason: { type: string, minLength: 3, maxLength: 500, default: Updated incident status }
+        expected_updated_at: { type: string, format: date-time, description: Optional optimistic-concurrency guard (returns 409 STATE_CONFLICT on mismatch). }
 paths:
   /health:
     get:
@@ -173,9 +305,30 @@ paths:
   /auth/oidc/start:
     get:
       summary: Initiate OIDC Authorization Code + PKCE (S256) login
+      parameters:
+        - name: return_to
+          in: query
+          required: false
+          schema: { type: string, maxLength: 256 }
+          description: Optional relative in-app return path (sanitized against open redirects).
       responses:
         "302":
           description: Redirect to configured OIDC issuer authorization endpoint
+        "429":
+          description: Authentication rate limit exceeded
+  /auth/oidc/step-up:
+    get:
+      summary: Initiate fresh IdP MFA step-up ceremony (prompt=login, max_age=0)
+      parameters:
+        - name: return_to
+          in: query
+          required: false
+          schema: { type: string, maxLength: 256 }
+      responses:
+        "302":
+          description: Redirect to configured OIDC issuer authorization endpoint with fresh login/MFA
+        "429":
+          description: Authentication rate limit exceeded
   /auth/oidc/callback:
     get:
       summary: Complete OIDC callback and issue a session bound to the configured tenant identity
@@ -195,6 +348,43 @@ paths:
           description: Session established and redirected to /
         "401":
           description: Invalid state, nonce, issuer, audience, expiry, or signature
+  /auth/register:
+    post:
+      summary: Register a local development identity account (disabled in production)
+      description: Strictly disabled in NODE_ENV=production. Requires CSRF token and strong password.
+      security: [{ CsrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LocalRegisterRequest" }
+      responses:
+        "201": { description: Local development identity created and unbound session established }
+        "400": { description: Invalid email or password fails strength policy }
+        "409": { description: Account with this email already exists }
+        "429": { description: Registration rate limit exceeded }
+        "503": { description: Local registration disabled in production }
+  /auth/login:
+    post:
+      summary: Authenticate a local development user and issue a signed human session cookie
+      description: Disabled in production; production human access uses configured OIDC.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LocalLoginRequest" }
+      responses:
+        "200":
+          description: Local development session established
+          headers:
+            Set-Cookie:
+              description: Signed HTTP-only handrail_cp_session cookie.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LocalLoginResponse" }
+        "401": { description: Invalid credentials }
+        "503": { description: Local login disabled in production }
   /auth/me:
     get:
       summary: Read authenticated human principal and current server-resolved tenant membership roles
@@ -383,6 +573,27 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Environment created with signed initial policy }
+  /v1/environments/{id}/kill-switch:
+    post:
+      summary: Activate or clear an environment emergency kill switch
+      description: Activation stops new dispatch; clearing requires Control Plane administration. This endpoint never enables Gate G7.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KillSwitchRequest" }
+      responses:
+        "200": { description: Kill-switch state updated and affected proposals reported }
+        "400": { description: Missing or invalid active field }
+        "403": { description: Control Plane administrator role required }
   /v1/agents:
     get:
       summary: List registered agent identities (token hashes omitted)
@@ -394,6 +605,21 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Agent registered }
+  /v1/agents/{id}/revoke:
+    post:
+      summary: Revoke an agent identity and its bearer credential
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Agent credential revoked }
+        "403": { description: Control Plane administrator role required }
+        "404": { description: Agent not found in the active tenant }
   /v1/agent-runs:
     post:
       summary: Create a bounded, durable multi-step agent run
@@ -522,15 +748,65 @@ paths:
         "200": { description: Outbox item re-queued }
   /v1/audit/exports:
     get:
-      summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner)
+      summary: Export redacted audit evidence as JSONL or CSV (auditor/security_admin/org_owner); fails closed with 409 on corrupt chains unless forensic=true
       security: [{ HumanSessionCookie: [] }]
       parameters:
         - name: format
           in: query
           required: false
           schema: { type: string, enum: [jsonl, csv], default: jsonl }
+        - name: forensic
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: When true and stored chain verification fails, returns an explicit INVALID_FORENSIC_ONLY JSON envelope instead of HTTP 409.
       responses:
-        "200": { description: Export payload }
+        "200": { description: Verified export payload (or explicit forensic JSON envelope when forensic=true on a broken chain) }
+        "403": { description: Auditor, security_admin, or org_owner role required }
+        "409": { description: Persisted event hash chain failed integrity verification (retry with forensic=true for forensic review) }
+  /v1/evidence/keys:
+    get:
+      summary: List historical Ed25519 signing public keys with purpose and lifecycle metadata for offline evidence verification (auditor/security_admin/org_owner)
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Public key history and out-of-band trust bootstrap disclosure }
+        "401": { description: Unauthenticated }
+        "403": { description: Auditor, security_admin, or org_owner role required }
+  /v1/evidence/status:
+    get:
+      summary: Bounded batched five-truths evidence assurance status lookup for up to 50 tenant-scoped proposals (avoids N+1 queries)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: proposal_ids
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2000 }
+          description: Comma-separated list of 1 to 50 proposal IDs. Cross-tenant or unknown IDs are omitted without disclosing existence.
+      responses:
+        "200": { description: Map of proposal_id to ProposalEvidenceStatusSummary containing all five separate evidence truths }
+        "400": { description: Missing, malformed, or oversized proposal_ids list }
+        "401": { description: Unauthenticated }
+  /v1/change-proposals/{id}/evidence-bundle:
+    get:
+      summary: Server-side deterministic redacted EvidenceBundleV2 export with stored D2 checkpoint/Merkle/witness proofs and five-truths summary
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: forensic
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Elevated security_admin/org_owner-only opt-in to export a corrupted chain marked INVALID_FORENSIC_ONLY instead of HTTP 409.
+      responses:
+        "200": { description: EvidenceBundleV2 JSON payload with private/no-store cache control and attachment filename }
+        "401": { description: Unauthenticated }
+        "403": { description: Auditor, security_admin, or org_owner role required (security_admin/org_owner for forensic=true) }
+        "404": { description: Proposal not found within authenticated tenant scope }
+        "409": { description: Standard export blocked because persisted audit event chain failed integrity verification }
+        "429": { description: Per-principal evidence export rate limit exceeded }
   /edge/v1/keys:
     get:
       summary: Fetch Ed25519 verification public keys by kid
@@ -793,6 +1069,65 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Tenant usage summary }
+  /v1/organizations/{id}/billing/checkout:
+    post:
+      summary: Start a provider checkout for a versioned tenant plan
+      description: Checkout is pending until a verified provider webhook or reconciliation updates entitlements. Billing never grants execution authority.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingCheckoutRequest" }
+      responses:
+        "200": { description: Provider checkout session created and persisted as pending }
+        "403": { description: Organization owner role required }
+        "404": { description: Organization or billing plan not found }
+        "503": { description: Configured billing provider or durable billing storage unavailable }
+  /v1/organizations/{id}/billing/reconcile:
+    post:
+      summary: Reconcile the tenant subscription with the configured payment provider
+      description: Records provider state and drift; it does not itself confirm settlement or enable target writes.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Provider state reconciled and drift result recorded }
+        "403": { description: Organization owner or security administrator role required }
+        "409": { description: No linked provider subscription to reconcile }
+        "503": { description: Provider or durable billing storage unavailable }
+  /v1/organizations/{id}/billing/cancel:
+    post:
+      summary: Request immediate or period-end subscription cancellation
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingCancelRequest" }
+      responses:
+        "200": { description: Cancellation request recorded and provider cancellation requested when configured }
+        "403": { description: Organization owner role required }
+        "503": { description: Durable billing storage unavailable }
   /v1/organizations/{id}/subscription:
     get:
       summary: View tenant subscription, plan entitlements, and read-only Gate G7 readiness
@@ -857,6 +1192,41 @@ paths:
       security: [{ HumanSessionCookie: [] }]
       responses:
         "201": { description: Organization provisioned and bound to active session }
+  /v1/policies/{id}/versions:
+    get:
+      summary: List immutable signed policy versions for a tenant-scoped environment (newest first)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Signed policy version history and rulesets }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/policies/{id}/publish:
+    post:
+      summary: Validate, sign, and publish the next deterministic policy version
+      description: Requires policy_admin or org_owner; publication invalidates open proposals approved against an older policy version.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicyRuleSetV2" }
+      responses:
+        "200": { description: Signed policy published and affected proposals invalidated }
+        "400": { description: Invalid policy ruleset }
+        "403": { description: Policy administrator or organization owner role required }
+        "404": { description: Environment not found }
   /v1/policies/{id}/simulate:
     post:
       summary: Deterministically simulate active or draft policy evaluation without side effects
@@ -879,6 +1249,22 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Notification delivery log (never returns raw tokens) }
+  /v1/webhooks/subscriptions:
+    post:
+      summary: Register an authenticated outbound webhook subscription
+      description: URL policy and secret handling are enforced by the service; the supplied signing secret is write-only.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionRequest" }
+      responses:
+        "200": { description: Webhook subscription registered }
+        "400": { description: URL and secret are required or URL policy rejected the endpoint }
+        "403": { description: Organization owner or security administrator role required }
   /v1/billing/webhooks/{provider}:
     post:
       summary: Receive cryptographically signed provider billing webhook (idempotently deduplicated; never enables G7)
@@ -890,3 +1276,291 @@ paths:
       responses:
         "200": { description: Verified webhook processed }
         "401": { description: Invalid signature or stale timestamp }
+  /v1/console/overview:
+    get:
+      summary: Tenant-scoped operational command center overview (KPIs, activity buckets, attention items, health, Five-Truths evidence aggregate)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: range
+          in: query
+          required: false
+          schema: { type: string, enum: [24h, 7d, 30d, all], default: 24h }
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Reconciled tenant-scoped overview metrics and operational signals }
+        "400": { description: Invalid window or query parameter }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/console/attention:
+    get:
+      summary: Prioritized deterministic operational attention items and pending approval count for the active tenant
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Prioritized attention items }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/activity:
+    get:
+      summary: Paginated tenant-scoped operational activity feed mapped from immutable audit events
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: event_type
+          in: query
+          required: false
+          schema: { type: string }
+        - name: q
+          in: query
+          required: false
+          schema: { type: string }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200": { description: Tenant-scoped operational activity page }
+        "400": { description: Invalid pagination or filter parameter }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/integrations:
+    get:
+      summary: List tenant-scoped registered connector manifests, connector health, and the validated beta connector catalog
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Tenant integrations and beta catalog }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+    post:
+      summary: Register a tenant-scoped integration manifest (starts unverified; rejects raw secrets; capabilities.mutate=false)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Integration manifest registered in unverified state }
+        "400": { description: Invalid payload or raw secret detected in secret_ref/display_name }
+        "403": { description: Organization owner or security administrator with fresh MFA required }
+        "404": { description: Target environment not found in active tenant }
+  /v1/integrations/{id}:
+    get:
+      summary: Inspect a single tenant-scoped integration manifest and connector capabilities
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Integration record and manifest specification }
+        "404": { description: Integration not found in active tenant }
+    delete:
+      summary: Disconnect a tenant-scoped integration manifest with audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Integration disconnected and audited }
+        "403": { description: Organization owner or security administrator with fresh MFA required }
+        "404": { description: Integration not found in active tenant }
+  /v1/integrations/{id}/test:
+    post:
+      summary: Run an explicit deterministic connector health check against live Edge/agent/IdP telemetry
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Deterministic connector health check result recorded and audited }
+        "401": { description: Unauthenticated }
+        "404": { description: Integration not found in active tenant }
+  /v1/alerts:
+    get:
+      summary: List tenant-scoped alert rules, deduplicated alert instances, 24h alert volume buckets, and noisiest rules
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Deterministic alerts overview }
+        "401": { description: Unauthenticated }
+  /v1/alerts/rules:
+    post:
+      summary: Create a deterministic tenant-scoped alert rule (requires org_owner or security_admin + fresh MFA + CSRF)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Alert rule created and audited }
+        "403": { description: Admin role and fresh MFA required }
+  /v1/alerts/rules/{id}:
+    patch:
+      summary: Update or enable/disable an existing tenant-scoped alert rule
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateAlertRuleRequest" }
+      responses:
+        "200": { description: Alert rule updated and audited }
+        "404": { description: Alert rule not found }
+        "409": { description: Optimistic concurrency mismatch (STATE_CONFLICT) }
+  /v1/alerts/evaluate:
+    post:
+      summary: Run deterministic alert rule evaluation against live tenant telemetry and auto-resolve cleared alerts
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "200": { description: Evaluation summary and refreshed alerts overview }
+  /v1/alerts/{id}/ack:
+    post:
+      summary: Acknowledge a firing alert instance with an immutable audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert acknowledged }
+        "404": { description: Alert not found }
+  /v1/alerts/{id}/silence:
+    post:
+      summary: Temporarily silence an alert instance for a bounded duration with reason and audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert silenced }
+        "403": { description: Admin role and fresh MFA required }
+  /v1/alerts/{id}/resolve:
+    post:
+      summary: Resolve an active alert instance with reason and immutable audit event
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Alert resolved }
+  /v1/incidents:
+    get:
+      summary: List tenant-scoped operational incidents and status aggregates
+      security: [{ HumanSessionCookie: [] }]
+      responses:
+        "200": { description: Incidents list and summary }
+    post:
+      summary: Declare an auditable operational incident (optionally promoted from an alert or proposal)
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      responses:
+        "201": { description: Incident declared with initial timeline entry }
+  /v1/incidents/{id}:
+    get:
+      summary: Fetch an incident record and its full auditable investigation timeline
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Incident details and timeline notes }
+        "404": { description: Incident not found }
+    patch:
+      summary: Transition incident status, severity, owner, or resolution summary with audit trail
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateIncidentRequest" }
+      responses:
+        "200": { description: Incident updated and audited }
+        "404": { description: Incident not found }
+        "409": { description: Optimistic concurrency mismatch (STATE_CONFLICT) }
+  /v1/incidents/{id}/notes:
+    post:
+      summary: Append an auditable investigation note to an incident timeline
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201": { description: Timeline note appended }

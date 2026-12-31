@@ -16,6 +16,7 @@ export const HumanRbacRole = z.enum([
   "security_admin",
   "policy_admin",
   "reviewer",
+  "developer",
   "auditor",
 ]);
 export type HumanRbacRole = z.infer<typeof HumanRbacRole>;
@@ -27,6 +28,7 @@ export const HUMAN_ROLE_PRIORITY: readonly HumanRbacRole[] = [
   "org_owner",
   "policy_admin",
   "reviewer",
+  "developer",
   "auditor",
 ];
 
@@ -120,7 +122,7 @@ export const CreateInvitationRequestSchema = z
     roles: z
       .array(HumanRbacRole)
       .min(1)
-      .max(5)
+      .max(6)
       .refine((arr) => new Set(arr).size === arr.length, "Duplicate roles are not allowed"),
     ttl_hours: z.number().int().min(1).max(168).optional().default(72),
     policy_version: z.number().int().positive().optional(),
@@ -156,7 +158,7 @@ export const SetMemberRolesRequestSchema = z
     roles: z
       .array(HumanRbacRole)
       .min(1)
-      .max(5)
+      .max(6)
       .refine((arr) => new Set(arr).size === arr.length, "Duplicate roles are not allowed"),
     reason: z.string().trim().min(1).max(1000),
     expires_at: z.string().datetime().nullable().optional(),

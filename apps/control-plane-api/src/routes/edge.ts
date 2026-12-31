@@ -132,23 +132,25 @@ export function registerEdgeRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       environmentId: edge.environmentId,
       shadowOnly: edge.shadowOnly,
     });
-    if (payload.outcome === "APPLIED") {
-      telemetry.inc("handrail_executions_applied_total");
-      await recordUsageEventSafe({
-        tenantId: edge.tenantId,
-        idempotencyKey: `execution:${payload.proposal_id}:${payload.lease_id}`,
-        eventType: "execution.verified",
-        eventTime: new Date(clockNow()).toISOString(),
-        source: "edge-gateway",
-        dimensions: { edge_id: edge.edgeId, task_type: payload.task_type },
-      });
-    } else if (payload.outcome === "STALE") telemetry.inc("handrail_executions_stale_total");
-    else if (payload.outcome === "FAILED") telemetry.inc("handrail_executions_failed_total");
-    else if (payload.outcome === "UNDONE") telemetry.inc("handrail_undo_completed_total");
-    else if (payload.outcome === "UNDO_BLOCKED") telemetry.inc("handrail_undo_blocked_total");
-    else if (payload.outcome === "RECONCILIATION_REQUIRED") {
-      telemetry.inc("handrail_reconciliation_required_total");
-      wakeupHub.notify(edge.tenantId, edge.environmentId);
+    if (!result.idempotent_replay) {
+      if (payload.outcome === "APPLIED") {
+        telemetry.inc("handrail_executions_applied_total");
+        await recordUsageEventSafe({
+          tenantId: edge.tenantId,
+          idempotencyKey: `execution:${payload.proposal_id}:${payload.lease_id}`,
+          eventType: "execution.verified",
+          eventTime: new Date(clockNow()).toISOString(),
+          source: "edge-gateway",
+          dimensions: { edge_id: edge.edgeId, task_type: payload.task_type },
+        });
+      } else if (payload.outcome === "STALE") telemetry.inc("handrail_executions_stale_total");
+      else if (payload.outcome === "FAILED") telemetry.inc("handrail_executions_failed_total");
+      else if (payload.outcome === "UNDONE") telemetry.inc("handrail_undo_completed_total");
+      else if (payload.outcome === "UNDO_BLOCKED") telemetry.inc("handrail_undo_blocked_total");
+      else if (payload.outcome === "RECONCILIATION_REQUIRED") {
+        telemetry.inc("handrail_reconciliation_required_total");
+        wakeupHub.notify(edge.tenantId, edge.environmentId);
+      }
     }
     return result;
   });

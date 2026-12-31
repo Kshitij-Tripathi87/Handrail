@@ -1,12 +1,69 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import bcrypt from "bcryptjs";
-import { HandrailError, HUMAN_ROLE_PRIORITY, type RbacRole } from "@handrail/contracts";
+import { z } from "zod";
+import { getHumanPermissions, HandrailError, HUMAN_ROLE_PRIORITY, type RbacRole } from "@handrail/contracts";
 import { timingSafeStringEqual } from "@handrail/proposal-domain";
-import { createPkceTransaction, type OidcPkceTransaction } from "../oidc.js";
-import type { ControlPlaneRouteContext, HumanSession } from "./context.js";
+import { createPkceTransaction, isValidOidcPkceTransaction, sanitizeReturnToPath } from "../oidc.js";
+import {
+  clearHumanSessionCookies,
+  humanSessionCookieOptions,
+  type ControlPlaneRouteContext,
+  type HumanSession,
+} from "./context.js";
+
+const LOCAL_DEV_ISSUER = "https://local-dev.handrail.local";
+// Precomputed once so invalid-username and invalid-password attempts always perform
+// a real bcrypt comparison (closing the username-enumeration timing oracle).
+const DUMMY_BCRYPT_HASH = bcrypt.hashSync("handrail-constant-time-dummy-password-v1", 10);
+
+const LocalLoginRequestSchema = z
+  .object({
+    tenant_id: z.string().uuid().optional(),
+    username: z.string().trim().min(1).max(320),
+    password: z.string().min(1).max(1024),
+  })
+  .strict();
+
+const LocalRegisterRequestSchema = z
+  .object({
+    email: z.string().trim().email().max(320),
+    password: z.string().min(12).max(128),
+  })
+  .strict();
+
+function assertStrongPassword(email: string, password: string): void {
+  if (password.length < 12 || password.length > 128) {
+    throw new HandrailError("INVALID_REQUEST", "Password must be between 12 and 128 characters");
+  }
+  const hasUpper = /[A-Z]/.test(password);
+  const hasLower = /[a-z]/.test(password);
+  const hasDigit = /[0-9]/.test(password);
+  const hasSymbol = /[^A-Za-z0-9]/.test(password);
+  if (!hasUpper || !hasLower || !hasDigit || !hasSymbol) {
+    throw new HandrailError(
+      "INVALID_REQUEST",
+      "Password must include uppercase, lowercase, a number, and a symbol"
+    );
+  }
+  const localPart = email.split("@")[0]?.trim().toLowerCase() ?? "";
+  if (localPart.length >= 3 && password.toLowerCase().includes(localPart)) {
+    throw new HandrailError("INVALID_REQUEST", "Password must not contain your email username");
+  }
+}
 
 export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
-  const { opts, telemetry, oidcClient, clockNow, requireFederatedIdentity, requireHuman, csrfUserInfo } = ctx;
+  const {
+    opts,
+    telemetry,
+    oidcClient,
+    clockNow,
+    requireFederatedIdentity,
+    requireHuman,
+    csrfUserInfo,
+    revokeHumanSession,
+    assertAuthRateLimit,
+  } = ctx;
 
   // ---------------------------------------------------------------------------
   // Health & Auth
@@ -24,17 +81,20 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     return {
       oidc_enabled: Boolean(oidcClient),
       local_login_enabled: !isProd,
+      local_registration_enabled: !isProd,
       production_mode: isProd,
       production_approvals_enabled: Boolean(opts.oidc?.allowProductionApprovals),
       organization_membership_roles_enabled: Boolean(opts.oidc?.allowOrganizationAdministration),
     };
   });
 
-  app.get("/auth/oidc/start", async (_req, reply) => {
+  app.get("/auth/oidc/start", async (req, reply) => {
+    assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
-    const tx = createPkceTransaction(clockNow());
+    const q = req.query as { return_to?: unknown };
+    const tx = createPkceTransaction(clockNow(), undefined, sanitizeReturnToPath(q.return_to));
     const authUrl = await oidcClient.buildAuthorizationUrl(tx);
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
@@ -47,21 +107,46 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     return reply.redirect(authUrl);
   });
 
-  app.get("/auth/oidc/callback", async (req, reply) => {
+  app.get("/auth/oidc/step-up", async (req, reply) => {
+    assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
     if (!oidcClient) {
       throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
     }
-    const q = req.query as { code?: string; state?: string; error?: string; error_description?: string };
+    const q = req.query as { return_to?: unknown };
+    const tx = createPkceTransaction(clockNow(), undefined, sanitizeReturnToPath(q.return_to));
+    const authUrl = await oidcClient.buildAuthorizationUrl(tx, { prompt: "login", maxAge: 0 });
+    reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
+      path: "/auth/oidc",
+      httpOnly: true,
+      signed: true,
+      sameSite: "lax",
+      maxAge: 10 * 60,
+      secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+    });
+    return reply.redirect(authUrl);
+  });
+
+  app.get("/auth/oidc/callback", async (req, reply) => {
+    assertAuthRateLimit(`oidc_cb:${req.ip}`, 30, 60_000);
+    if (!oidcClient) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
+    }
+    const q = req.query as { code?: unknown; state?: unknown; error?: unknown };
+    const rawTx = req.cookies?.["handrail_oidc_tx"];
     reply.clearCookie("handrail_oidc_tx", { path: "/auth/oidc" });
 
     if (q.error) {
-      throw new HandrailError("UNAUTHENTICATED", `OIDC provider error: ${q.error}`);
+      // Do not reflect provider-controlled error strings into the console response.
+      throw new HandrailError("UNAUTHENTICATED", "Sign-in was cancelled or rejected by the identity provider");
     }
-    if (!q.code || !q.state) {
-      throw new HandrailError("INVALID_REQUEST", "OIDC callback requires code and state parameters");
+    if (
+      typeof q.code !== "string" ||
+      q.code.length < 1 ||
+      q.code.length > 4096 ||
+      typeof q.state !== "string"
+    ) {
+      throw new HandrailError("INVALID_REQUEST", "OIDC callback requires a valid authorization code and state");
     }
-
-    const rawTx = req.cookies?.["handrail_oidc_tx"];
     if (!rawTx) {
       throw new HandrailError("UNAUTHENTICATED", "Missing OIDC PKCE transaction cookie");
     }
@@ -70,14 +155,17 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       throw new HandrailError("UNAUTHENTICATED", "Invalid OIDC PKCE transaction signature");
     }
 
-    let tx: OidcPkceTransaction;
+    let parsedTx: unknown;
     try {
-      tx = JSON.parse(unsignedTx.value) as OidcPkceTransaction;
+      parsedTx = JSON.parse(unsignedTx.value) as unknown;
     } catch {
       throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
     }
-
-    if (clockNow() >= tx.expiresAtMs || !timingSafeStringEqual(tx.state, q.state)) {
+    if (!isValidOidcPkceTransaction(parsedTx, clockNow())) {
+      throw new HandrailError("UNAUTHENTICATED", "OIDC PKCE transaction is malformed or expired");
+    }
+    const tx = parsedTx;
+    if (!timingSafeStringEqual(tx.state, q.state)) {
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
@@ -154,7 +242,9 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
     const sessionRole = HUMAN_ROLE_PRIORITY.find((role) => sessionRoles.includes(role)) ?? "auditor";
     const issuedAtMs = clockNow();
+    await revokeHumanSession(req.cpSession, "session_rotated_oidc");
     const sessionPayload: HumanSession = {
+      sessionId: randomUUID(),
       userId: sessionUserId,
       tenantId: sessionTenantId,
       identityId: sessionIdentityId,
@@ -171,14 +261,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       issuedAtMs,
       expiresAtMs: issuedAtMs + 30 * 60 * 1000,
     };
-    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), {
-      path: "/",
-      httpOnly: true,
-      signed: true,
-      sameSite: "lax",
-      maxAge: 30 * 60,
-      secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
-    });
+    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("lax"));
 
     if (req.headers.accept?.includes("application/json")) {
       return {
@@ -188,13 +271,14 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         tenant_id: sessionPayload.tenantId ?? null,
         role: sessionPayload.role ?? null,
         roles: sessionPayload.roles ?? [],
+        permissions: sessionPayload.tenantId ? getHumanPermissions(sessionPayload.roles ?? []) : [],
         mfa_verified: sessionPayload.mfaVerifiedViaIdp,
         synthetic_demo_mfa: Boolean(sessionPayload.syntheticDemoMfa),
         auth_method: "oidc",
         subject: sessionPayload.subject,
       };
     }
-    return reply.redirect("/");
+    return reply.redirect(sanitizeReturnToPath(tx.returnTo));
   });
 
   app.get("/auth/identity", async (req) => {
@@ -217,12 +301,14 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/auth/me", async (req) => {
     const human = await requireHuman(req);
+    const roles = human.roles ?? [human.role];
     return {
       authenticated: true,
       id: human.id,
       tenant_id: human.tenantId,
       role: human.role,
-      roles: human.roles,
+      roles,
+      permissions: getHumanPermissions(roles),
       mfa_verified: human.mfaVerified,
       synthetic_demo_mfa: Boolean(req.cpSession.syntheticDemoMfa),
       auth_method: req.cpSession.authMethod ?? "local_dev",
@@ -235,71 +321,235 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     return { csrfToken: token };
   });
 
-  app.post("/auth/login", async (req, reply) => {
+  app.post("/auth/register", { preHandler: app.csrfProtection }, async (req, reply) => {
     if (process.env.NODE_ENV === "production") {
-      throw new HandrailError("POLICY_UNAVAILABLE", "Local password login is disabled in production; configure a verified identity provider");
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Local account registration is disabled in production; sign in with your configured OIDC identity provider"
+      );
     }
-    const body = req.body as { tenant_id?: string; username?: string; password?: string };
-    if (!body?.tenant_id || !body?.username || !body?.password) {
-      throw new HandrailError("INVALID_REQUEST", "tenant_id, username, and password are required");
+    assertAuthRateLimit(`register:${req.ip}`, 10, 60_000);
+    const parsed = LocalRegisterRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid registration request");
     }
-    const user = await opts.store.getUserBySubject(body.tenant_id, body.username);
-    if (!user || user.status !== "active" || !user.password_hash) {
-      throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+    const emailNormalized = parsed.data.email.trim().toLowerCase();
+    assertStrongPassword(emailNormalized, parsed.data.password);
+
+    if (
+      !opts.store.upsertFederatedIdentity ||
+      !opts.store.createLocalDevCredential ||
+      !opts.store.getLocalDevCredentialByEmail
+    ) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Local account registration storage is unavailable; apply the latest migrations"
+      );
     }
-    const ok = await bcrypt.compare(body.password, user.password_hash);
-    if (!ok) {
-      throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+    const existing = await opts.store.getLocalDevCredentialByEmail(emailNormalized);
+    if (existing) {
+      throw new HandrailError("STATE_CONFLICT", "An account with this email already exists");
     }
 
-    const issuedAtMs = Date.now();
-    let linkedIdentityId: string | undefined;
-    let linkedIssuer: string | undefined;
-    let linkedVerifiedEmail: string | undefined;
-    if (opts.store.getMemberById) {
-      const member = await opts.store.getMemberById(user.tenant_id, user.id, new Date(issuedAtMs).toISOString());
-      if (member?.identity_id) {
-        linkedIdentityId = member.identity_id;
-        linkedIssuer = opts.oidc?.issuer ?? "https://demo-idp.handrail.local";
-        if (opts.store.getIdentityVerifiedEmail) {
-          linkedVerifiedEmail = (await opts.store.getIdentityVerifiedEmail(member.identity_id)) ?? undefined;
-        }
-      }
-    }
+    const issuedAtMs = clockNow();
+    const nowIso = new Date(issuedAtMs).toISOString();
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const identityId = await opts.store.upsertFederatedIdentity({
+      issuer: LOCAL_DEV_ISSUER,
+      subject: emailNormalized,
+      email: emailNormalized,
+      emailVerified: true,
+    });
+    await opts.store.createLocalDevCredential({
+      identityId,
+      emailNormalized,
+      passwordHash,
+      nowIso,
+    });
+
+    await revokeHumanSession(req.cpSession, "session_rotated_register");
     const sessionPayload: HumanSession = {
-      userId: user.id,
-      tenantId: user.tenant_id,
-      identityId: linkedIdentityId,
-      issuer: linkedIssuer,
-      verifiedEmail: linkedVerifiedEmail,
-      role: user.role as RbacRole,
-      mfaVerified: user.mfa_verified,
-      mfaVerifiedViaIdp: user.mfa_verified,
-      mfaVerifiedAtMs: user.mfa_verified ? issuedAtMs : undefined,
+      sessionId: randomUUID(),
+      identityId,
+      issuer: LOCAL_DEV_ISSUER,
+      verifiedEmail: emailNormalized,
+      mfaVerified: true,
+      mfaVerifiedViaIdp: false,
+      mfaVerifiedAtMs: undefined,
       authMethod: "local_dev",
-      subject: user.external_subject,
+      subject: emailNormalized,
       issuedAtMs,
       expiresAtMs: issuedAtMs + 30 * 60 * 1000,
     };
-    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), {
-      path: "/",
-      httpOnly: true,
-      signed: true,
-      sameSite: "strict",
-      maxAge: 30 * 60,
-      secure: process.env.HANDRAIL_COOKIE_SECURE === "true",
+    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("strict"));
+    return reply.code(201).send({
+      authenticated: true,
+      id: null,
+      identity_id: identityId,
+      tenant_id: null,
+      role: null,
+      roles: [],
+      permissions: [],
+      verified_email: emailNormalized,
+      mfa_verified: true,
+      synthetic_demo_mfa: false,
+      auth_method: "local_dev",
+      subject: emailNormalized,
     });
+  });
+
+  app.post("/auth/login", { preHandler: app.csrfProtection }, async (req, reply) => {
+    if (process.env.NODE_ENV === "production") {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Local password login is disabled in production; configure a verified identity provider");
+    }
+    assertAuthRateLimit(`login_ip:${req.ip}`, 20, 60_000);
+    const parsed = LocalLoginRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid local login request");
+    }
+    const body = parsed.data;
+    const usernameLower = body.username.trim().toLowerCase();
+    assertAuthRateLimit(`login_acct:${body.tenant_id ?? "global"}:${usernameLower}`, 10, 60_000);
+
+    const tenantUser = body.tenant_id
+      ? await opts.store.getUserBySubject(body.tenant_id, body.username)
+      : null;
+
+    if (tenantUser && tenantUser.password_hash) {
+      const passwordOk = await bcrypt.compare(body.password, tenantUser.password_hash);
+      if (tenantUser.status !== "active" || !passwordOk) {
+        throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+      }
+
+      const issuedAtMs = clockNow();
+      let linkedIdentityId: string | undefined;
+      let linkedIssuer: string | undefined;
+      let linkedVerifiedEmail: string | undefined;
+      let resolvedRoles: RbacRole[] = [tenantUser.role as RbacRole];
+      if (opts.store.getMemberById) {
+        const member = await opts.store.getMemberById(tenantUser.tenant_id, tenantUser.id, new Date(issuedAtMs).toISOString());
+        if (member) {
+          if (member.membership_status !== "active") {
+            throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+          }
+          if (member.roles.length > 0) {
+            resolvedRoles = member.roles as RbacRole[];
+          } else if (member.membership_id !== null) {
+            throw new HandrailError("FORBIDDEN", "No active role is assigned to this tenant membership");
+          }
+        }
+        if (member?.identity_id) {
+          linkedIdentityId = member.identity_id;
+          linkedIssuer = opts.oidc?.issuer ?? "https://demo-idp.handrail.local";
+          if (opts.store.getIdentityVerifiedEmail) {
+            linkedVerifiedEmail = (await opts.store.getIdentityVerifiedEmail(member.identity_id)) ?? undefined;
+          }
+        }
+      }
+      const primaryRole = HUMAN_ROLE_PRIORITY.find((role) => resolvedRoles.includes(role)) ?? (tenantUser.role as RbacRole);
+      await revokeHumanSession(req.cpSession, "session_rotated_login");
+      const sessionPayload: HumanSession = {
+        sessionId: randomUUID(),
+        userId: tenantUser.id,
+        tenantId: tenantUser.tenant_id,
+        identityId: linkedIdentityId,
+        issuer: linkedIssuer,
+        verifiedEmail: linkedVerifiedEmail,
+        role: primaryRole,
+        roles: resolvedRoles,
+        mfaVerified: tenantUser.mfa_verified,
+        // A local development password record is not proof of an IdP MFA ceremony.
+        // Keep that assurance channel explicitly false; production write/admin checks
+        // accept only a fresh, cryptographically verified OIDC MFA claim.
+        mfaVerifiedViaIdp: false,
+        mfaVerifiedAtMs: undefined,
+        authMethod: "local_dev",
+        subject: tenantUser.external_subject,
+        issuedAtMs,
+        expiresAtMs: issuedAtMs + 30 * 60 * 1000,
+      };
+      reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("strict"));
+      return {
+        authenticated: true,
+        id: tenantUser.id,
+        tenant_id: tenantUser.tenant_id,
+        role: primaryRole,
+        roles: resolvedRoles,
+        permissions: getHumanPermissions(resolvedRoles),
+        mfa_verified: tenantUser.mfa_verified,
+        synthetic_demo_mfa: false,
+        auth_method: "local_dev",
+        subject: tenantUser.external_subject,
+      };
+    }
+
+    // Check self-serve local development credentials (created via POST /auth/register)
+    // and ALWAYS run bcrypt.compare (against DUMMY_BCRYPT_HASH when absent) to eliminate timing oracles.
+    const localCred = opts.store.getLocalDevCredentialByEmail
+      ? await opts.store.getLocalDevCredentialByEmail(usernameLower)
+      : null;
+    const candidateHash = localCred?.password_hash ?? DUMMY_BCRYPT_HASH;
+    const credPasswordOk = await bcrypt.compare(body.password, candidateHash);
+    if (!localCred || !credPasswordOk) {
+      throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+    }
+
+    const issuedAtMs = clockNow();
+    const nowIso = new Date(issuedAtMs).toISOString();
+    const orgs = opts.store.listIdentityOrganizations
+      ? await opts.store.listIdentityOrganizations(localCred.identity_id, nowIso)
+      : [];
+    const selectedOrg = body.tenant_id
+      ? orgs.find((o) => o.tenant_id === body.tenant_id && o.roles.length > 0)
+      : orgs.length === 1 && orgs[0]?.roles.length
+        ? orgs[0]
+        : undefined;
+    if (body.tenant_id && !selectedOrg) {
+      throw new HandrailError("UNAUTHENTICATED", "Invalid credentials");
+    }
+
+    const resolvedRoles: RbacRole[] = selectedOrg ? (selectedOrg.roles as RbacRole[]) : [];
+    const primaryRole = selectedOrg
+      ? (HUMAN_ROLE_PRIORITY.find((r) => resolvedRoles.includes(r)) ?? "auditor")
+      : undefined;
+
+    await revokeHumanSession(req.cpSession, "session_rotated_login");
+    const sessionPayload: HumanSession = {
+      sessionId: randomUUID(),
+      userId: selectedOrg?.user_id,
+      tenantId: selectedOrg?.tenant_id,
+      identityId: localCred.identity_id,
+      issuer: LOCAL_DEV_ISSUER,
+      verifiedEmail: localCred.email_normalized,
+      role: primaryRole,
+      roles: selectedOrg ? resolvedRoles : undefined,
+      mfaVerified: true,
+      mfaVerifiedViaIdp: false,
+      mfaVerifiedAtMs: undefined,
+      authMethod: "local_dev",
+      subject: localCred.email_normalized,
+      issuedAtMs,
+      expiresAtMs: issuedAtMs + 30 * 60 * 1000,
+    };
+    reply.setCookie("handrail_cp_session", JSON.stringify(sessionPayload), humanSessionCookieOptions("strict"));
     return {
-      id: user.id,
-      tenant_id: user.tenant_id,
-      role: user.role,
-      mfa_verified: user.mfa_verified,
-      subject: user.external_subject,
+      authenticated: true,
+      id: selectedOrg?.user_id ?? null,
+      identity_id: localCred.identity_id,
+      tenant_id: selectedOrg?.tenant_id ?? null,
+      role: primaryRole ?? null,
+      roles: resolvedRoles,
+      permissions: getHumanPermissions(resolvedRoles),
+      mfa_verified: true,
+      synthetic_demo_mfa: false,
+      auth_method: "local_dev",
+      subject: localCred.email_normalized,
     };
   });
 
-  app.post("/auth/logout", { preHandler: app.csrfProtection }, async (_req, reply) => {
-    reply.clearCookie("handrail_cp_session", { path: "/" });
+  app.post("/auth/logout", { preHandler: app.csrfProtection }, async (req, reply) => {
+    await revokeHumanSession(req.cpSession, "logout");
+    clearHumanSessionCookies(reply);
     return { loggedOut: true };
   });
 

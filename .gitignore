@@ -17,4 +17,12 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 *.pyc
+.vite/
 artifacts/
+reports/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.plan

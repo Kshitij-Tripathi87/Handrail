@@ -49,6 +49,7 @@ export interface FullPilotHarness {
   cpDbPath: string;
   targetHandle: TempSqliteHandle;
   edge: EdgeGateway;
+  edgeId: string;
   edgeLocalDbPath: string;
   tenantAId: string;
   tenantBId: string;
@@ -261,6 +262,14 @@ export async function createFullPilotHarness(
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/006_durable_notification_envelopes.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/007_durable_billing_and_seat_caps.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/008_evidence_v2_and_key_lifecycle.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/009_checkpoint_outbox_and_anchors.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/010_durable_restart_recovery.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/011_integrations_registry.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/012_alerts_and_incidents.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/013_developer_role_and_session_revocation.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/014_alert_signals_worker_health_and_tenant_fks.sql"), "utf8"));
 
   const mainTok = generateAgentToken("ag1");
   const readOnlyTok = generateAgentToken("ag2");
@@ -518,6 +527,7 @@ export async function createFullPilotHarness(
     get edge() {
       return edge;
     },
+    edgeId,
     edgeLocalDbPath,
     tenantAId,
     tenantBId,
@@ -534,24 +544,40 @@ export async function createFullPilotHarness(
     preimageKeysById,
     keys: { kid, publicKey: keyPair.publicKey, privateKey: keyPair.privateKey },
     async loginAndCsrf(username: string, password = "correct-horse-battery", tenantId = tenantAId) {
+      // The login endpoint itself is CSRF-protected. Obtain a token for the anonymous
+      // browser context, submit it with the login request, then mint a fresh token for
+      // the authenticated identity before the harness performs any protected writes.
+      const anonymousCsrfRes = await app.inject({ method: "GET", url: "/auth/csrf" });
+      if (anonymousCsrfRes.statusCode !== 200) {
+        throw new Error(`Could not mint anonymous CSRF token: ${anonymousCsrfRes.statusCode}`);
+      }
+      const anonymousJar = extractCookies(anonymousCsrfRes.headers["set-cookie"]);
+      const anonymousCsrf = anonymousCsrfRes.json() as { csrfToken: string };
+      const anonymousCookieHeader = Object.entries(anonymousJar)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+
       const loginRes = await app.inject({
         method: "POST",
         url: "/auth/login",
+        headers: { cookie: anonymousCookieHeader, "x-csrf-token": anonymousCsrf.csrfToken },
         payload: { tenant_id: tenantId, username, password },
       });
       if (loginRes.statusCode !== 200) {
         throw new Error(`Login failed for ${username}: ${loginRes.statusCode} ${loginRes.body}`);
       }
-      const jar = extractCookies(loginRes.headers["set-cookie"]);
+      const jar = { ...anonymousJar, ...extractCookies(loginRes.headers["set-cookie"]) };
+      const authenticatedCookieHeader = Object.entries(jar)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
       const csrfRes = await app.inject({
         method: "GET",
         url: "/auth/csrf",
-        headers: {
-          cookie: Object.entries(jar)
-            .map(([k, v]) => `${k}=${v}`)
-            .join("; "),
-        },
+        headers: { cookie: authenticatedCookieHeader },
       });
+      if (csrfRes.statusCode !== 200) {
+        throw new Error(`Could not mint authenticated CSRF token: ${csrfRes.statusCode}`);
+      }
       Object.assign(jar, extractCookies(csrfRes.headers["set-cookie"]));
       const { csrfToken } = csrfRes.json() as { csrfToken: string };
       return {

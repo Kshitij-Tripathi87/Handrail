@@ -9,11 +9,12 @@ import {
   signEnvelope,
 } from "@handrail/action-contracts";
 import { canonicalizeJson, HandrailError } from "@handrail/contracts";
-import { verifyEventChain } from "@handrail/evidence";
+import { verifyEventChain, verifyEventChainDetailed } from "@handrail/evidence";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
   ControlPlaneService,
   generateAgentToken,
+  hashAuditEventV2,
   PostgresControlPlaneStore,
 } from "@handrail/proposal-domain";
 import { MutableTestClock } from "../support/clock.js";
@@ -104,6 +105,25 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig007);
     const mig008 = readFileSync(resolve(ROOT, "db/migrations/008_durable_notification_envelopes.sql"), "utf8");
     await adminPool.query(mig008);
+    const mig009 = readFileSync(resolve(ROOT, "db/migrations/009_durable_billing_and_seat_caps.sql"), "utf8");
+    await adminPool.query(mig009);
+    const mig010 = readFileSync(resolve(ROOT, "db/migrations/010_evidence_v2_and_key_lifecycle.sql"), "utf8");
+    await adminPool.query(mig010);
+    const mig011 = readFileSync(resolve(ROOT, "db/migrations/011_checkpoint_outbox_and_anchors.sql"), "utf8");
+    await adminPool.query(mig011);
+    const mig012 = readFileSync(resolve(ROOT, "db/migrations/012_durable_restart_recovery.sql"), "utf8");
+    await adminPool.query(mig012);
+    const mig013 = readFileSync(resolve(ROOT, "db/migrations/013_integrations_registry.sql"), "utf8");
+    await adminPool.query(mig013);
+    const mig014 = readFileSync(resolve(ROOT, "db/migrations/014_alerts_and_incidents.sql"), "utf8");
+    await adminPool.query(mig014);
+    const mig015 = readFileSync(resolve(ROOT, "db/migrations/015_developer_role_and_session_revocation.sql"), "utf8");
+    await adminPool.query(mig015);
+    const mig016 = readFileSync(
+      resolve(ROOT, "db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql"),
+      "utf8"
+    );
+    await adminPool.query(mig016);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1203,6 +1223,334 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       adminPool.query(
         `UPDATE public.notification_envelopes SET status = 'delivered' WHERE id = $1`,
         [eB1.id]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("22. Enforces PG16 FORCE RLS, atomic seat-cap race, durable quota reservation race, and webhook dedupe/out-of-order protection", async () => {
+    const rlsCheck = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])`,
+      [["billing_webhook_inbox", "billing_audit_events"]]
+    );
+    expect(rlsCheck.rows).toHaveLength(2);
+    for (const r of rlsCheck.rows) {
+      expect(r.relrowsecurity, r.relname).toBe(true);
+      expect(r.relforcerowsecurity, r.relname).toBe(true);
+    }
+
+    const nowMs = clock.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    await store.getOrCreateTenantSubscription(tenantA, "shadow_pilot_v1", nowIso);
+    await store.getOrCreateTenantSubscription(tenantB, "shadow_pilot_v1", nowIso);
+
+    // Webhook activation + SECURITY DEFINER lookup + cross-tenant isolation
+    const wh1 = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-1",
+      event_type: "payment.succeeded",
+      tenant_id: tenantA,
+      provider_subscription_id: "sub_pg_a1",
+      plan_code: "hosted_team_v1",
+      invoice: {
+        provider_invoice_id: "inv_pg_a1",
+        amount_minor: 499900,
+        currency: "INR",
+        status: "paid",
+        period_start: nowIso,
+        period_end: new Date(nowMs + 30 * 86_400_000).toISOString(),
+      },
+      occurred_at: new Date(nowMs + 10_000).toISOString(),
+      nowIso,
+    });
+    expect(wh1.duplicate).toBe(false);
+    expect(wh1.subscription.state).toBe("active");
+    expect(await store.lookupTenantByProviderSubscription("razorpay", "sub_pg_a1")).toBe(tenantA);
+    expect((await store.listBillingInvoices(tenantB))).toHaveLength(0);
+    expect((await store.listBillingInvoices(tenantA))).toHaveLength(1);
+
+    // Out-of-order older failure is ignored; replay is deduplicated
+    const whOoo = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-ooo",
+      event_type: "payment.failed",
+      tenant_id: tenantA,
+      occurred_at: new Date(nowMs - 10_000).toISOString(),
+      nowIso,
+    });
+    expect(whOoo.ignoredOutOfOrder).toBe(true);
+    expect(whOoo.subscription.state).toBe("active");
+
+    const whDup = await store.applyBillingWebhookAtomic({
+      provider: "razorpay",
+      provider_event_id: "pg-evt-1",
+      event_type: "payment.succeeded",
+      tenant_id: tenantA,
+      occurred_at: new Date(nowMs + 10_000).toISOString(),
+      nowIso,
+    });
+    expect(whDup.duplicate).toBe(true);
+
+    // Concurrent durable quota reservations must never oversubscribe tenantB's quota
+    const periodKey = nowIso.slice(0, 7);
+    const quotaAttempts = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        store.reserveDurableQuota({
+          tenantId: tenantB,
+          metric: "proposal.submitted",
+          periodKey,
+          quantity: 1,
+          limit: 3,
+          nowIso,
+        })
+      )
+    );
+    expect(quotaAttempts.filter((a) => a.allowed)).toHaveLength(3);
+    expect(quotaAttempts.filter((a) => !a.allowed)).toHaveLength(5);
+    expect(await store.getCommittedDurableQuota(tenantB, "proposal.submitted", periodKey)).toBe(3);
+
+    // Atomic seat-cap race on tenantB (allow exactly 1 additional active seat beyond baseline; 2 concurrent accepts -> strictly 1 succeeds)
+    const baselineSeatsB = await store.countActiveHumanSeats(tenantB);
+    await adminPool.query(`UPDATE public.tenant_subscriptions SET max_active_seats = $2 WHERE tenant_id = $1`, [
+      tenantB,
+      baselineSeatsB + 1,
+    ]);
+    const ownerBId = randomUUID();
+    await adminPool.query(
+      `INSERT INTO public.users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
+       VALUES ($1, $2, $3, 'org_owner', 'active', true, NULL, $4)`,
+      [ownerBId, tenantB, `pg-b-owner-${ownerBId}`, nowIso]
+    );
+    const ownerBHuman = {
+      id: ownerBId,
+      tenantId: tenantB,
+      role: "org_owner" as const,
+      roles: ["org_owner" as const],
+      mfaVerified: true,
+    };
+    const id1 = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-seat.test",
+      subject: `s1-${randomUUID()}`,
+      email: "pg-seat-1@example.test",
+      emailVerified: true,
+    });
+    const id2 = await store.upsertFederatedIdentity({
+      issuer: "https://idp.pg-seat.test",
+      subject: `s2-${randomUUID()}`,
+      email: "pg-seat-2@example.test",
+      emailVerified: true,
+    });
+    const inv1 = await service.createInvitation(ownerBHuman, tenantB, {
+      email: "pg-seat-1@example.test",
+      roles: ["reviewer"],
+    });
+    const inv2 = await service.createInvitation(ownerBHuman, tenantB, {
+      email: "pg-seat-2@example.test",
+      roles: ["auditor"],
+    });
+    const seatRace = await Promise.allSettled([
+      service.acceptInvitation(
+        { identityId: id1, subject: `pg-s1`, verifiedEmail: "pg-seat-1@example.test" },
+        { token: inv1.delivery_token }
+      ),
+      service.acceptInvitation(
+        { identityId: id2, subject: `pg-s2`, verifiedEmail: "pg-seat-2@example.test" },
+        { token: inv2.delivery_token }
+      ),
+    ]);
+    const fulfilled = seatRace.filter((r) => r.status === "fulfilled");
+    const rejected = seatRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled, JSON.stringify(rejected.map((r) => String(r.reason)))).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0].reason as { code?: string }).code).toBe("STATE_CONFLICT");
+    expect(await store.countActiveHumanSeats(tenantB)).toBe(baselineSeatsB + 1);
+  });
+
+  it("23. PR-D1: audit_events v2 metadata binding, append-only & no-downgrade triggers, and signing_keys lifecycle on PG16", async () => {
+    const aggId = randomUUID();
+    const nowIso = "2026-12-28T16:10:00.250Z";
+
+    // Appending through store under handrail_cp_runtime writes hash_version='v2'
+    await store.appendTenantAuditEvent!({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.created",
+      actor_id: "agent-pg-1",
+      actor_role: "agent",
+      payload: { customer_id: "cus_101", support_tier: "priority" },
+      occurred_at: nowIso,
+    });
+    await store.appendTenantAuditEvent!({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.shadow_preview_recorded",
+      actor_id: "edge-pg-1",
+      actor_role: "edge_gateway",
+      payload: { matched_rows: 1 },
+      occurred_at: "2026-12-28T16:10:01.500Z",
+    });
+
+    const events = await store.getAuditEvents(tenantA, aggId);
+    expect(events).toHaveLength(2);
+    expect(events.every((e) => e.hash_version === "v2")).toBe(true);
+    // Exact millisecond timestamp round-trip through PostgreSQL timestamptz must be preserved
+    expect(events[0].occurred_at).toBe("2026-12-28T16:10:00.250Z");
+    expect(events[1].occurred_at).toBe("2026-12-28T16:10:01.500Z");
+    // Independently recompute and compare stored PostgreSQL v2 digests
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      const recomputed = hashAuditEventV2({
+        tenantId: ev.tenant_id,
+        aggregateId: ev.aggregate_id,
+        eventId: ev.id,
+        sequence: ev.sequence,
+        eventType: ev.event_type,
+        actorId: ev.actor_id,
+        actorRole: ev.actor_role,
+        payload: ev.payload,
+        previousDigest: i === 0 ? null : events[i - 1].digest,
+        occurredAt: ev.occurred_at,
+      });
+      expect(ev.digest, `stored PG digest mismatch at sequence ${ev.sequence}`).toBe(recomputed);
+    }
+    const chainCheck = verifyEventChainDetailed(
+      events.map((r) => ({
+        organizationId: r.tenant_id,
+        actionId: r.aggregate_id,
+        eventId: r.id,
+        actorId: r.actor_id,
+        actorRole: r.actor_role,
+        hashVersion: r.hash_version,
+        seq: r.sequence,
+        eventType: r.event_type,
+        payload: r.payload,
+        prevDigest: r.prev_hash,
+        eventDigest: r.digest,
+        createdAt: r.occurred_at,
+      }))
+    );
+    expect(
+      chainCheck.valid,
+      `verifyEventChainDetailed failed: brokenAt=${String(chainCheck.brokenAt)} reason=${String(chainCheck.reason)}`
+    ).toBe(true);
+    expect(chainCheck.v2Count).toBe(2);
+    expect(chainCheck.legacyV1Count).toBe(0);
+
+    // Append-only trigger remains enforced on audit_events after migration 010
+    await expect(
+      adminPool.query(`UPDATE public.audit_events SET actor_id = 'forged' WHERE id = $1`, [events[0].id])
+    ).rejects.toThrow(/append-only/i);
+
+    // DB-level no-downgrade trigger refuses inserting hash_version='v1' after a v2 event on the same aggregate
+    await expect(
+      adminPool.query(
+        `INSERT INTO public.audit_events (
+          id, tenant_id, aggregate_id, sequence, hash_version, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at
+        ) VALUES ($1, $2, $3, 3, 'v1', 'forged.downgrade', 'attacker', 'org_owner', '{}'::jsonb, $4, 'deadbeef', $5)`,
+        [randomUUID(), tenantA, aggId, events[1].digest, "2026-12-28T16:10:02.000Z"]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
+
+    // Signing key lifecycle: purpose separation, revocation, and compromised_at constraint
+    const { publicKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const cpKid = `pg-evcp-${randomUUID().slice(0, 8)}`;
+    await store.upsertSigningKey({
+      kid: cpKid,
+      public_key_pem: publicKey,
+      purpose: "evidence_checkpoint",
+      status: "active",
+      not_before: "2026-12-01T00:00:00.000Z",
+      not_after: "2027-12-01T00:00:00.000Z",
+      created_at: nowIso,
+    });
+    const checkpointKeys = await store.getSigningKeys(false, "evidence_checkpoint");
+    expect(checkpointKeys.some((k) => k.kid === cpKid)).toBe(true);
+    const approvalKeys = await store.getSigningKeys(false, "approval");
+    expect(approvalKeys.some((k) => k.kid === cpKid)).toBe(false);
+
+    // Revoking immediately removes key from active getSigningKeys(false)
+    const revoked = await store.revokeSigningKey!({
+      kid: cpKid,
+      revokedAt: "2026-12-28T16:15:00.000Z",
+      compromisedAt: "2026-12-28T16:14:00.000Z",
+      reason: "Staging compromise drill",
+    });
+    expect(revoked).toBe(true);
+    expect((await store.getSigningKeys(false, "evidence_checkpoint")).some((k) => k.kid === cpKid)).toBe(false);
+    const allKeys = await store.getSigningKeys(true, "evidence_checkpoint");
+    const revokedRow = allKeys.find((k) => k.kid === cpKid);
+    expect(revokedRow?.status).toBe("revoked");
+    expect(revokedRow?.compromised_at).toBe("2026-12-28T16:14:00.000Z");
+
+    // DB CHECK refuses compromised_at on non-revoked key
+    await expect(
+      adminPool.query(
+        `UPDATE public.signing_keys SET status = 'active' WHERE kid = $1`,
+        [cpKid]
+      )
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("24. PR-D2 checkpoint_outbox atomic commit, FORCE RLS cross-tenant isolation, and anchored DB invariant", async () => {
+    const aggId = randomUUID();
+    const nowIso = "2026-12-28T18:20:00.000Z";
+
+    await store.appendAuditEvent({
+      id: randomUUID(),
+      tenant_id: tenantA,
+      aggregate_id: aggId,
+      event_type: "proposal.created",
+      actor_id: "pg-d2-agent",
+      actor_role: "agent",
+      payload: { mode: "shadow", tier: "priority" },
+      occurred_at: nowIso,
+    });
+
+    // Atomic outbox entry exists for Tenant A
+    const tenantAOutbox = (await store.listPendingCheckpointOutbox!(tenantA, nowIso)).filter(
+      (r) => r.aggregate_id === aggId
+    );
+    expect(tenantAOutbox).toHaveLength(1);
+    expect(tenantAOutbox[0].commitment_nonce).toMatch(/^[0-9a-f]{64}$/);
+    expect(tenantAOutbox[0].leaf_hash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Tenant B MUST NOT see Tenant A's checkpoint_outbox under FORCE RLS
+    const tenantBOutbox = await store.listPendingCheckpointOutbox!(tenantB, nowIso);
+    expect(tenantBOutbox.some((r) => r.aggregate_id === aggId)).toBe(false);
+
+    // Direct runtime query under Tenant B app.tenant_id returns 0 rows
+    const rlsClient = await runtimePool.connect();
+    try {
+      await rlsClient.query("BEGIN");
+      await rlsClient.query("SELECT set_config('app.tenant_id', $1, true)", [tenantB]);
+      const leaked = await rlsClient.query(`SELECT id FROM public.checkpoint_outbox WHERE aggregate_id = $1`, [aggId]);
+      expect(leaked.rowCount).toBe(0);
+      await rlsClient.query("COMMIT");
+    } finally {
+      rlsClient.release();
+    }
+
+    // DB CHECK constraint checkpoint_anchors_anchored_invariant MUST reject anchored=true without witness_receipt_json
+    await expect(
+      adminPool.query(
+        `INSERT INTO public.checkpoint_anchors (
+          id, tenant_id, aggregate_id, covered_from_sequence, covered_to_sequence,
+          checkpoint_id, batch_id, log_id, leaf_index, leaf_hash, tree_size, root_hash,
+          state, anchored, leaf_opening_json, sth_json, inclusion_proof_json,
+          archive_record_json, witness_receipt_json, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, 1, 1,
+          $4, $5, 'handrail-log-pg', 0, $6, 1, $6,
+          'ANCHORED', true, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+          '{}'::jsonb, NULL, $7, $7
+        )`,
+        [randomUUID(), tenantA, aggId, tenantAOutbox[0].id, randomUUID(), tenantAOutbox[0].leaf_hash, nowIso]
       )
     ).rejects.toMatchObject({ code: "23514" });
   });

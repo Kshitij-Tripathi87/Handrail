@@ -2,6 +2,14 @@
 **/node_modules
 **/dist
 **/*.tsbuildinfo
+.tmp
+test-results
+coverage
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+**/*.sqlite
+**/*.sqlite-*
 .env*
 **/.env*
 docs

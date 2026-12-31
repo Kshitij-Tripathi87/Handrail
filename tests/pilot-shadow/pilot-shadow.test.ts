@@ -369,24 +369,38 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     });
 
     try {
-      // Auth config advertises OIDC enabled and local login disabled
+      // Auth config advertises OIDC enabled and local login/registration disabled
       const cfgRes = await prodApp.inject({ method: "GET", url: "/auth/config" });
       expect(cfgRes.statusCode).toBe(200);
       expect(cfgRes.json()).toEqual({
         oidc_enabled: true,
         local_login_enabled: false,
+        local_registration_enabled: false,
         production_mode: true,
         production_approvals_enabled: false,
         organization_membership_roles_enabled: false,
       });
 
-      // Local password login remains blocked in production
+      // Local password login and self-serve registration remain blocked in production.
+      const anonymousCsrf = await prodApp.inject({ method: "GET", url: "/auth/csrf" });
+      const anonHeaders = {
+        cookie: extractCookieHeader(anonymousCsrf.headers["set-cookie"]),
+        "x-csrf-token": (anonymousCsrf.json() as { csrfToken: string }).csrfToken,
+      };
       const localLogin = await prodApp.inject({
         method: "POST",
         url: "/auth/login",
+        headers: anonHeaders,
         payload: { tenant_id: h.tenantAId, username: "reviewer", password: "correct-horse-battery" },
       });
       expect(localLogin.statusCode).toBe(503);
+      const localRegister = await prodApp.inject({
+        method: "POST",
+        url: "/auth/register",
+        headers: anonHeaders,
+        payload: { email: "newuser@partner.test", password: "StrongPassword!2026#" },
+      });
+      expect(localRegister.statusCode).toBe(503);
 
       // Step 1: OIDC start sets PKCE cookie and redirects to IdP
       const startRes = await prodApp.inject({ method: "GET", url: "/auth/oidc/start" });
@@ -695,7 +709,10 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
     const spec = parseYamlDocument(raw) as {
       openapi: string;
       paths: Record<string, unknown>;
-      components: { schemas: { ErrorResponse: { properties: { error: { properties: { code: { enum: string[] } } } } } } };
+      components: {
+        securitySchemes: Record<string, unknown>;
+        schemas: { ErrorResponse: { properties: { error: { properties: { code: { enum: string[] } } } } } };
+      };
     };
     expect(spec.openapi).toBe("3.1.0");
     for (const requiredPath of [
@@ -703,19 +720,91 @@ describe("Handrail 7-Day Pilot Shadow Suite (PILOT-SHADOW-001..008)", () => {
       "/metrics",
       "/auth/config",
       "/auth/oidc/start",
+      "/auth/oidc/step-up",
       "/auth/oidc/callback",
       "/auth/me",
+      "/auth/register",
       "/v1/allowed-actions",
       "/v1/change-proposals",
       "/v1/change-proposals/{id}",
       "/v1/change-proposals/{id}/events",
       "/v1/environments",
+      "/auth/login",
+      "/v1/agents/{id}/revoke",
+      "/v1/environments/{id}/kill-switch",
+      "/v1/organizations/{id}/billing/checkout",
+      "/v1/organizations/{id}/billing/reconcile",
+      "/v1/organizations/{id}/billing/cancel",
+      "/v1/policies/{id}/versions",
+      "/v1/policies/{id}/publish",
+      "/v1/webhooks/subscriptions",
       "/v1/audit/exports",
+      "/v1/evidence/keys",
+      "/v1/evidence/status",
+      "/v1/change-proposals/{id}/evidence-bundle",
+      "/v1/console/overview",
+      "/v1/console/attention",
+      "/v1/activity",
+      "/v1/integrations",
+      "/v1/integrations/{id}",
+      "/v1/integrations/{id}/test",
+      "/v1/alerts",
+      "/v1/alerts/rules",
+      "/v1/alerts/rules/{id}",
+      "/v1/alerts/evaluate",
+      "/v1/alerts/{id}/ack",
+      "/v1/alerts/{id}/silence",
+      "/v1/alerts/{id}/resolve",
+      "/v1/incidents",
+      "/v1/incidents/{id}",
+      "/v1/incidents/{id}/notes",
       "/edge/v1/work/claim",
       "/edge/v1/work/complete",
     ]) {
       expect(spec.paths).toHaveProperty(requiredPath);
     }
+
+    const requiredOperations: Array<[string, "get" | "post" | "put" | "patch" | "delete"]> = [
+      ["/auth/oidc/step-up", "get"],
+      ["/auth/register", "post"],
+      ["/auth/login", "post"],
+      ["/v1/agents/{id}/revoke", "post"],
+      ["/v1/environments/{id}/kill-switch", "post"],
+      ["/v1/organizations/{id}/billing/checkout", "post"],
+      ["/v1/organizations/{id}/billing/reconcile", "post"],
+      ["/v1/organizations/{id}/billing/cancel", "post"],
+      ["/v1/policies/{id}/versions", "get"],
+      ["/v1/policies/{id}/publish", "post"],
+      ["/v1/webhooks/subscriptions", "post"],
+      ["/v1/evidence/keys", "get"],
+      ["/v1/evidence/status", "get"],
+      ["/v1/change-proposals/{id}/evidence-bundle", "get"],
+      ["/v1/console/overview", "get"],
+      ["/v1/console/attention", "get"],
+      ["/v1/activity", "get"],
+      ["/v1/integrations", "get"],
+      ["/v1/integrations", "post"],
+      ["/v1/integrations/{id}", "get"],
+      ["/v1/integrations/{id}", "delete"],
+      ["/v1/integrations/{id}/test", "post"],
+      ["/v1/alerts", "get"],
+      ["/v1/alerts/rules", "post"],
+      ["/v1/alerts/rules/{id}", "patch"],
+      ["/v1/alerts/evaluate", "post"],
+      ["/v1/alerts/{id}/ack", "post"],
+      ["/v1/alerts/{id}/silence", "post"],
+      ["/v1/alerts/{id}/resolve", "post"],
+      ["/v1/incidents", "get"],
+      ["/v1/incidents", "post"],
+      ["/v1/incidents/{id}", "get"],
+      ["/v1/incidents/{id}", "patch"],
+      ["/v1/incidents/{id}/notes", "post"],
+    ];
+    for (const [path, method] of requiredOperations) {
+      const pathItem = spec.paths[path] as Record<string, unknown>;
+      expect(pathItem?.[method], `${method.toUpperCase()} ${path} must be documented`).toBeDefined();
+    }
+    expect(spec.components.securitySchemes).toHaveProperty("CsrfToken");
 
     const documentedCodes = new Set(spec.components.schemas.ErrorResponse.properties.error.properties.code.enum);
     for (const code of CanonicalErrorCode.options) {

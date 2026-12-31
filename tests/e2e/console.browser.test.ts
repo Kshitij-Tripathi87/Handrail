@@ -251,8 +251,8 @@ describe("real Chromium shadow observer console", () => {
       const authConfig = await authConfigResponse;
       expect(authConfig.status()).toBe(200);
       expect((await authConfig.json()).oidc_enabled).toBe(true);
-      await page.getByRole("heading", { name: "Operator Settings" }).waitFor({ state: "visible" });
-      const oidcLink = page.getByRole("link", { name: /Sign In with OIDC/i });
+      await page.getByRole("heading", { name: "Sign in to Handrail" }).waitFor({ state: "visible" });
+      const oidcLink = page.getByRole("link", { name: /Continue with Single Sign-On/i });
       await oidcLink.waitFor({ state: "visible" });
       await oidcLink.focus();
       await page.keyboard.press("Enter");
@@ -465,7 +465,10 @@ describe("real Chromium shadow observer console", () => {
       // 1. OIDC PKCE first login with 0 existing orgs -> lands directly on OnboardingGate
       await page.clock.setFixedTime(harness.clock.nowDate());
       await page.goto(`${baseUrl}/settings`);
-      await page.getByRole("link", { name: /Sign In with OIDC/i }).click();
+      await page.getByRole("heading", { name: "Sign in to Handrail" }).waitFor({ state: "visible" });
+      mkdirSync(join(ROOT, "test-results"), { recursive: true });
+      await page.screenshot({ path: join(ROOT, "test-results", "sign-in-minimal-dark.png"), fullPage: true });
+      await page.getByRole("link", { name: /Continue with Single Sign-On/i }).click();
       await page.getByRole("link", { name: "Continue as founder" }).click();
 
       await page.getByText(/Welcome to Handrail/i).waitFor({ state: "visible", timeout: 15_000 });
@@ -474,8 +477,8 @@ describe("real Chromium shadow observer console", () => {
 
       // 2. Lands inside Console -> Enroll outbound-only Edge Gateway on /systems
       const nav = page.getByRole("navigation", { name: "Main navigation" });
-      await nav.getByRole("link", { name: "Systems", exact: true }).waitFor({ state: "visible", timeout: 15_000 });
-      await nav.getByRole("link", { name: "Systems", exact: true }).click();
+      await nav.getByRole("link", { name: "Systems & Integrations", exact: true }).waitFor({ state: "visible", timeout: 15_000 });
+      await nav.getByRole("link", { name: "Systems & Integrations", exact: true }).click();
       await page.getByPlaceholder("edge-aws-prod-shadow-01").fill("edge-veridian-01");
       const enrollment = page.waitForResponse((r: { url(): string }) => r.url().endsWith("/edges/enroll"));
       await page.getByRole("button", { name: "Enroll Edge" }).click();
@@ -486,7 +489,7 @@ describe("real Chromium shadow observer console", () => {
       await page.getByRole("button", { name: "Hide credential" }).click();
 
       // 3. Register least-privilege scoped agent on /agents and inspect TS + Python SDK snippets
-      await nav.getByRole("link", { name: "Agents", exact: true }).click();
+      await nav.getByRole("link", { name: "Agents & Edge", exact: true }).click();
       await page.getByPlaceholder("agent-support-triage").fill("agent-veridian-shadow");
       const registration = page.waitForResponse(
         (r: { url(): string; request(): { method(): string } }) =>
@@ -586,15 +589,58 @@ describe("real Chromium shadow observer console", () => {
         expect(harness.queryTarget("SELECT * FROM customers WHERE customer_id = ?", ["cus_101"])).toEqual(before);
         expect(harness.queryTarget("SELECT * FROM handrail_execution_receipt")).toHaveLength(0);
 
-        // Inspect verified shadow preview & policy decision from Overview deep link
+        // Inspect verified shadow preview & policy decision from Overview deep link (capture Graphite Dark + Kestrel Light + Collapsed Rail)
         await page.reload();
+        await page.getByRole("heading", { name: "Execution activity" }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("heading", { name: "Needs attention" }).waitFor({ state: "visible", timeout: 10_000 });
+        expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("dark");
+        await page.screenshot({ path: join(evidenceDir, "overview-command-center-dark.png"), fullPage: true });
+        await page.getByRole("button", { name: "Switch to light theme" }).click();
+        expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("light");
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: join(evidenceDir, "overview-command-center-light.png"), fullPage: true });
+        await page.getByRole("button", { name: "Switch to dark theme" }).click();
+        await page.getByRole("button", { name: "Collapse navigation rail" }).click();
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: join(evidenceDir, "overview-collapsed-rail-dark.png"), fullPage: true });
+        await page.getByRole("button", { name: "Expand navigation rail" }).click();
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: join(evidenceDir, "overview-command-center.png"), fullPage: true });
         await page.getByRole("link", { name: "Inspect shadow result" }).first().click();
         await page.getByText("Shadow-only (no write)", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
         await page.getByText("Policy decision: REQUIRE_APPROVAL", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
         await page.screenshot({ path: join(evidenceDir, "shadow-proposal-inspector.png"), fullPage: true });
 
+        // Inspect real Activity page via Evidence & Audit hub sub-tabs
+        await nav.getByRole("link", { name: "Evidence & Audit", exact: true }).click();
+        await page.getByRole("navigation", { name: "Evidence & Audit views" }).getByRole("link", { name: "Audit log", exact: true }).click();
+        await page.getByRole("heading", { name: "Activity", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByText(/Shadow preview evaluated/i).first().waitFor({ state: "visible", timeout: 10_000 });
+
+        // Inspect live Integrations registry via Systems & Integrations hub sub-tabs
+        await nav.getByRole("link", { name: "Systems & Integrations", exact: true }).click();
+        await page.getByRole("navigation", { name: "Systems & Integrations views" }).getByRole("link", { name: "Integrations", exact: true }).click();
+        await page.getByRole("heading", { name: "Integrations", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByLabel("Display name").fill("Primary CRM PostgreSQL");
+        await page.getByLabel(/Non-secret Edge reference pointer/i).fill("edge_secret://pilot-shadow/crm-pg-readonly");
+        await page.getByRole("button", { name: /Save manifest \(unverified\)/i }).click();
+        await page.getByText("Primary CRM PostgreSQL").first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByText("Unverified", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: "Run health check" }).click();
+        await page.getByText("Healthy", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "integrations-registry.png"), fullPage: true });
+
+        // Inspect upgraded Agents & Edge page (Slice 4)
+        await nav.getByRole("link", { name: "Agents & Edge", exact: true }).click();
+        await page.getByRole("heading", { name: "Agents & Edge", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "agents-edge.png"), fullPage: true });
+
         // Revoke Edge credential via confirmation dialog -> subsequent heartbeats rejected -> Overview reflects revoked state
-        await nav.getByRole("link", { name: "Systems", exact: true }).click();
+        await nav.getByRole("link", { name: "Systems & Integrations", exact: true }).click();
+        await page.screenshot({ path: join(evidenceDir, "systems-environments.png"), fullPage: true });
         await page.getByRole("button", { name: "Revoke", exact: true }).click();
         await page.getByLabel(/Audit Reason/i).fill("Rotate shadow Edge token");
         await page.getByRole("button", { name: "Revoke Credential" }).click();
@@ -603,24 +649,51 @@ describe("real Chromium shadow observer console", () => {
 
         await nav.getByRole("link", { name: "Overview", exact: true }).click();
         await page.getByText(/Credential expired or revoked/i).waitFor({ state: "visible", timeout: 10_000 });
+
+        // Inspect live Alerts & Incidents (Slice 6): Edge is now revoked -> create edge_offline rule -> evaluate -> fires -> acknowledge -> promote to incident
+        await nav.getByRole("link", { name: "Alerts & Incidents", exact: true }).click();
+        await page.getByRole("heading", { name: "Alerts", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: /New alert rule/i }).click();
+        await page.getByLabel("Rule name").fill("Edge gateway offline > 5m");
+        await page.getByRole("button", { name: "Create alert rule" }).click();
+        await page.getByRole("button", { name: /Evaluate rules/i }).click();
+        await page.getByText("Edge gateway offline > 5m").first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByRole("button", { name: "Acknowledge" }).click();
+        await page.getByText("Acknowledged", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "alerts-console.png"), fullPage: true });
+
+        await page.getByRole("button", { name: "Promote to incident" }).click();
+        await page.getByRole("heading", { name: "Incidents", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+        await page.getByLabel("Investigation note").fill("Verified revoked Edge credential during rotation test.");
+        await page.getByRole("button", { name: "Add", exact: true }).click();
+        await page.getByText("Verified revoked Edge credential during rotation test.").waitFor({ state: "visible", timeout: 10_000 });
+        await page.screenshot({ path: join(evidenceDir, "incidents-console.png"), fullPage: true });
       } finally {
         local.close();
       }
 
-      // 4. Deterministic Policy Simulation on /policies
+      // 4. Deterministic Policy Simulation & Version History / Diff on /policies (Slice 5)
       await nav.getByRole("link", { name: "Policies", exact: true }).click();
       await page.getByRole("button", { name: /Simulate policy/i }).click();
       await page.getByText(/Decision: REQUIRE_APPROVAL/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "policies-editor-simulator.png"), fullPage: true });
+      await page.getByRole("button", { name: /Version History & Diff/i }).click();
+      await page.getByText(/Signed Policy Version History/i).waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "policies-version-history.png"), fullPage: true });
 
-      // 5. Usage & Billing clarity + Evidence + Organization Console & Gate G7 boundary verification
-      await nav.getByRole("link", { name: "Usage & Billing", exact: true }).click();
+      // 5. Usage & Billing clarity + Evidence & Audit (Slice 5) + Team & Access Console & Gate G7 boundary verification
+      await nav.getByRole("link", { name: "Billing", exact: true }).click();
       await page.getByRole("heading", { name: /Usage & Billing/i }).waitFor({ state: "visible", timeout: 10_000 });
       await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
 
-      await nav.getByRole("link", { name: "Evidence", exact: true }).click();
-      await page.getByText(/Verification Boundary Disclosure/i).waitFor({ state: "visible", timeout: 10_000 });
+      await nav.getByRole("link", { name: "Evidence & Audit", exact: true }).click();
+      await page.getByText(/Verification Boundary & Public-Key Trust Bootstrap/i).waitFor({ state: "visible", timeout: 10_000 });
+      expect(await page.getByText(/--hmac-secret-file/i).count()).toBe(0);
+      await page.getByRole("button", { name: "5 truths" }).first().click();
+      await page.getByText("Evidence Assurance — Five Separate Truths").waitFor({ state: "visible", timeout: 10_000 });
+      await page.screenshot({ path: join(evidenceDir, "evidence-verification.png"), fullPage: true });
 
-      await nav.getByRole("link", { name: "Organization", exact: true }).click();
+      await nav.getByRole("link", { name: "Team & Access", exact: true }).click();
       await page.getByText("Veridian Labs").first().waitFor({ state: "visible", timeout: 10_000 });
       await page.getByText(/DISABLED \(Shadow-Only Boundary\)/i).waitFor({ state: "visible" });
       expect(await page.getByRole("button", { name: /Enable.*Write/i }).count()).toBe(0);

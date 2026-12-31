@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { RefreshCw, Search, Undo2 } from "lucide-react";
+import { AlertOctagon, RefreshCw, Search, Undo2 } from "lucide-react";
 import type { ProposalState } from "@handrail/contracts";
 import {
   consoleApi,
@@ -16,25 +16,42 @@ import { ConfirmationDialog } from "../components/ConfirmationDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { ExecutionInspector } from "../components/ExecutionInspector";
+import { DataTableCard, ErrorState, PageHeader, SegmentedTabs } from "../components/ui/ConsolePrimitives";
 import { canReconcileProposals, canReviewProposals, isReadOnlyObserver } from "../lib/rbac";
+
+type QuickTab = "all" | "shadow" | "pending" | "reconcile" | "applied" | "failed";
 
 export function ActionsPage({
   session,
   demoStatus,
+  activeEnvironmentId = "ALL",
   onRefreshDemo,
 }: {
   session: SessionInfo | null;
   demoStatus: DemoStatusInfo | null;
+  activeEnvironmentId?: string;
   onRefreshDemo: () => Promise<void>;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get("proposal");
+  const initialStatus = searchParams.get("status") || "ALL";
+  const initialOutcome = searchParams.get("outcome") || "ALL";
+  const initialEnv = searchParams.get("env") || activeEnvironmentId;
 
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>("ALL");
+  const [quickTab, setQuickTab] = useState<QuickTab>(() => {
+    if (initialOutcome === "reconciliation_required") return "reconcile";
+    if (initialOutcome === "failed_or_denied" || initialOutcome === "policy_denied") return "failed";
+    if (initialStatus === "PENDING_REVIEW") return "pending";
+    if (initialStatus === "APPLIED") return "applied";
+    return "all";
+  });
+  const [statusFilter, setStatusFilter] = useState<string>(initialStatus);
   const [modeFilter, setModeFilter] = useState<"ALL" | "shadow" | "live">("ALL");
-  const [envFilter, setEnvFilter] = useState<string>("ALL");
+  const [envFilter, setEnvFilter] = useState<string>(initialEnv);
+  const [agentFilter, setAgentFilter] = useState<string>("ALL");
+  const [outcomeFilter, setOutcomeFilter] = useState<string>(initialOutcome);
   const [queryText, setQueryText] = useState<string>("");
 
   const [selectedDetail, setSelectedDetail] = useState<ProposalDetailResponse | null>(null);
@@ -46,9 +63,16 @@ export function ActionsPage({
 
   const [undoTarget, setUndoTarget] = useState<ProposalSummary | null>(null);
   const [reconcileTarget, setReconcileTarget] = useState<ProposalSummary | null>(null);
+  const [reconcileResolution, setReconcileResolution] = useState<"APPLIED" | "FAILED">("APPLIED");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!searchParams.get("env")) {
+      setEnvFilter(activeEnvironmentId);
+    }
+  }, [activeEnvironmentId, searchParams]);
 
   const load = useCallback(async () => {
     if (!session) return;
@@ -100,10 +124,34 @@ export function ActionsPage({
     void loadSelected(selectedId);
   }, [selectedId, session, loadSelected]);
 
+  const agentIds = useMemo(
+    () => Array.from(new Set(proposals.map((p) => p.agent_id))).sort(),
+    [proposals]
+  );
+
+  const tabCounts = useMemo(() => {
+    const base = envFilter === "ALL" ? proposals : proposals.filter((p) => p.environment_id === envFilter);
+    return {
+      all: base.length,
+      shadow: base.filter((p) => p.mode === "shadow").length,
+      pending: base.filter((p) => p.status === "PENDING_REVIEW").length,
+      reconcile: base.filter((p) => p.reconciliation_required || Boolean(p.operator_intervention_required)).length,
+      applied: base.filter((p) => p.status === "APPLIED").length,
+      failed: base.filter(
+        (p) =>
+          p.status === "FAILED" ||
+          p.status === "STALE" ||
+          p.status === "UNDO_BLOCKED" ||
+          p.status === "EXPIRED" ||
+          (p.status === "REJECTED" && p.terminal_reason !== "no_op")
+      ).length,
+    };
+  }, [proposals, envFilter]);
+
   if (!session) {
     return (
       <div className="space-y-4">
-        <h1 className="text-xl font-semibold text-slate-900">Actions &amp; Audit Ledger</h1>
+        <PageHeader title="Proposals & Executions" subtitle="Complete agent proposal and execution audit ledger." />
         <UnauthenticatedBanner />
       </div>
     );
@@ -117,210 +165,321 @@ export function ActionsPage({
   const filteredProposals = proposals.filter((p) => {
     if (modeFilter !== "ALL" && p.mode !== modeFilter) return false;
     if (envFilter !== "ALL" && p.environment_id !== envFilter) return false;
+    if (agentFilter !== "ALL" && p.agent_id !== agentFilter) return false;
+
+    if (quickTab === "shadow" && p.mode !== "shadow") return false;
+    if (quickTab === "pending" && p.status !== "PENDING_REVIEW") return false;
+    if (quickTab === "reconcile" && !p.reconciliation_required && !p.operator_intervention_required) return false;
+    if (quickTab === "applied" && p.status !== "APPLIED") return false;
+    if (
+      quickTab === "failed" &&
+      !(
+        p.status === "FAILED" ||
+        p.status === "STALE" ||
+        p.status === "UNDO_BLOCKED" ||
+        p.status === "EXPIRED" ||
+        (p.status === "REJECTED" && p.terminal_reason !== "no_op")
+      )
+    ) {
+      return false;
+    }
+
+    if (outcomeFilter === "policy_denied" && !(p.status === "REJECTED" && p.terminal_reason === "policy_denied")) {
+      return false;
+    }
+    if (outcomeFilter === "no_op" && !(p.status === "REJECTED" && p.terminal_reason === "no_op")) {
+      return false;
+    }
+    if (outcomeFilter === "reconciliation_required" && !p.reconciliation_required && !p.operator_intervention_required) {
+      return false;
+    }
+    if (outcomeFilter === "operator_intervention_required" && !p.operator_intervention_required) {
+      return false;
+    }
+    if (
+      outcomeFilter === "failed_or_denied" &&
+      !(
+        p.status === "FAILED" ||
+        p.status === "STALE" ||
+        p.status === "UNDO_BLOCKED" ||
+        p.status === "EXPIRED" ||
+        (p.status === "REJECTED" && p.terminal_reason !== "no_op")
+      )
+    ) {
+      return false;
+    }
+
     if (!q) return true;
-    const hay = [
-      p.id,
-      p.action_name,
-      p.agent_id,
-      p.reason,
-      JSON.stringify(p.parameters),
-    ]
-      .join(" ")
-      .toLowerCase();
+    const hay = [p.id, p.action_name, p.agent_id, p.reason, JSON.stringify(p.parameters)].join(" ").toLowerCase();
     return hay.includes(q);
   });
 
   const envNameById = new Map(envs.map((e) => [e.id, e.name]));
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900">Actions &amp; Audit Ledger</h1>
-          <p className="text-xs text-slate-600 mt-0.5">
-            Inspect every proposed action, its policy decision, redacted diff, independent readback, and downloadable
-            evidence bundle.
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          onClick={() => {
-            void load();
-            if (selectedId) void loadSelected(selectedId);
-          }}
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh actions
-        </button>
-      </div>
+  const selectProposal = (id: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set("proposal", id);
+    setSearchParams(next);
+  };
 
-      {/* Filter and search toolbar */}
-      <div className="rounded-lg border border-[#dce3ec] bg-white p-3 flex flex-wrap items-center gap-2.5 text-xs">
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="Search proposals"
-            value={queryText}
-            onChange={(e) => setQueryText(e.target.value)}
-            placeholder="Search by proposal ID, customer, action, agent, or rationale..."
-            className="w-full rounded border border-slate-300 pl-8 pr-3 py-1.5 text-xs"
-          />
-        </div>
-        <select
-          aria-label="Filter status"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          <option value="ALL">All Statuses</option>
-          <option value="PROPOSED">PROPOSED</option>
-          <option value="PENDING_REVIEW">PENDING_REVIEW</option>
-          <option value="APPROVED">APPROVED</option>
-          <option value="APPLYING">APPLYING</option>
-          <option value="APPLIED">APPLIED</option>
-          <option value="STALE">STALE</option>
-          <option value="FAILED">FAILED</option>
-          <option value="EXPIRED">EXPIRED</option>
-          <option value="UNDONE">UNDONE</option>
-          <option value="UNDO_BLOCKED">UNDO_BLOCKED</option>
-          <option value="REJECTED">REJECTED</option>
-        </select>
-        <select
-          aria-label="Filter mode"
-          value={modeFilter}
-          onChange={(e) => setModeFilter(e.target.value as "ALL" | "shadow" | "live")}
-          className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          <option value="ALL">All Modes</option>
-          <option value="shadow">Shadow (No Write)</option>
-          <option value="live">Live / Synthetic</option>
-        </select>
-        {envs.length > 1 && (
-          <select
-            aria-label="Filter environment"
-            value={envFilter}
-            onChange={(e) => setEnvFilter(e.target.value)}
-            className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="Proposals & Executions"
+        meta={<span className="tabular-nums">{filteredProposals.length} of {proposals.length} shown</span>}
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            className="btn-secondary"
+            onClick={() => {
+              void load();
+              if (selectedId) void loadSelected(selectedId);
+            }}
           >
-            <option value="ALL">All Environments</option>
-            {envs.map((env) => (
-              <option key={env.id} value={env.id}>
-                {env.name}
-              </option>
-            ))}
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+            Refresh actions
+          </button>
+        }
+      />
+
+      {/* Quick lifecycle tabs + structured filter bar */}
+      <div className="console-card p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SegmentedTabs<QuickTab>
+            ariaLabel="Quick lifecycle filters"
+            value={quickTab}
+            onChange={(next) => {
+              setQuickTab(next);
+              if (next === "all") {
+                setOutcomeFilter("ALL");
+                setStatusFilter("ALL");
+              }
+            }}
+            options={[
+              { value: "all", label: "All", count: tabCounts.all },
+              { value: "shadow", label: "Shadow", count: tabCounts.shadow },
+              { value: "pending", label: "Pending review", count: tabCounts.pending },
+              { value: "reconcile", label: "Reconcile", count: tabCounts.reconcile },
+              { value: "applied", label: "Applied", count: tabCounts.applied },
+              { value: "failed", label: "Failed & Denied", count: tabCounts.failed },
+            ]}
+          />
+
+          {(statusFilter !== "ALL" ||
+            modeFilter !== "ALL" ||
+            outcomeFilter !== "ALL" ||
+            agentFilter !== "ALL" ||
+            queryText) && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuickTab("all");
+                setStatusFilter("ALL");
+                setModeFilter("ALL");
+                setOutcomeFilter("ALL");
+                setAgentFilter("ALL");
+                setQueryText("");
+              }}
+              className="text-[12px] font-medium text-accent-ink hover:underline"
+            >
+              Clear filters
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-2.5" strokeWidth={1.5} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search proposals"
+              value={queryText}
+              onChange={(e) => setQueryText(e.target.value)}
+              placeholder="Search by proposal ID, customer, action, or agent…"
+              className="field-input h-8 pl-8 text-[12.5px]"
+            />
+          </div>
+          <select aria-label="Filter status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="field-select h-8">
+            <option value="ALL">All Statuses</option>
+            <option value="PROPOSED">PROPOSED</option>
+            <option value="PENDING_REVIEW">PENDING_REVIEW</option>
+            <option value="APPROVED">APPROVED</option>
+            <option value="APPLYING">APPLYING</option>
+            <option value="APPLIED">APPLIED</option>
+            <option value="STALE">STALE</option>
+            <option value="FAILED">FAILED</option>
+            <option value="EXPIRED">EXPIRED</option>
+            <option value="UNDONE">UNDONE</option>
+            <option value="UNDO_BLOCKED">UNDO_BLOCKED</option>
+            <option value="REJECTED">REJECTED</option>
           </select>
-        )}
+          <select aria-label="Filter outcome" value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)} className="field-select h-8">
+            <option value="ALL">All Outcomes</option>
+            <option value="policy_denied">Policy denied</option>
+            <option value="no_op">No-op</option>
+            <option value="reconciliation_required">Reconciliation required</option>
+            <option value="operator_intervention_required">Operator intervention</option>
+            <option value="failed_or_denied">Failed / Stale / Denied</option>
+          </select>
+          <select aria-label="Filter mode" value={modeFilter} onChange={(e) => setModeFilter(e.target.value as "ALL" | "shadow" | "live")} className="field-select h-8">
+            <option value="ALL">All Modes</option>
+            <option value="shadow">Shadow (No Write)</option>
+            <option value="live">Live / Synthetic</option>
+          </select>
+          {envs.length > 1 && (
+            <select aria-label="Filter environment" value={envFilter} onChange={(e) => setEnvFilter(e.target.value)} className="field-select h-8">
+              <option value="ALL">All Environments</option>
+              {envs.map((env) => (
+                <option key={env.id} value={env.id}>
+                  {env.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {agentIds.length > 1 && (
+            <select aria-label="Filter agent" value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} className="field-select h-8">
+              <option value="ALL">All Agents</option>
+              {agentIds.map((aid) => (
+                <option key={aid} value={aid}>
+                  agent:{aid.slice(0, 10)}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
       </div>
 
       {loading && (
-        <p role="status" className="text-xs text-slate-500">
-          Loading actions ledger...
+        <p role="status" className="text-[12.5px] text-ink-muted">
+          Loading actions ledger…
         </p>
       )}
-      {err && (
-        <div role="alert" className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-          {err}
-        </div>
-      )}
+      {err && <ErrorState title="Proposals ledger unavailable." message={err} onRetry={() => void load()} />}
 
-      <div className="overflow-x-auto rounded-lg border border-[#dce3ec] bg-white">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-            <tr>
-              <th className="p-3">Action</th>
-              <th className="p-3">Environment / Mode</th>
-              <th className="p-3">Status</th>
-              <th className="p-3">Parameters</th>
-              <th className="p-3">Controls</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {filteredProposals.length === 0 ? (
+      <DataTableCard>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead className="table-head">
               <tr>
-                <td colSpan={5} className="p-5 text-center text-slate-500">
-                  {proposals.length === 0 ? (
-                    <span>
-                      No proposals observed yet. Register an agent and run the SDK quickstart in{" "}
-                      <Link to="/agents" className="text-[#0b5cad] underline font-medium">
-                        Agents
-                      </Link>
-                      .
-                    </span>
-                  ) : (
-                    "No proposals match the current filter."
-                  )}
-                </td>
+                <th className="table-th">Action</th>
+                <th className="table-th">Environment / Mode</th>
+                <th className="table-th">Status</th>
+                <th className="table-th">Parameters</th>
+                <th className="table-th">Created (UTC)</th>
+                <th className="table-th text-right">Controls</th>
               </tr>
-            ) : (
-              filteredProposals.map((p) => (
-                <tr key={p.id} className={selectedId === p.id ? "bg-sky-50/70" : "hover:bg-slate-50"}>
-                  <td className="p-3">
-                    <div className="font-mono font-medium text-slate-900">{p.action_name}</div>
-                    <div className="font-mono text-[11px] text-slate-500">{p.id.slice(0, 12)}</div>
-                  </td>
-                  <td className="p-3">
-                    <div className="font-mono text-slate-800">
-                      {envNameById.get(p.environment_id) ?? p.environment_id.slice(0, 8)}
-                    </div>
-                    <div className="uppercase font-mono text-[11px] text-slate-500">{p.mode}</div>
-                  </td>
-                  <td className="p-3">
-                    <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
-                    {p.reconciliation_required && (
-                      <span className="ml-2 text-xs font-semibold text-indigo-700">Reconcile Needed</span>
+            </thead>
+            <tbody>
+              {filteredProposals.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="p-6 text-center text-[13px] text-ink-muted">
+                    {proposals.length === 0 ? (
+                      <span>
+                        No proposals observed yet. Register an agent and run the SDK quickstart in{" "}
+                        <Link to="/agents" className="text-accent-ink underline font-medium">
+                          Agents &amp; Edge
+                        </Link>
+                        .
+                      </span>
+                    ) : (
+                      "No proposals match the current filter."
                     )}
-                  </td>
-                  <td className="p-3 font-mono text-slate-600">{JSON.stringify(p.parameters)}</td>
-                  <td className="p-3 flex flex-wrap gap-2 items-center">
-                    <button
-                      type="button"
-                      onClick={() => setSearchParams({ proposal: p.id })}
-                      className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
-                    >
-                      Events
-                    </button>
-                    {allowUndo && p.mode !== "shadow" && p.status === "APPLIED" && (
-                      <button
-                        type="button"
-                        onClick={() => setUndoTarget(p)}
-                        className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800 hover:bg-amber-100"
-                      >
-                        <Undo2 className="w-3 h-3" /> Request Undo
-                      </button>
-                    )}
-                    {allowReconcile && p.reconciliation_required && p.status === "APPLYING" && (
-                      <button
-                        type="button"
-                        onClick={() => setReconcileTarget(p)}
-                        className="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-indigo-800 hover:bg-indigo-100"
-                      >
-                        Reconcile
-                      </button>
-                    )}
-                    {observerOnly && <span className="text-slate-400">Observer (read-only)</span>}
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              ) : (
+                filteredProposals.map((p) => (
+                  <tr
+                    key={p.id}
+                    className={`border-b border-hairline last:border-b-0 transition-colors ${
+                      selectedId === p.id ? "bg-accent-soft" : "hover:bg-surface-hover"
+                    }`}
+                  >
+                    <td className="table-td">
+                      <div className="font-mono text-[12.5px] font-medium text-ink">{p.action_name}</div>
+                      <div className="font-mono text-[11px] text-ink-muted">
+                        {p.id.slice(0, 12)} · agent:{p.agent_id.slice(0, 8)}
+                      </div>
+                    </td>
+                    <td className="table-td">
+                      <div className="font-mono text-[12.5px] text-ink-secondary">
+                        {envNameById.get(p.environment_id) ?? p.environment_id.slice(0, 8)}
+                      </div>
+                      <div className="font-mono text-[11px] text-ink-muted">
+                        {p.mode} · policy v{p.policy_version}
+                      </div>
+                    </td>
+                    <td className="table-td">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <StatusBadge status={p.status} mode={p.mode} terminalReason={p.terminal_reason} />
+                        {p.operator_intervention_required ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-status-danger-border bg-status-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-status-danger">
+                            <AlertOctagon className="w-3 h-3" strokeWidth={1.5} />
+                            Operator Intervention
+                          </span>
+                        ) : p.reconciliation_required ? (
+                          <span className="inline-flex items-center rounded-md border border-status-info-border bg-status-info-bg px-1.5 py-0.5 text-[11px] font-medium text-status-info">
+                            Reconcile Needed
+                          </span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="table-td font-mono text-[11.5px] text-ink-secondary max-w-[240px] truncate">
+                      {JSON.stringify(p.parameters)}
+                    </td>
+                    <td className="table-td font-mono text-[11.5px] text-ink-muted tabular-nums whitespace-nowrap">
+                      {p.created_at.replace("T", " ").slice(0, 19)}Z
+                    </td>
+                    <td className="table-td text-right">
+                      <div className="inline-flex flex-wrap gap-1.5 items-center justify-end">
+                        <button type="button" onClick={() => selectProposal(p.id)} className="btn-secondary h-7 px-2.5 text-[12px]">
+                          Events
+                        </button>
+                        {allowUndo && p.mode !== "shadow" && p.status === "APPLIED" && (
+                          <button
+                            type="button"
+                            onClick={() => setUndoTarget(p)}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 text-[12px] font-medium text-status-warn hover:opacity-90 transition-opacity"
+                          >
+                            <Undo2 className="w-3 h-3" strokeWidth={1.5} /> Request Undo
+                          </button>
+                        )}
+                        {allowReconcile && p.reconciliation_required && p.status === "APPLYING" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReconcileResolution("APPLIED");
+                              setReconcileTarget(p);
+                            }}
+                            className="inline-flex h-7 items-center rounded-lg border border-status-info-border bg-status-info-bg px-2.5 text-[12px] font-medium text-status-info hover:opacity-90 transition-opacity"
+                          >
+                            Reconcile
+                          </button>
+                        )}
+                        {observerOnly && <span className="text-[11px] text-ink-muted">Observer (read-only)</span>}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </DataTableCard>
 
       {selectedId && detailLoading && !selectedDetail && (
-        <p role="status" className="text-xs text-slate-500">
-          Loading proposal trace and audit events...
+        <p role="status" className="text-[12.5px] text-ink-muted">
+          Loading proposal trace and audit events…
         </p>
       )}
 
       {selectedId && selectedDetail && (
-        <div className="rounded-lg border border-[#dce3ec] bg-white p-5">
+        <div className="console-card p-5">
           <ExecutionInspector
             detail={selectedDetail}
             eventsData={eventsData}
             session={session}
+            onRefreshEvidence={() => void loadSelected(selectedDetail.proposal.id)}
             onRequestUndo={
               allowUndo && selectedDetail.proposal.status === "APPLIED" && selectedDetail.proposal.mode !== "shadow"
                 ? () => setUndoTarget(selectedDetail.proposal)
@@ -328,7 +487,10 @@ export function ActionsPage({
             }
             onReconcile={
               allowReconcile && selectedDetail.proposal.reconciliation_required
-                ? () => setReconcileTarget(selectedDetail.proposal)
+                ? () => {
+                    setReconcileResolution("APPLIED");
+                    setReconcileTarget(selectedDetail.proposal);
+                  }
                 : undefined
             }
             onDemoDispatchApply={
@@ -373,7 +535,7 @@ export function ActionsPage({
       <ConfirmationDialog
         open={reconcileTarget !== null}
         title="Resolve Reconciliation as Applied"
-        description="Confirm target DB receipt verification before resolving an in-flight proposal."
+        description="Confirm target DB receipt verification before resolving an in-flight proposal. Never mark APPLIED unless a matching durable target receipt exists."
         confirmLabel="Mark Reconciled (APPLIED)"
         busy={busy}
         error={err}
@@ -383,9 +545,11 @@ export function ActionsPage({
           setBusy(true);
           setErr(null);
           try {
-            await consoleApi.reconcileProposal(reconcileTarget.id, "APPLIED", attestation);
+            const targetId = reconcileTarget.id;
+            await consoleApi.reconcileProposal(targetId, reconcileResolution, attestation);
             setReconcileTarget(null);
-            await load();
+            await Promise.all([load(), onRefreshDemo()]);
+            if (selectedId === targetId) await loadSelected(targetId);
           } catch (e: unknown) {
             setErr(e instanceof ConsoleApiError ? `[${e.code}] ${e.message}` : "Reconciliation failed");
           } finally {

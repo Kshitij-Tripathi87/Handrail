@@ -1,39 +1,84 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  assertCanonicalAuditValue,
   assertValidOrganizationTransition,
   canonicalizeJson,
+  CHECKPOINT_LEAF_PROTOCOL_V1,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   HumanRbacRole,
+  MIN_CONTRACTUAL_RETENTION_DAYS,
+  normalizeAuditTimestamp,
   type AgentRunLimits,
   type AgentRunState,
   type AgentRunUsage,
+  type AlertInstanceStatus,
+  type AlertRuleType,
+  type AlertSeverity,
+  type AuditEventHashVersion,
+  type CheckpointAnchorResultV1,
+  type CheckpointArchiveRecordV1,
+  type CheckpointLeafOpeningV1,
+  type CheckpointLifecycleState,
+  type CheckpointOutboxStatus,
   type EdgeTaskType,
+  type IncidentNoteKind,
+  type IncidentSeverity,
+  type IncidentStatus,
+  type IntegrationAuthType,
+  type IntegrationCapabilities,
+  type IntegrationCategory,
+  type IntegrationConnectorId,
+  type IntegrationDataClassification,
+  type IntegrationHealthStatus,
   type InvitationStatus,
   type MembershipStatus,
+  type MerkleConsistencyProofV1,
+  type MerkleInclusionProofV1,
   type OrganizationLifecycleState,
   type ProposalState,
   type RoleGrantSource,
+  type SignedTreeHeadV1,
+  type SigningKeyPurpose,
+  type WitnessReceiptV1,
 } from "@handrail/contracts";
+import { createCheckpointLeafCommitment } from "@handrail/evidence";
 import type { ActionDefinition } from "@handrail/action-contracts";
 import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
+  computeNextSubscriptionFromWebhook,
+  FALLBACK_BILLING_PLANS,
   hashAuditEvent,
+  hashAuditEventV2,
   type ActionDefinitionRow,
   type AgentCheckpointRow,
   type AgentClientRow,
   type AgentRunRow,
   type AgentStepRow,
+  type AlertInstanceRow,
+  type AlertRuleRow,
   type ApprovalDecisionRow,
+  type AuditEventAppendInput,
   type AuditEventRow,
+  type BillingAuditEventRow,
+  type BillingInvoiceRow,
+  type BillingPlanRow,
+  type BillingWebhookApplyInput,
   type ChangeProposalRow,
+  type CheckpointAnchorRow,
+  type CheckpointOutboxRow,
+  type CoalescedCheckpointBatchItem,
   type CompensationRecordRow,
   type ControlPlaneStore,
   type CreateProposalAtomicInput,
   type CreateProposalAtomicResult,
   type DelegationChainRow,
+  type DurableQuotaReservationRow,
+  type DurableTenantSubscriptionRow,
   type DurableUsageEventInput,
+  type DurableUsageEventRow,
+  type EdgeCompletionIdempotencyRow,
   type EdgeCredentialRow,
   type EdgeGatewayRow,
   type EnvironmentRow,
@@ -42,6 +87,8 @@ import {
   type FederatedIdentityMembershipRow,
   type FederatedIdentityUpsertInput,
   type IdentityOrganizationSummary,
+  type IncidentRow,
+  type IncidentTimelineNoteRow,
   type NotificationEnvelopeRow,
   type OrganizationInvitationRow,
   type OrganizationMemberRow,
@@ -52,6 +99,7 @@ import {
   type RateLimitDecision,
   type RoleBindingRow,
   type SigningKeyRow,
+  type TenantIntegrationRow,
   type TenantQuotaRow,
   type TrajectoryRecordRow,
   type TransitionAtomicInput,
@@ -99,6 +147,9 @@ function mapProposalRow(r: Record<string, unknown>): ChangeProposalRow {
     decision_source: (r.decision_source as ChangeProposalRow["decision_source"]) ?? null,
     reconciliation_required: Number(r.reconciliation_required) === 1,
     reconciliation_attempts: Number(r.reconciliation_attempts),
+    ...(r.operator_intervention_required !== undefined
+      ? { operator_intervention_required: Number(r.operator_intervention_required) === 1 }
+      : {}),
     parameters: JSON.parse(String(r.parameters_json)) as Record<string, unknown>,
     request_digest: String(r.request_digest),
     preview_digest: r.preview_digest ? String(r.preview_digest) : null,
@@ -131,6 +182,15 @@ function mapOutboxRow(r: Record<string, unknown>): OutboxEventRow {
     dead_letter_reason: r.dead_letter_reason ? String(r.dead_letter_reason) : null,
     last_error_code: r.last_error_code ? String(r.last_error_code) : null,
     replayed_from_id: r.replayed_from_id ? String(r.replayed_from_id) : null,
+    ...(r.recovery_disposition !== undefined
+      ? { recovery_disposition: r.recovery_disposition ? (String(r.recovery_disposition) as OutboxEventRow["recovery_disposition"]) : null }
+      : {}),
+    ...(r.reconciliation_generation !== undefined
+      ? { reconciliation_generation: Number(r.reconciliation_generation) }
+      : {}),
+    ...(r.last_recovery_at !== undefined
+      ? { last_recovery_at: r.last_recovery_at ? String(r.last_recovery_at) : null }
+      : {}),
     created_at: String(r.created_at),
   };
 }
@@ -182,8 +242,17 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasV2Schema: boolean;
   private readonly hasIdentitySchema: boolean;
   private readonly hasBillingSchema: boolean;
+  private readonly hasDurableBillingSchema: boolean;
   private readonly hasEdgeCredentialsSchema: boolean;
   private readonly hasNotificationsSchema: boolean;
+  private readonly hasEvidenceV2Schema: boolean;
+  private readonly hasCheckpointOutboxSchema: boolean;
+  private readonly hasRecoverySchema: boolean;
+  private readonly hasIntegrationsSchema: boolean;
+  private readonly hasAlertsSchema: boolean;
+  private readonly hasRevokedSessionsSchema: boolean;
+  private readonly hasLocalDevCredentialsSchema: boolean;
+  private readonly hasWorkerHeartbeatsSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -194,11 +263,30 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             .get(name) as { name?: string } | undefined
         )?.name
       );
+    const hasColumn = (table: string, col: string) => {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+      return cols.some((c) => c.name === col);
+    };
     this.hasV2Schema = hasTable("evidence_heads");
     this.hasIdentitySchema = hasTable("identity_accounts");
     this.hasBillingSchema = hasTable("usage_ledger_events");
+    this.hasDurableBillingSchema = hasTable("billing_webhook_inbox");
     this.hasEdgeCredentialsSchema = hasTable("edge_credentials");
     this.hasNotificationsSchema = hasTable("notification_envelopes");
+    this.hasEvidenceV2Schema =
+      hasColumn("audit_events", "hash_version") && hasColumn("signing_keys", "purpose");
+    this.hasCheckpointOutboxSchema = hasTable("checkpoint_outbox") && hasTable("checkpoint_anchors");
+    this.hasRecoverySchema =
+      hasTable("edge_completion_idempotency") && hasColumn("change_proposals", "operator_intervention_required");
+    this.hasIntegrationsSchema = hasTable("tenant_integrations");
+    this.hasAlertsSchema =
+      hasTable("alert_rules") &&
+      hasTable("alert_instances") &&
+      hasTable("incidents") &&
+      hasTable("incident_timeline_notes");
+    this.hasRevokedSessionsSchema = hasTable("revoked_sessions");
+    this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
+    this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -217,7 +305,9 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     }
   }
 
-  private appendAuditSync(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): void {
+  private appendAuditSync(ev: AuditEventAppendInput): void {
+    const occurredAt = normalizeAuditTimestamp(ev.occurred_at);
+    assertCanonicalAuditValue(ev.payload, "$.payload");
     let seq: number;
     let prevHash: string | null;
 
@@ -227,7 +317,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           `INSERT OR IGNORE INTO evidence_heads (tenant_id, aggregate_id, last_sequence, last_digest, updated_at)
            VALUES (?, ?, 0, NULL, ?)`
         )
-        .run(ev.tenant_id, ev.aggregate_id, ev.occurred_at);
+        .run(ev.tenant_id, ev.aggregate_id, occurredAt);
       const head = this.db
         .prepare(`SELECT last_sequence, last_digest FROM evidence_heads WHERE tenant_id = ? AND aggregate_id = ?`)
         .get(ev.tenant_id, ev.aggregate_id) as { last_sequence: number; last_digest: string | null } | undefined;
@@ -243,7 +333,84 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       prevHash = prev ? prev.digest : null;
     }
 
-    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, ev.occurred_at);
+    if (this.hasEvidenceV2Schema) {
+      const digest = hashAuditEventV2({
+        tenantId: ev.tenant_id,
+        aggregateId: ev.aggregate_id,
+        eventId: ev.id,
+        sequence: seq,
+        eventType: ev.event_type,
+        actorId: ev.actor_id,
+        actorRole: ev.actor_role,
+        payload: ev.payload,
+        previousDigest: prevHash,
+        occurredAt,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO audit_events (
+            id, tenant_id, aggregate_id, sequence, hash_version, event_type, actor_id, actor_role, payload_json, prev_hash, digest, occurred_at
+          ) VALUES (?, ?, ?, ?, 'v2', ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          ev.id,
+          ev.tenant_id,
+          ev.aggregate_id,
+          seq,
+          ev.event_type,
+          ev.actor_id,
+          ev.actor_role,
+          canonicalizeJson(ev.payload),
+          prevHash,
+          digest,
+          occurredAt
+        );
+
+      if (this.hasV2Schema) {
+        this.db
+          .prepare(
+            `UPDATE evidence_heads SET last_sequence = ?, last_digest = ?, last_hash_version = 'v2', updated_at = ? WHERE tenant_id = ? AND aggregate_id = ?`
+          )
+          .run(seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id);
+      }
+
+      if (this.hasCheckpointOutboxSchema) {
+        const checkpointId = randomUUID();
+        const { opening, leafHash } = createCheckpointLeafCommitment({
+          tenantId: ev.tenant_id,
+          aggregateId: ev.aggregate_id,
+          sequence: seq,
+          eventDigest: digest,
+          hashVersion: "v2",
+          checkpointId,
+        });
+        this.db
+          .prepare(
+            `INSERT INTO checkpoint_outbox (
+              id, tenant_id, aggregate_id, sequence, event_id, event_digest, hash_version,
+              commitment_nonce, leaf_hash, status, coalesced_into_id, attempts,
+              next_attempt_at, last_error, created_at, updated_at, dispatched_at, acknowledged_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'v2', ?, ?, 'PENDING', NULL, 0, ?, NULL, ?, ?, NULL, NULL)`
+          )
+          .run(
+            checkpointId,
+            ev.tenant_id,
+            ev.aggregate_id,
+            seq,
+            ev.id,
+            digest,
+            opening.nonce,
+            leafHash,
+            occurredAt,
+            occurredAt,
+            occurredAt
+          );
+      }
+      return;
+    }
+
+    const digest = hashAuditEvent(seq, ev.event_type, ev.payload, prevHash, occurredAt);
 
     this.db
       .prepare(
@@ -262,7 +429,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         canonicalizeJson(ev.payload),
         prevHash,
         digest,
-        ev.occurred_at
+        occurredAt
       );
 
     if (this.hasV2Schema) {
@@ -270,23 +437,121 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .prepare(
           `UPDATE evidence_heads SET last_sequence = ?, last_digest = ?, updated_at = ? WHERE tenant_id = ? AND aggregate_id = ?`
         )
-        .run(seq, digest, ev.occurred_at, ev.tenant_id, ev.aggregate_id);
+        .run(seq, digest, occurredAt, ev.tenant_id, ev.aggregate_id);
     }
   }
 
-  async getSigningKeys(includeRetired = false): Promise<SigningKeyRow[]> {
+  async getSigningKeys(includeRetired = false, purpose?: SigningKeyPurpose): Promise<SigningKeyRow[]> {
+    if (this.hasEvidenceV2Schema) {
+      const clauses: string[] = [];
+      const params: SQLInputValue[] = [];
+      if (!includeRetired) {
+        clauses.push(`status IN ('active', 'grace')`);
+      }
+      if (purpose) {
+        clauses.push(`purpose = ?`);
+        params.push(purpose);
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const rows = this.db
+        .prepare(
+          `SELECT kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+           FROM signing_keys${where}`
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        kid: String(r.kid),
+        public_key_pem: String(r.public_key_pem),
+        purpose: (r.purpose ? String(r.purpose) : "approval") as SigningKeyPurpose,
+        status: r.status as SigningKeyRow["status"],
+        not_before: r.not_before ? String(r.not_before) : null,
+        not_after: r.not_after ? String(r.not_after) : null,
+        revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+        compromised_at: r.compromised_at ? String(r.compromised_at) : null,
+        revocation_reason: r.revocation_reason ? String(r.revocation_reason) : null,
+        created_at: String(r.created_at),
+      }));
+    }
+
     const sql = includeRetired
       ? `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys`
-      : `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status != 'retired'`;
-    return this.db.prepare(sql).all() as unknown as SigningKeyRow[];
+      : `SELECT kid, public_key_pem, status, not_after, created_at FROM signing_keys WHERE status IN ('active', 'grace')`;
+    const rows = this.db.prepare(sql).all() as Array<Record<string, unknown>>;
+    const mapped: SigningKeyRow[] = rows.map((r) => ({
+      kid: String(r.kid),
+      public_key_pem: String(r.public_key_pem),
+      purpose: "approval",
+      status: r.status as SigningKeyRow["status"],
+      not_before: null,
+      not_after: r.not_after ? String(r.not_after) : null,
+      revoked_at: null,
+      compromised_at: null,
+      revocation_reason: null,
+      created_at: String(r.created_at),
+    }));
+    return purpose ? mapped.filter((k) => k.purpose === purpose) : mapped;
   }
 
   async upsertSigningKey(key: SigningKeyRow): Promise<void> {
+    if (key.not_before && key.not_after && Date.parse(key.not_before) > Date.parse(key.not_after)) {
+      throw new HandrailError("INVALID_REQUEST", "Signing key not_before cannot be after not_after");
+    }
+    if (key.compromised_at && key.status !== "revoked") {
+      throw new HandrailError("INVALID_REQUEST", "Signing key compromised_at requires status 'revoked'");
+    }
+    if (this.hasEvidenceV2Schema) {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO signing_keys (
+            kid, public_key_pem, purpose, status, not_before, not_after, revoked_at, compromised_at, revocation_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          key.kid,
+          key.public_key_pem,
+          key.purpose ?? "approval",
+          key.status,
+          key.not_before ?? null,
+          key.not_after,
+          key.revoked_at ?? null,
+          key.compromised_at ?? null,
+          key.revocation_reason ?? null,
+          key.created_at
+        );
+      return;
+    }
     this.db
       .prepare(
         `INSERT OR REPLACE INTO signing_keys (kid, public_key_pem, status, not_after, created_at) VALUES (?, ?, ?, ?, ?)`
       )
       .run(key.kid, key.public_key_pem, key.status, key.not_after, key.created_at);
+  }
+
+  async revokeSigningKey(params: {
+    kid: string;
+    revokedAt: string;
+    compromisedAt?: string | null;
+    reason: string;
+  }): Promise<boolean> {
+    if (!this.hasEvidenceV2Schema) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Signing key revocation requires migration 008_evidence_v2_and_key_lifecycle.sql"
+      );
+    }
+    const revokedAt = normalizeAuditTimestamp(params.revokedAt);
+    const compromisedAt = params.compromisedAt ? normalizeAuditTimestamp(params.compromisedAt) : null;
+    const res = this.db
+      .prepare(
+        `UPDATE signing_keys
+         SET status = 'revoked',
+             revoked_at = COALESCE(revoked_at, ?),
+             compromised_at = COALESCE(?, compromised_at),
+             revocation_reason = ?
+         WHERE kid = ?`
+      )
+      .run(revokedAt, compromisedAt, params.reason, params.kid);
+    return Number(res.changes) > 0;
   }
 
   async getEnvironmentByName(tenantId: string, name: string): Promise<EnvironmentRow | null> {
@@ -878,6 +1143,10 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         sets.push("reconciliation_attempts = ?");
         params.push(input.reconciliationAttempts);
       }
+      if (input.operatorInterventionRequired !== undefined && this.hasRecoverySchema) {
+        sets.push("operator_intervention_required = ?");
+        params.push(input.operatorInterventionRequired ? 1 : 0);
+      }
       if (input.previewDigest !== undefined) {
         sets.push("preview_digest = ?");
         params.push(input.previewDigest);
@@ -1014,28 +1283,109 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       if (input.attemptUpdate && this.hasV2Schema) {
         const au = input.attemptUpdate;
-        this.db
-          .prepare(
-            `UPDATE execution_attempts
-             SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
-                 error_code = ?, finished_at = ?
-             WHERE tenant_id = ? AND lease_id = ?`
-          )
-          .run(
-            au.status,
-            au.verificationStatus,
-            au.targetReceiptDigest ?? null,
-            au.errorCode ?? null,
-            au.finishedAt ?? input.updatedAt,
-            input.tenantId,
-            au.leaseId
-          );
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
+                   error_code = ?, stage = COALESCE(?, stage), finished_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.stage ?? "terminal",
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = ?, verification_status = ?, target_receipt_digest = COALESCE(?, target_receipt_digest),
+                   error_code = ?, finished_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(
+              au.status,
+              au.verificationStatus,
+              au.targetReceiptDigest ?? null,
+              au.errorCode ?? null,
+              au.finishedAt ?? input.updatedAt,
+              input.tenantId,
+              au.leaseId
+            );
+        }
       }
 
       if (input.completeLeaseId) {
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed', recovery_disposition = 'terminal', last_recovery_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(input.updatedAt, input.tenantId, input.completeLeaseId);
+        } else {
+          this.db
+            .prepare(`UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = ? AND lease_id = ?`)
+            .run(input.tenantId, input.completeLeaseId);
+        }
+      }
+
+      if (input.supersedePendingReconcile) {
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed',
+                   dead_letter_reason = 'superseded_by_receipt',
+                   recovery_disposition = 'terminal',
+                   last_recovery_at = ?
+               WHERE tenant_id = ?
+                 AND proposal_id = ?
+                 AND task_type = 'RECONCILE'
+                 AND delivery_state = 'pending'`
+            )
+            .run(input.updatedAt, input.tenantId, input.proposalId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE outbox_events
+               SET delivery_state = 'completed'
+               WHERE tenant_id = ?
+                 AND proposal_id = ?
+                 AND task_type = 'RECONCILE'
+                 AND delivery_state = 'pending'`
+            )
+            .run(input.tenantId, input.proposalId);
+        }
+      }
+
+      if (input.completionIdempotency && this.hasRecoverySchema) {
+        const ci = input.completionIdempotency;
         this.db
-          .prepare(`UPDATE outbox_events SET delivery_state = 'completed' WHERE tenant_id = ? AND lease_id = ?`)
-          .run(input.tenantId, input.completeLeaseId);
+          .prepare(
+            `INSERT INTO edge_completion_idempotency (
+              tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+              completion_digest, response_json, accepted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            ci.tenant_id,
+            ci.outbox_id,
+            ci.lease_id,
+            ci.lease_epoch,
+            ci.proposal_id,
+            ci.task_type,
+            ci.completion_digest,
+            canonicalizeJson(ci.response),
+            ci.accepted_at
+          );
       }
 
       if (input.outboxTask) {
@@ -1084,6 +1434,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -1113,6 +1464,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -1361,6 +1713,107 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return r ? mapOutboxRow(r) : null;
   }
 
+  async getExecutionAttemptByLease(tenantId: string, leaseId: string): Promise<ExecutionAttemptRow | null> {
+    if (!this.hasV2Schema) return null;
+    const r = this.db
+      .prepare(`SELECT * FROM execution_attempts WHERE tenant_id = ? AND lease_id = ? LIMIT 1`)
+      .get(tenantId, leaseId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      proposal_id: String(r.proposal_id),
+      outbox_id: String(r.outbox_id),
+      edge_id: String(r.edge_id),
+      lease_id: String(r.lease_id),
+      lease_token: String(r.lease_token),
+      lease_epoch: Number(r.lease_epoch),
+      status: r.status as ExecutionAttemptRow["status"],
+      verification_status: r.verification_status as ExecutionAttemptRow["verification_status"],
+      target_receipt_digest: r.target_receipt_digest ? String(r.target_receipt_digest) : null,
+      error_code: r.error_code ? String(r.error_code) : null,
+      ...(r.stage !== undefined ? { stage: r.stage ? String(r.stage) : null } : {}),
+      ...(r.last_heartbeat_at !== undefined ? { last_heartbeat_at: r.last_heartbeat_at ? String(r.last_heartbeat_at) : null } : {}),
+      started_at: String(r.started_at),
+      finished_at: r.finished_at ? String(r.finished_at) : null,
+    };
+  }
+
+  async getEdgeCompletionIdempotency(
+    tenantId: string,
+    outboxId: string,
+    leaseEpoch: number
+  ): Promise<EdgeCompletionIdempotencyRow | null> {
+    if (!this.hasRecoverySchema) return null;
+    const r = this.db
+      .prepare(
+        `SELECT * FROM edge_completion_idempotency
+         WHERE tenant_id = ? AND outbox_id = ? AND lease_epoch = ?`
+      )
+      .get(tenantId, outboxId, leaseEpoch) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      tenant_id: String(r.tenant_id),
+      outbox_id: String(r.outbox_id),
+      lease_id: String(r.lease_id),
+      lease_epoch: Number(r.lease_epoch),
+      proposal_id: String(r.proposal_id),
+      task_type: r.task_type as EdgeTaskType,
+      completion_digest: String(r.completion_digest),
+      response: JSON.parse(String(r.response_json)) as Record<string, unknown>,
+      accepted_at: String(r.accepted_at),
+    };
+  }
+
+  async saveEdgeCompletionIdempotency(
+    row: EdgeCompletionIdempotencyRow
+  ): Promise<{ inserted: boolean; existing?: EdgeCompletionIdempotencyRow }> {
+    if (!this.hasRecoverySchema) return { inserted: true };
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM edge_completion_idempotency
+           WHERE tenant_id = ? AND outbox_id = ? AND lease_epoch = ?`
+        )
+        .get(row.tenant_id, row.outbox_id, row.lease_epoch) as Record<string, unknown> | undefined;
+      if (existing) {
+        return {
+          inserted: false,
+          existing: {
+            tenant_id: String(existing.tenant_id),
+            outbox_id: String(existing.outbox_id),
+            lease_id: String(existing.lease_id),
+            lease_epoch: Number(existing.lease_epoch),
+            proposal_id: String(existing.proposal_id),
+            task_type: existing.task_type as EdgeTaskType,
+            completion_digest: String(existing.completion_digest),
+            response: JSON.parse(String(existing.response_json)) as Record<string, unknown>,
+            accepted_at: String(existing.accepted_at),
+          },
+        };
+      }
+      this.db
+        .prepare(
+          `INSERT INTO edge_completion_idempotency (
+            tenant_id, outbox_id, lease_id, lease_epoch, proposal_id, task_type,
+            completion_digest, response_json, accepted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          row.tenant_id,
+          row.outbox_id,
+          row.lease_id,
+          row.lease_epoch,
+          row.proposal_id,
+          row.task_type,
+          row.completion_digest,
+          canonicalizeJson(row.response),
+          row.accepted_at
+        );
+      return { inserted: true };
+    });
+  }
+
   async heartbeatOutboxLease(params: {
     tenantId: string;
     leaseId: string;
@@ -1389,11 +1842,23 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .run(params.leaseExpiresAtIso, params.tenantId, String(row.id));
 
       if (this.hasV2Schema) {
-        this.db
-          .prepare(
-            `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = ? AND lease_id = ? AND status = 'leased'`
-          )
-          .run(params.tenantId, params.leaseId);
+        if (this.hasRecoverySchema) {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts
+               SET status = CASE WHEN status = 'leased' THEN 'acked' ELSE status END,
+                   stage = ?,
+                   last_heartbeat_at = ?
+               WHERE tenant_id = ? AND lease_id = ?`
+            )
+            .run(params.stage, params.nowIso, params.tenantId, params.leaseId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE execution_attempts SET status = 'acked' WHERE tenant_id = ? AND lease_id = ? AND status = 'leased'`
+            )
+            .run(params.tenantId, params.leaseId);
+        }
       }
       return { ok: true, leaseExpiresAt: params.leaseExpiresAtIso };
     });
@@ -1522,10 +1987,13 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     tenantId: string;
     nowIso: string;
     reconcileRetryDelayMs: number;
-  }): Promise<{ expiredIds: string[]; reconciliationIds: string[] }> {
+    maxReconciliationAttempts?: number;
+  }): Promise<{ expiredIds: string[]; reconciliationIds: string[]; operatorRequiredIds?: string[] }> {
+    const maxReconcileAttempts = Math.max(1, params.maxReconciliationAttempts ?? 5);
     return this.runInTx(() => {
       const expiredIds: string[] = [];
       const reconciliationIds: string[] = [];
+      const operatorRequiredIds: string[] = [];
 
       const expRows = this.db
         .prepare(
@@ -1555,7 +2023,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
       const staleLeases = this.db
         .prepare(
-          `SELECT o.id AS outbox_id, o.proposal_id, o.lease_id, o.epoch, p.environment_id, p.revision, p.status, p.reconciliation_attempts
+          `SELECT o.id AS outbox_id, o.proposal_id, o.task_type, o.lease_id, o.epoch, o.attempts,
+                  p.environment_id, p.revision, p.status, p.reconciliation_attempts, p.expires_at
            FROM outbox_events o
            JOIN change_proposals p ON p.id = o.proposal_id AND p.tenant_id = o.tenant_id
            WHERE o.tenant_id = ? AND o.delivery_state = 'leased' AND o.lease_expires_at <= ?`
@@ -1563,21 +2032,53 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         .all(params.tenantId, params.nowIso) as Array<{
         outbox_id: string;
         proposal_id: string;
+        task_type: string;
         lease_id: string | null;
         epoch: number;
+        attempts: number;
         environment_id: string;
         revision: number;
         status: string;
         reconciliation_attempts: number;
+        expires_at: string;
       }>;
 
       for (const sl of staleLeases) {
+        const isTerminalProposal =
+          sl.status === "APPLIED" ||
+          sl.status === "UNDONE" ||
+          sl.status === "UNDO_BLOCKED" ||
+          sl.status === "FAILED" ||
+          sl.status === "STALE" ||
+          sl.status === "REJECTED" ||
+          sl.status === "EXPIRED";
+
+        const deadReason = isTerminalProposal ? "proposal_terminal" : "lease_expired";
+        const disposition = isTerminalProposal
+          ? "terminal"
+          : sl.task_type === "PREVIEW"
+          ? "resume_safe"
+          : "receipt_lookup_required";
+
         if (this.hasV2Schema) {
-          this.db
-            .prepare(
-              `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = 'lease_expired' WHERE id = ? AND tenant_id = ?`
-            )
-            .run(sl.outbox_id, params.tenantId);
+          if (this.hasRecoverySchema) {
+            this.db
+              .prepare(
+                `UPDATE outbox_events
+                 SET delivery_state = 'dead_letter',
+                     dead_letter_reason = ?,
+                     recovery_disposition = ?,
+                     last_recovery_at = ?
+                 WHERE id = ? AND tenant_id = ?`
+              )
+              .run(deadReason, disposition, params.nowIso, sl.outbox_id, params.tenantId);
+          } else {
+            this.db
+              .prepare(
+                `UPDATE outbox_events SET delivery_state = 'dead_letter', dead_letter_reason = ? WHERE id = ? AND tenant_id = ?`
+              )
+              .run(deadReason, sl.outbox_id, params.tenantId);
+          }
           if (sl.lease_id) {
             this.db
               .prepare(
@@ -1592,8 +2093,119 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             .run(sl.outbox_id, params.tenantId);
         }
 
+        if (isTerminalProposal) {
+          continue;
+        }
+
+        // Safe read-only PREVIEW requeue (bounded to 3 attempts, deduplicated)
+        if (sl.task_type === "PREVIEW" && sl.status === "PROPOSED" && sl.expires_at > params.nowIso && Number(sl.attempts) < 3) {
+          const existingPreview = this.db
+            .prepare(
+              `SELECT id FROM outbox_events
+               WHERE tenant_id = ? AND proposal_id = ? AND task_type = 'PREVIEW' AND delivery_state IN ('pending', 'leased')
+               LIMIT 1`
+            )
+            .get(params.tenantId, sl.proposal_id) as { id?: string } | undefined;
+          if (!existingPreview?.id) {
+            const retryAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
+            if (this.hasRecoverySchema) {
+              this.db
+                .prepare(
+                  `INSERT INTO outbox_events (
+                    id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                    epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, last_recovery_at, created_at
+                  ) VALUES (?, ?, ?, ?, 'PREVIEW', 'pending', NULL, NULL, ?, NULL, ?, ?, 0, 'resume_safe', ?, ?)`
+                )
+                .run(
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  sl.epoch,
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso,
+                  params.nowIso
+                );
+            } else {
+              this.db
+                .prepare(
+                  `INSERT INTO outbox_events (
+                    id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
+                  ) VALUES (?, ?, ?, ?, 'PREVIEW', 'pending', NULL, ?, NULL, ?, ?, ?)`
+                )
+                .run(
+                  randomUUID(),
+                  params.tenantId,
+                  sl.environment_id,
+                  sl.proposal_id,
+                  sl.epoch,
+                  Number(sl.attempts),
+                  retryAt,
+                  params.nowIso
+                );
+            }
+          }
+          continue;
+        }
+
+        // Mutating APPLY / UNDO / RECONCILE: NEVER blindly requeue APPLY or UNDO.
+        // Deduplicate pending RECONCILE tasks and bound reconciliation attempts.
         if (sl.status === "APPLYING" || sl.status === "UNDO_PENDING") {
+          const existingReconcile = this.db
+            .prepare(
+              `SELECT id FROM outbox_events
+               WHERE tenant_id = ? AND proposal_id = ? AND task_type = 'RECONCILE' AND delivery_state IN ('pending', 'leased')
+               LIMIT 1`
+            )
+            .get(params.tenantId, sl.proposal_id) as { id?: string } | undefined;
+          if (existingReconcile?.id) {
+            continue;
+          }
+
           const nextAttempts = Number(sl.reconciliation_attempts) + 1;
+          if (nextAttempts > maxReconcileAttempts) {
+            if (this.hasRecoverySchema) {
+              this.db
+                .prepare(
+                  `UPDATE change_proposals
+                   SET reconciliation_required = 1, operator_intervention_required = 1, revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND tenant_id = ? AND revision = ?`
+                )
+                .run(params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
+              this.db
+                .prepare(
+                  `UPDATE outbox_events SET recovery_disposition = 'operator_required', last_recovery_at = ? WHERE id = ? AND tenant_id = ?`
+                )
+                .run(params.nowIso, sl.outbox_id, params.tenantId);
+            } else {
+              this.db
+                .prepare(
+                  `UPDATE change_proposals
+                   SET reconciliation_required = 1, revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND tenant_id = ? AND revision = ?`
+                )
+                .run(params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
+            }
+            this.appendAuditSync({
+              id: randomUUID(),
+              tenant_id: params.tenantId,
+              aggregate_id: sl.proposal_id,
+              event_type: "proposal.operator_intervention_required",
+              actor_id: "reaper",
+              actor_role: "reaper",
+              payload: {
+                stale_outbox_id: sl.outbox_id,
+                reconciliation_attempts: Number(sl.reconciliation_attempts),
+                max_reconciliation_attempts: maxReconcileAttempts,
+                reason: "max_reconciliation_attempts_exceeded",
+              },
+              occurred_at: params.nowIso,
+            });
+            operatorRequiredIds.push(sl.proposal_id);
+            continue;
+          }
+
           this.db
             .prepare(
               `UPDATE change_proposals SET reconciliation_required = 1, reconciliation_attempts = ?, revision = revision + 1, updated_at = ?
@@ -1601,14 +2213,39 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             )
             .run(nextAttempts, params.nowIso, sl.proposal_id, params.tenantId, sl.revision);
 
-          const nextAt = new Date(new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs).toISOString();
-          this.db
-            .prepare(
-              `INSERT INTO outbox_events (
-                id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
-              ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, ?, NULL, 0, ?, ?)`
-            )
-            .run(randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, sl.epoch, nextAt, params.nowIso);
+          const backoffMultiplier = Math.min(16, 2 ** Math.max(0, nextAttempts - 1));
+          const nextAt = new Date(
+            new Date(params.nowIso).getTime() + params.reconcileRetryDelayMs * backoffMultiplier
+          ).toISOString();
+
+          if (this.hasRecoverySchema) {
+            this.db
+              .prepare(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, lease_token,
+                  epoch, lease_expires_at, attempts, next_attempt_at, priority, recovery_disposition, reconciliation_generation, last_recovery_at, created_at
+                ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, NULL, ?, NULL, 0, ?, 1, 'receipt_lookup_required', ?, ?, ?)`
+              )
+              .run(
+                randomUUID(),
+                params.tenantId,
+                sl.environment_id,
+                sl.proposal_id,
+                sl.epoch,
+                nextAt,
+                nextAttempts,
+                params.nowIso,
+                params.nowIso
+              );
+          } else {
+            this.db
+              .prepare(
+                `INSERT INTO outbox_events (
+                  id, tenant_id, environment_id, proposal_id, task_type, delivery_state, lease_id, epoch, lease_expires_at, attempts, next_attempt_at, created_at
+                ) VALUES (?, ?, ?, ?, 'RECONCILE', 'pending', NULL, ?, NULL, 0, ?, ?)`
+              )
+              .run(randomUUID(), params.tenantId, sl.environment_id, sl.proposal_id, sl.epoch, nextAt, params.nowIso);
+          }
 
           this.appendAuditSync({
             id: randomUUID(),
@@ -1617,14 +2254,14 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             event_type: "proposal.reconciliation_flagged",
             actor_id: "reaper",
             actor_role: "reaper",
-            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts },
+            payload: { stale_outbox_id: sl.outbox_id, attempt: nextAttempts, generation: nextAttempts },
             occurred_at: params.nowIso,
           });
           reconciliationIds.push(sl.proposal_id);
         }
       }
 
-      return { expiredIds, reconciliationIds };
+      return { expiredIds, reconciliationIds, operatorRequiredIds };
     });
   }
 
@@ -2809,6 +3446,41 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         throw new HandrailError("STATE_CONFLICT", "Organization is not accepting new memberships");
       }
 
+      // Atomic seat-cap enforcement inside BEGIN IMMEDIATE transaction.
+      // Pending invitations and suspended/revoked memberships NEVER consume billable seats.
+      let maxActiveSeats = FALLBACK_BILLING_PLANS.shadow_pilot_v1.max_active_seats;
+      if (this.hasDurableBillingSchema) {
+        const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+        const sub = this.ensureTenantSubscriptionSync(tenantId, defaultPlan, params.nowIso);
+        maxActiveSeats = sub.max_active_seats;
+      }
+      const alreadyActive = this.db
+        .prepare(
+          `SELECT 1
+           FROM identity_memberships m
+           JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+           WHERE m.tenant_id = ? AND m.identity_id = ? AND m.status = 'active' AND u.status = 'active'
+           LIMIT 1`
+        )
+        .get(tenantId, params.identityId);
+      if (!alreadyActive) {
+        const seatRow = this.db
+          .prepare(
+            `SELECT COUNT(DISTINCT m.user_id) AS total
+             FROM identity_memberships m
+             JOIN users u ON u.tenant_id = m.tenant_id AND u.id = m.user_id
+             WHERE m.tenant_id = ? AND m.status = 'active' AND u.status = 'active'`
+          )
+          .get(tenantId) as { total: number } | undefined;
+        const currentSeats = Number(seatRow?.total ?? 0);
+        if (currentSeats >= maxActiveSeats) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            `Active human seat limit (${maxActiveSeats}) reached for this organization`
+          );
+        }
+      }
+
       const invitedRoles = JSON.parse(String(inv.role_keys_json)) as HumanRbacRole[];
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => invitedRoles.includes(r)) ?? "auditor";
 
@@ -3280,7 +3952,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async appendTenantAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendTenantAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     this.runInTx(() => {
       this.appendAuditSync(ev);
     });
@@ -3315,6 +3987,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       tenant_id: String(r.tenant_id),
       aggregate_id: String(r.aggregate_id),
       sequence: Number(r.sequence),
+      hash_version: (r.hash_version === "v2" ? "v2" : "v1") as AuditEventHashVersion,
       event_type: String(r.event_type),
       actor_id: String(r.actor_id),
       actor_role: String(r.actor_role),
@@ -3924,7 +4597,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
   private static readonly ROLLBACK_SENTINEL = Symbol("rollback_transition");
 
-  async appendAuditEvent(ev: Omit<AuditEventRow, "sequence" | "prev_hash" | "digest">): Promise<void> {
+  async appendAuditEvent(ev: AuditEventAppendInput): Promise<void> {
     this.runInTx(() => {
       this.appendAuditSync(ev);
     });
@@ -4156,5 +4829,2301 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       )
       .all(tenantId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapNotificationEnvelopeRow(r));
+  }
+
+  private assertDurableBillingSchema(): void {
+    if (!this.hasDurableBillingSchema) {
+      throw new Error("Durable billing schema missing; apply db/sqlite/007_durable_billing_and_seat_caps.sql");
+    }
+  }
+
+  private mapBillingPlan(r: Record<string, unknown>): BillingPlanRow {
+    return {
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      display_name: String(r.display_name),
+      billing_interval: (r.billing_interval === "year" ? "year" : "month"),
+      currency: (String(r.currency).toUpperCase() === "USD" ? "USD" : "INR"),
+      base_amount_minor: Number(r.base_amount_minor),
+      per_seat_amount_minor: Number(r.per_seat_amount_minor),
+      monthly_proposal_quota: Number(r.monthly_proposal_quota),
+      max_active_edges: Number(r.max_active_edges),
+      max_active_seats: Number(r.max_active_seats),
+      evidence_retention_days: Number(r.evidence_retention_days),
+      provider_plan_id: r.provider_plan_id ? String(r.provider_plan_id) : null,
+      active: Number(r.active) === 1,
+      target_writes_authorized: false,
+    };
+  }
+
+  private mapSubscriptionRow(r: Record<string, unknown>): DurableTenantSubscriptionRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      billing_interval: (r.billing_interval === "year" ? "year" : "month"),
+      currency: (String(r.currency ?? "INR").toUpperCase() === "USD" ? "USD" : "INR"),
+      base_amount_minor: Number(r.base_amount_minor ?? 0),
+      per_seat_amount_minor: Number(r.per_seat_amount_minor ?? 0),
+      max_active_seats: Number(r.max_active_seats ?? 10),
+      monthly_proposal_quota: Number(r.monthly_proposal_quota ?? 10_000),
+      state: r.state as DurableTenantSubscriptionRow["state"],
+      provider: String(r.provider),
+      provider_subscription_id: r.provider_subscription_id ? String(r.provider_subscription_id) : null,
+      grace_until: r.grace_until ? String(r.grace_until) : null,
+      current_period_start: String(r.current_period_start),
+      current_period_end: String(r.current_period_end),
+      disputed: Number(r.disputed ?? 0) === 1,
+      cancel_at_period_end: Number(r.cancel_at_period_end ?? 0) === 1,
+      cancelled_at: r.cancelled_at ? String(r.cancelled_at) : null,
+      last_provider_event_at: r.last_provider_event_at ? String(r.last_provider_event_at) : null,
+      last_reconciled_at: r.last_reconciled_at ? String(r.last_reconciled_at) : null,
+      reconciliation_status: (String(r.reconciliation_status ?? "ok") as DurableTenantSubscriptionRow["reconciliation_status"]),
+      read_only_enforced: Number(r.read_only_enforced) === 1,
+      target_writes_authorized: false,
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private getBillingPlanSync(planCode: string): BillingPlanRow {
+    if (!this.hasDurableBillingSchema) {
+      return FALLBACK_BILLING_PLANS[planCode] ?? FALLBACK_BILLING_PLANS.shadow_pilot_v1;
+    }
+    const row = this.db
+      .prepare(`SELECT * FROM billing_plans WHERE plan_code = ? ORDER BY plan_version DESC LIMIT 1`)
+      .get(planCode) as Record<string, unknown> | undefined;
+    if (row) return this.mapBillingPlan(row);
+    return FALLBACK_BILLING_PLANS[planCode] ?? FALLBACK_BILLING_PLANS.shadow_pilot_v1;
+  }
+
+  private ensureTenantSubscriptionSync(
+    tenantId: string,
+    plan: BillingPlanRow,
+    nowIso: string
+  ): DurableTenantSubscriptionRow {
+    const periodEnd = new Date(Date.parse(nowIso) + 30 * 24 * 3600 * 1000).toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO tenant_subscriptions (
+           id, tenant_id, plan_code, plan_version, billing_interval, currency,
+           base_amount_minor, per_seat_amount_minor, max_active_seats, monthly_proposal_quota,
+           state, provider, provider_subscription_id, grace_until,
+           current_period_start, current_period_end, disputed, cancel_at_period_end,
+           read_only_enforced, reconciliation_status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trialing', 'none', NULL, NULL, ?, ?, 0, 0, 0, 'ok', ?)`
+      )
+      .run(
+        randomUUID(),
+        tenantId,
+        plan.plan_code,
+        plan.plan_version,
+        plan.billing_interval,
+        plan.currency,
+        plan.base_amount_minor,
+        plan.per_seat_amount_minor,
+        plan.max_active_seats,
+        plan.monthly_proposal_quota,
+        nowIso,
+        periodEnd,
+        nowIso
+      );
+    const row = this.db
+      .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+      .get(tenantId) as Record<string, unknown>;
+    return this.mapSubscriptionRow(row);
+  }
+
+  hasDurableBillingStorage(): boolean {
+    return this.hasDurableBillingSchema;
+  }
+
+  async listBillingPlans(): Promise<BillingPlanRow[]> {
+    if (!this.hasDurableBillingSchema) return Object.values(FALLBACK_BILLING_PLANS);
+    const rows = this.db
+      .prepare(`SELECT * FROM billing_plans WHERE active = 1 ORDER BY base_amount_minor ASC, plan_code ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.length > 0 ? rows.map((r) => this.mapBillingPlan(r)) : Object.values(FALLBACK_BILLING_PLANS);
+  }
+
+  async getOrCreateTenantSubscription(
+    tenantId: string,
+    defaultPlanCode = "shadow_pilot_v1",
+    nowIso = new Date().toISOString()
+  ): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const plan = this.getBillingPlanSync(defaultPlanCode);
+      return this.ensureTenantSubscriptionSync(tenantId, plan, nowIso);
+    });
+  }
+
+  async lookupTenantByProviderSubscription(
+    provider: string,
+    providerSubscriptionId: string
+  ): Promise<string | null> {
+    if (!this.hasBillingSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT tenant_id FROM tenant_subscriptions WHERE provider = ? AND provider_subscription_id = ? LIMIT 1`
+      )
+      .get(provider, providerSubscriptionId) as { tenant_id?: string } | undefined;
+    return row?.tenant_id ? String(row.tenant_id) : null;
+  }
+
+  async listRecentDurableUsageEvents(tenantId: string, limit = 50): Promise<DurableUsageEventRow[]> {
+    if (!this.hasBillingSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM usage_ledger_events WHERE tenant_id = ? ORDER BY event_time DESC, recorded_at DESC LIMIT ?`
+      )
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      idempotency_key: String(r.idempotency_key),
+      event_type: String(r.event_type),
+      kind: (r.kind === "adjustment" ? "adjustment" : "usage"),
+      quantity: Number(r.quantity),
+      unit: String(r.unit),
+      event_time: String(r.event_time),
+      recorded_at: String(r.recorded_at),
+      source: String(r.source),
+      dimensions: JSON.parse(String(r.dimensions_json ?? "{}")) as Record<string, string | number | boolean>,
+      schema_version: Number(r.schema_version ?? 1),
+      adjustment_reason: r.adjustment_reason ? String(r.adjustment_reason) : null,
+    }));
+  }
+
+  async applyBillingWebhookAtomic(input: BillingWebhookApplyInput): Promise<{
+    duplicate: boolean;
+    ignoredOutOfOrder: boolean;
+    subscription: DurableTenantSubscriptionRow;
+    invoice: BillingInvoiceRow | null;
+  }> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(input.tenant_id, defaultPlan, input.nowIso);
+
+      const dedupeRes = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO billing_webhook_dedupe (provider, provider_event_id, tenant_id, event_type, processed_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(input.provider, input.provider_event_id, input.tenant_id, input.event_type, input.nowIso);
+      if (Number(dedupeRes.changes) === 0) {
+        return { duplicate: true, ignoredOutOfOrder: false, subscription: current, invoice: null };
+      }
+
+      const targetPlan = input.plan_code
+        ? this.getBillingPlanSync(input.plan_code)
+        : this.getBillingPlanSync(current.plan_code);
+
+      const computed = computeNextSubscriptionFromWebhook({ current, input, targetPlan });
+      if (computed.ignoredOutOfOrder) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO billing_webhook_inbox (
+               provider, provider_event_id, tenant_id, event_type, occurred_at, status, payload_json, error_message, received_at, processed_at
+             ) VALUES (?, ?, ?, ?, ?, 'ignored_out_of_order', ?, 'Event predates last_provider_event_at', ?, ?)`
+          )
+          .run(
+            input.provider,
+            input.provider_event_id,
+            input.tenant_id,
+            input.event_type,
+            input.occurred_at,
+            canonicalizeJson(input.payload_json ?? {}),
+            input.nowIso,
+            input.nowIso
+          );
+        return { duplicate: false, ignoredOutOfOrder: true, subscription: current, invoice: null };
+      }
+      if (computed.conflictError) {
+        throw new HandrailError("STATE_CONFLICT", computed.conflictError);
+      }
+
+      const next = computed.next;
+      this.db
+        .prepare(
+          `UPDATE tenant_subscriptions
+           SET plan_code = ?, plan_version = ?, billing_interval = ?, currency = ?,
+               base_amount_minor = ?, per_seat_amount_minor = ?, max_active_seats = ?,
+               monthly_proposal_quota = ?, state = ?, provider = ?,
+               provider_subscription_id = ?, grace_until = ?,
+               current_period_start = ?, current_period_end = ?,
+               disputed = ?, cancel_at_period_end = ?, cancelled_at = ?,
+               last_provider_event_at = ?, read_only_enforced = ?, updated_at = ?
+           WHERE tenant_id = ?`
+        )
+        .run(
+          next.plan_code,
+          next.plan_version,
+          next.billing_interval,
+          next.currency,
+          next.base_amount_minor,
+          next.per_seat_amount_minor,
+          next.max_active_seats,
+          next.monthly_proposal_quota,
+          next.state,
+          next.provider,
+          next.provider_subscription_id,
+          next.grace_until,
+          next.current_period_start,
+          next.current_period_end,
+          next.disputed ? 1 : 0,
+          next.cancel_at_period_end ? 1 : 0,
+          next.cancelled_at,
+          next.last_provider_event_at,
+          next.read_only_enforced ? 1 : 0,
+          next.updated_at,
+          input.tenant_id
+        );
+
+      let invoice: BillingInvoiceRow | null = null;
+      if (input.invoice) {
+        const inv = input.invoice;
+        this.db
+          .prepare(
+            `INSERT INTO billing_invoices (
+               id, tenant_id, provider, provider_invoice_id, amount_minor, currency, status, period_start, period_end, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (provider, provider_invoice_id) DO UPDATE SET status = excluded.status`
+          )
+          .run(
+            randomUUID(),
+            input.tenant_id,
+            input.provider,
+            inv.provider_invoice_id,
+            inv.amount_minor,
+            inv.currency.toUpperCase(),
+            inv.status,
+            inv.period_start,
+            inv.period_end,
+            input.nowIso
+          );
+        const invRow = this.db
+          .prepare(`SELECT * FROM billing_invoices WHERE provider = ? AND provider_invoice_id = ?`)
+          .get(input.provider, inv.provider_invoice_id) as Record<string, unknown> | undefined;
+        if (invRow) {
+          invoice = {
+            id: String(invRow.id),
+            tenant_id: String(invRow.tenant_id),
+            provider: String(invRow.provider),
+            provider_invoice_id: String(invRow.provider_invoice_id),
+            amount_minor: Number(invRow.amount_minor),
+            currency: String(invRow.currency).toUpperCase(),
+            status: invRow.status as BillingInvoiceRow["status"],
+            period_start: String(invRow.period_start),
+            period_end: String(invRow.period_end),
+            created_at: String(invRow.created_at),
+          };
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO billing_webhook_inbox (
+             provider, provider_event_id, tenant_id, event_type, occurred_at, status, payload_json, received_at, processed_at
+           ) VALUES (?, ?, ?, ?, ?, 'processed', ?, ?, ?)`
+        )
+        .run(
+          input.provider,
+          input.provider_event_id,
+          input.tenant_id,
+          input.event_type,
+          input.occurred_at,
+          canonicalizeJson(input.payload_json ?? {}),
+          input.nowIso,
+          input.nowIso
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          randomUUID(),
+          input.tenant_id,
+          input.event_type,
+          input.provider,
+          input.provider_event_id,
+          current.state,
+          next.state,
+          next.plan_code,
+          next.plan_version,
+          canonicalizeJson({
+            invoice_id: invoice?.provider_invoice_id ?? null,
+            read_only_enforced: next.read_only_enforced,
+            target_writes_authorized: false,
+          }),
+          input.occurred_at,
+          input.nowIso
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: input.tenant_id,
+        aggregate_id: input.tenant_id,
+        event_type: `billing.${input.event_type}`,
+        actor_id: `billing:${input.provider}`,
+        actor_role: "system",
+        payload: {
+          provider: input.provider,
+          provider_event_id: input.provider_event_id,
+          from_state: current.state,
+          to_state: next.state,
+          plan_code: next.plan_code,
+          target_writes_authorized: false,
+        },
+        occurred_at: input.nowIso,
+      });
+
+      return { duplicate: false, ignoredOutOfOrder: false, subscription: next, invoice };
+    });
+  }
+
+  async sweepExpiredSubscriptionGrace(
+    tenantId: string,
+    nowIso: string
+  ): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(tenantId, defaultPlan, nowIso);
+      if (current.state === "grace_period" && current.grace_until && current.grace_until <= nowIso) {
+        this.db
+          .prepare(
+            `UPDATE tenant_subscriptions SET state = 'suspended', read_only_enforced = 1, updated_at = ? WHERE tenant_id = ?`
+          )
+          .run(nowIso, tenantId);
+        this.db
+          .prepare(
+            `INSERT INTO billing_audit_events (
+               id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+               plan_code, plan_version, details_json, occurred_at, recorded_at
+             ) VALUES (?, ?, 'subscription.grace_expired', ?, NULL, 'grace_period', 'suspended', ?, ?, ?, ?, ?)`
+          )
+          .run(
+            randomUUID(),
+            tenantId,
+            current.provider,
+            current.plan_code,
+            current.plan_version,
+            canonicalizeJson({ reason: "Grace period expired", target_writes_authorized: false }),
+            nowIso,
+            nowIso
+          );
+        const updated = this.db
+          .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+          .get(tenantId) as Record<string, unknown>;
+        return this.mapSubscriptionRow(updated);
+      }
+      return current;
+    });
+  }
+
+  async reserveDurableQuota(params: {
+    tenantId: string;
+    metric: string;
+    periodKey: string;
+    quantity: number;
+    limit: number;
+    nowIso: string;
+  }): Promise<{
+    allowed: boolean;
+    reservation?: DurableQuotaReservationRow;
+    committed: number;
+    readOnlyFallback: boolean;
+  }> {
+    this.assertDurableBillingSchema();
+    if (!Number.isFinite(params.quantity) || params.quantity <= 0) {
+      throw new HandrailError("INVALID_REQUEST", "Quota reservation quantity must be positive");
+    }
+    return this.runInTx(() => {
+      const sumRow = this.db
+        .prepare(
+          `SELECT COALESCE(SUM(
+             CASE
+               WHEN status = 'reserved' THEN reserved_quantity
+               WHEN status = 'settled' THEN settled_quantity
+               ELSE 0
+             END
+           ), 0) AS committed
+           FROM quota_reservations
+           WHERE tenant_id = ? AND metric = ? AND period_key = ?`
+        )
+        .get(params.tenantId, params.metric, params.periodKey) as { committed: number } | undefined;
+      const committed = Number(sumRow?.committed ?? 0);
+      if (committed + params.quantity > params.limit) {
+        return { allowed: false, committed, readOnlyFallback: true };
+      }
+      const id = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO quota_reservations (
+             id, tenant_id, metric, period_key, reserved_quantity, settled_quantity, status, created_at, settled_at
+           ) VALUES (?, ?, ?, ?, ?, 0, 'reserved', ?, NULL)`
+        )
+        .run(id, params.tenantId, params.metric, params.periodKey, params.quantity, params.nowIso);
+      return {
+        allowed: true,
+        committed: committed + params.quantity,
+        readOnlyFallback: false,
+        reservation: {
+          id,
+          tenant_id: params.tenantId,
+          metric: params.metric,
+          period_key: params.periodKey,
+          reserved_quantity: params.quantity,
+          settled_quantity: 0,
+          status: "reserved",
+          created_at: params.nowIso,
+          settled_at: null,
+        },
+      };
+    });
+  }
+
+  async settleDurableQuota(params: {
+    tenantId: string;
+    reservationId: string;
+    actualQuantity: number;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow> {
+    this.assertDurableBillingSchema();
+    if (!Number.isFinite(params.actualQuantity) || params.actualQuantity < 0) {
+      throw new HandrailError("INVALID_REQUEST", "Settled quantity must be non-negative");
+    }
+    return this.runInTx(() => {
+      const r = this.db
+        .prepare(`SELECT * FROM quota_reservations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.reservationId) as Record<string, unknown> | undefined;
+      if (!r) throw new HandrailError("NOT_FOUND", "Quota reservation not found");
+      if (String(r.status) !== "reserved") {
+        throw new HandrailError("STATE_CONFLICT", `Reservation is already '${String(r.status)}'`);
+      }
+      if (params.actualQuantity > Number(r.reserved_quantity)) {
+        throw new HandrailError("INVALID_REQUEST", "Settled quantity cannot exceed reserved quantity");
+      }
+      this.db
+        .prepare(
+          `UPDATE quota_reservations SET status = 'settled', settled_quantity = ?, settled_at = ? WHERE tenant_id = ? AND id = ?`
+        )
+        .run(params.actualQuantity, params.nowIso, params.tenantId, params.reservationId);
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        metric: String(r.metric),
+        period_key: String(r.period_key),
+        reserved_quantity: Number(r.reserved_quantity),
+        settled_quantity: params.actualQuantity,
+        status: "settled",
+        created_at: String(r.created_at),
+        settled_at: params.nowIso,
+      };
+    });
+  }
+
+  async releaseDurableQuota(params: {
+    tenantId: string;
+    reservationId: string;
+    nowIso: string;
+  }): Promise<DurableQuotaReservationRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE quota_reservations SET status = 'released', settled_quantity = 0, settled_at = ?
+           WHERE tenant_id = ? AND id = ? AND status = 'reserved'`
+        )
+        .run(params.nowIso, params.tenantId, params.reservationId);
+      if (Number(res.changes) !== 1) {
+        throw new HandrailError("STATE_CONFLICT", "Reservation not found or already finalized");
+      }
+      const r = this.db
+        .prepare(`SELECT * FROM quota_reservations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.reservationId) as Record<string, unknown>;
+      return {
+        id: String(r.id),
+        tenant_id: String(r.tenant_id),
+        metric: String(r.metric),
+        period_key: String(r.period_key),
+        reserved_quantity: Number(r.reserved_quantity),
+        settled_quantity: 0,
+        status: "released",
+        created_at: String(r.created_at),
+        settled_at: params.nowIso,
+      };
+    });
+  }
+
+  async getCommittedDurableQuota(tenantId: string, metric: string, periodKey: string): Promise<number> {
+    if (!this.hasDurableBillingSchema) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN status = 'reserved' THEN reserved_quantity
+             WHEN status = 'settled' THEN settled_quantity
+             ELSE 0
+           END
+         ), 0) AS committed
+         FROM quota_reservations
+         WHERE tenant_id = ? AND metric = ? AND period_key = ?`
+      )
+      .get(tenantId, metric, periodKey) as { committed: number } | undefined;
+    return Number(row?.committed ?? 0);
+  }
+
+  async listBillingInvoices(tenantId: string, limit = 50): Promise<BillingInvoiceRow[]> {
+    if (!this.hasDurableBillingSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM billing_invoices WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?`)
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      provider: String(r.provider),
+      provider_invoice_id: String(r.provider_invoice_id),
+      amount_minor: Number(r.amount_minor),
+      currency: String(r.currency).toUpperCase(),
+      status: r.status as BillingInvoiceRow["status"],
+      period_start: String(r.period_start),
+      period_end: String(r.period_end),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async listBillingAuditEvents(tenantId: string, limit = 100): Promise<BillingAuditEventRow[]> {
+    if (!this.hasDurableBillingSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM billing_audit_events WHERE tenant_id = ? ORDER BY recorded_at DESC LIMIT ?`)
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      event_type: String(r.event_type),
+      provider: String(r.provider),
+      provider_event_id: r.provider_event_id ? String(r.provider_event_id) : null,
+      from_state: r.from_state ? String(r.from_state) : null,
+      to_state: r.to_state ? String(r.to_state) : null,
+      plan_code: String(r.plan_code),
+      plan_version: Number(r.plan_version),
+      details: JSON.parse(String(r.details_json ?? "{}")) as Record<string, unknown>,
+      occurred_at: String(r.occurred_at),
+      recorded_at: String(r.recorded_at),
+    }));
+  }
+
+  async recordSubscriptionCheckoutPending(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    planCode: string;
+    planVersion: number;
+    currency: "INR" | "USD";
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(params.tenantId, defaultPlan, params.nowIso);
+      this.db
+        .prepare(
+          `UPDATE tenant_subscriptions SET provider = ?, provider_subscription_id = ?, updated_at = ? WHERE tenant_id = ?`
+        )
+        .run(params.provider, params.providerSubscriptionId, params.nowIso, params.tenantId);
+      this.db
+        .prepare(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES (?, ?, 'checkout.initiated', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          current.state,
+          params.planCode,
+          params.planVersion,
+          canonicalizeJson({ currency: params.currency, actor_id: params.actorId, target_writes_authorized: false }),
+          params.nowIso,
+          params.nowIso
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "billing.checkout_initiated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          provider: params.provider,
+          provider_subscription_id: params.providerSubscriptionId,
+          requested_plan: params.planCode,
+          target_writes_authorized: false,
+        },
+        occurred_at: params.nowIso,
+      });
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+        .get(params.tenantId) as Record<string, unknown>;
+      return this.mapSubscriptionRow(updated);
+    });
+  }
+
+  async recordSubscriptionReconciliation(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    providerState: DurableTenantSubscriptionRow["state"];
+    planCode?: string;
+    currentPeriodStart?: string;
+    currentPeriodEnd?: string;
+    cancelAtPeriodEnd?: boolean;
+    drifted: boolean;
+    status: "ok" | "drift_detected" | "provider_error";
+    details: Record<string, unknown>;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(params.tenantId, defaultPlan, params.nowIso);
+      const targetPlan = params.planCode
+        ? this.getBillingPlanSync(params.planCode)
+        : this.getBillingPlanSync(current.plan_code);
+      const effectiveState = current.disputed || current.state === "cancelled" ? current.state : params.providerState;
+      const readOnly = effectiveState === "suspended" || effectiveState === "cancelled";
+      this.db
+        .prepare(
+          `UPDATE tenant_subscriptions
+           SET state = ?, plan_code = ?, plan_version = ?, max_active_seats = ?,
+               monthly_proposal_quota = ?, read_only_enforced = ?,
+               current_period_start = COALESCE(?, current_period_start),
+               current_period_end = COALESCE(?, current_period_end),
+               cancel_at_period_end = COALESCE(?, cancel_at_period_end),
+               last_reconciled_at = ?, reconciliation_status = ?, updated_at = ?
+           WHERE tenant_id = ?`
+        )
+        .run(
+          effectiveState,
+          targetPlan.plan_code,
+          targetPlan.plan_version,
+          targetPlan.max_active_seats,
+          targetPlan.monthly_proposal_quota,
+          readOnly ? 1 : 0,
+          params.currentPeriodStart ?? null,
+          params.currentPeriodEnd ?? null,
+          params.cancelAtPeriodEnd !== undefined ? (params.cancelAtPeriodEnd ? 1 : 0) : null,
+          params.nowIso,
+          params.status,
+          params.nowIso,
+          params.tenantId
+        );
+      this.db
+        .prepare(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES (?, ?, 'subscription.reconciled', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          effectiveState,
+          targetPlan.plan_code,
+          targetPlan.plan_version,
+          canonicalizeJson({
+            drifted: params.drifted,
+            status: params.status,
+            ...params.details,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+          params.nowIso
+        );
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+        .get(params.tenantId) as Record<string, unknown>;
+      return this.mapSubscriptionRow(updated);
+    });
+  }
+
+  async requestSubscriptionCancellation(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    cancelAtPeriodEnd: boolean;
+    reason: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(params.tenantId, defaultPlan, params.nowIso);
+      const nextState = params.cancelAtPeriodEnd ? current.state : "cancelled";
+      const readOnly = nextState === "cancelled" || current.read_only_enforced;
+      const cancelledAt = params.cancelAtPeriodEnd ? current.cancelled_at : params.nowIso;
+      this.db
+        .prepare(
+          `UPDATE tenant_subscriptions
+           SET state = ?, read_only_enforced = ?, cancel_at_period_end = ?, cancelled_at = ?, updated_at = ?
+           WHERE tenant_id = ?`
+        )
+        .run(nextState, readOnly ? 1 : 0, params.cancelAtPeriodEnd ? 1 : 0, cancelledAt, params.nowIso, params.tenantId);
+      this.db
+        .prepare(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES (?, ?, 'subscription.cancellation_requested', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          randomUUID(),
+          params.tenantId,
+          current.provider,
+          current.provider_subscription_id,
+          current.state,
+          nextState,
+          current.plan_code,
+          current.plan_version,
+          canonicalizeJson({
+            cancel_at_period_end: params.cancelAtPeriodEnd,
+            reason: params.reason,
+            actor_id: params.actorId,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+          params.nowIso
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "billing.cancellation_requested",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          cancel_at_period_end: params.cancelAtPeriodEnd,
+          reason: params.reason,
+          from_state: current.state,
+          to_state: nextState,
+          target_writes_authorized: false,
+        },
+        occurred_at: params.nowIso,
+      });
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+        .get(params.tenantId) as Record<string, unknown>;
+      return this.mapSubscriptionRow(updated);
+    });
+  }
+
+  private mapCheckpointOutboxRow(r: Record<string, unknown>): CheckpointOutboxRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      sequence: Number(r.sequence),
+      event_id: String(r.event_id),
+      event_digest: String(r.event_digest),
+      hash_version: String(r.hash_version) as AuditEventHashVersion,
+      commitment_nonce: String(r.commitment_nonce),
+      leaf_hash: String(r.leaf_hash),
+      status: String(r.status) as CheckpointOutboxStatus,
+      coalesced_into_id: r.coalesced_into_id ? String(r.coalesced_into_id) : null,
+      attempts: Number(r.attempts),
+      next_attempt_at: String(r.next_attempt_at),
+      last_error: r.last_error ? String(r.last_error) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      dispatched_at: r.dispatched_at ? String(r.dispatched_at) : null,
+      acknowledged_at: r.acknowledged_at ? String(r.acknowledged_at) : null,
+    };
+  }
+
+  private mapCheckpointAnchorRow(r: Record<string, unknown>): CheckpointAnchorRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      aggregate_id: String(r.aggregate_id),
+      covered_from_sequence: Number(r.covered_from_sequence),
+      covered_to_sequence: Number(r.covered_to_sequence),
+      checkpoint_id: String(r.checkpoint_id),
+      batch_id: String(r.batch_id),
+      log_id: String(r.log_id),
+      leaf_index: Number(r.leaf_index),
+      leaf_hash: String(r.leaf_hash),
+      tree_size: Number(r.tree_size),
+      root_hash: String(r.root_hash),
+      state: String(r.state) as CheckpointLifecycleState,
+      anchored: Number(r.anchored) === 1,
+      leaf_opening: JSON.parse(String(r.leaf_opening_json)) as CheckpointLeafOpeningV1,
+      signed_tree_head: r.sth_json ? (JSON.parse(String(r.sth_json)) as SignedTreeHeadV1) : null,
+      inclusion_proof: r.inclusion_proof_json
+        ? (JSON.parse(String(r.inclusion_proof_json)) as MerkleInclusionProofV1)
+        : null,
+      consistency_proof: r.consistency_proof_json
+        ? (JSON.parse(String(r.consistency_proof_json)) as MerkleConsistencyProofV1)
+        : null,
+      archive_record: r.archive_record_json
+        ? (JSON.parse(String(r.archive_record_json)) as CheckpointArchiveRecordV1)
+        : null,
+      witness_receipt: r.witness_receipt_json
+        ? (JSON.parse(String(r.witness_receipt_json)) as WitnessReceiptV1)
+        : null,
+      failure_reason: r.failure_reason ? String(r.failure_reason) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      anchored_at: r.anchored_at ? String(r.anchored_at) : null,
+    };
+  }
+
+  async listPendingCheckpointOutbox(
+    tenantId: string,
+    nowIso: string,
+    limit = 200
+  ): Promise<CheckpointOutboxRow[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = ?
+           AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+           AND next_attempt_at <= ?
+         ORDER BY aggregate_id ASC, sequence ASC
+         LIMIT ?`
+      )
+      .all(tenantId, nowIso, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointOutboxRow(r));
+  }
+
+  async getCheckpointOutboxById(
+    tenantId: string,
+    checkpointId: string
+  ): Promise<CheckpointOutboxRow | null> {
+    if (!this.hasCheckpointOutboxSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM checkpoint_outbox WHERE tenant_id = ? AND id = ?`)
+      .get(tenantId, checkpointId) as Record<string, unknown> | undefined;
+    return row ? this.mapCheckpointOutboxRow(row) : null;
+  }
+
+  async claimCoalescedCheckpointBatch(params: {
+    tenantId: string;
+    nowIso: string;
+    leaseDurationMs: number;
+    limit?: number;
+  }): Promise<CoalescedCheckpointBatchItem[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    return this.runInTx(() => {
+      const limit = params.limit ?? 200;
+      const rows = (
+        this.db
+          .prepare(
+            `SELECT * FROM checkpoint_outbox
+             WHERE tenant_id = ?
+               AND status IN ('PENDING', 'DISPATCHED', 'DEGRADED_UNWITNESSED')
+               AND next_attempt_at <= ?
+             ORDER BY aggregate_id ASC, sequence ASC
+             LIMIT ?`
+          )
+          .all(params.tenantId, params.nowIso, limit) as Array<Record<string, unknown>>
+      ).map((r) => this.mapCheckpointOutboxRow(r));
+
+      if (rows.length === 0) return [];
+
+      let retentionDays: number = MIN_CONTRACTUAL_RETENTION_DAYS;
+      if (this.hasDurableBillingSchema) {
+        const planRow = this.db
+          .prepare(
+            `SELECT bp.evidence_retention_days
+             FROM tenant_subscriptions ts
+             JOIN billing_plans bp ON bp.plan_code = ts.plan_code AND bp.plan_version = ts.plan_version
+             WHERE ts.tenant_id = ?`
+          )
+          .get(params.tenantId) as { evidence_retention_days?: number } | undefined;
+        if (planRow?.evidence_retention_days) {
+          retentionDays = Math.max(Number(planRow.evidence_retention_days), MIN_CONTRACTUAL_RETENTION_DAYS);
+        }
+      }
+
+      const byAggregate = new Map<string, CheckpointOutboxRow[]>();
+      for (const row of rows) {
+        const list = byAggregate.get(row.aggregate_id) ?? [];
+        list.push(row);
+        byAggregate.set(row.aggregate_id, list);
+      }
+
+      const leaseUntil = new Date(Date.parse(params.nowIso) + params.leaseDurationMs).toISOString();
+      const items: CoalescedCheckpointBatchItem[] = [];
+
+      for (const [aggregateId, group] of byAggregate.entries()) {
+        group.sort((a, b) => a.sequence - b.sequence);
+        const head = group[group.length - 1];
+        const coveredOutboxIds = group.map((g) => g.id);
+        for (const row of group) {
+          this.db
+            .prepare(
+              `UPDATE checkpoint_outbox
+               SET status = 'DISPATCHED',
+                   coalesced_into_id = ?,
+                   attempts = attempts + 1,
+                   next_attempt_at = ?,
+                   dispatched_at = ?,
+                   updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(head.id, leaseUntil, params.nowIso, params.nowIso, params.tenantId, row.id);
+        }
+        items.push({
+          tenantId: params.tenantId,
+          aggregateId,
+          headOutboxId: head.id,
+          coveredOutboxIds,
+          coveredFromSequence: group[0].sequence,
+          coveredToSequence: head.sequence,
+          leafHash: head.leaf_hash,
+          retentionDays,
+          opening: {
+            protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+            tenantId: head.tenant_id,
+            aggregateId: head.aggregate_id,
+            sequence: head.sequence,
+            eventDigest: head.event_digest,
+            hashVersion: head.hash_version,
+            checkpointId: head.id,
+            nonce: head.commitment_nonce,
+          },
+        });
+      }
+
+      return items;
+    });
+  }
+
+  async recordCheckpointDispatchFailure(params: {
+    tenantId: string;
+    outboxIds: string[];
+    error: string;
+    nextAttemptAt: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasCheckpointOutboxSchema || params.outboxIds.length === 0) return;
+    this.runInTx(() => {
+      for (const id of params.outboxIds) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_outbox
+             SET status = CASE WHEN status = 'ACKNOWLEDGED' THEN 'ACKNOWLEDGED' ELSE 'PENDING' END,
+                 last_error = ?,
+                 next_attempt_at = ?,
+                 updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.error, params.nextAttemptAt, params.nowIso, params.tenantId, id);
+      }
+    });
+  }
+
+  async recordCheckpointAnchorResult(params: {
+    tenantId: string;
+    headOutboxId: string;
+    coveredOutboxIds: string[];
+    coveredFromSequence: number;
+    coveredToSequence: number;
+    opening: CheckpointLeafOpeningV1;
+    result: CheckpointAnchorResultV1;
+    nowIso: string;
+    retryAtIso?: string;
+  }): Promise<CheckpointAnchorRow> {
+    if (!this.hasCheckpointOutboxSchema) {
+      throw new HandrailError(
+        "INTERNAL_ERROR",
+        "Checkpoint outbox tables require migration 009_checkpoint_outbox_and_anchors.sql",
+        500
+      );
+    }
+    return this.runInTx(() => {
+      const r = params.result;
+      const fullyAnchored =
+        r.state === "ANCHORED" &&
+        r.anchored === true &&
+        r.signedTreeHead !== null &&
+        r.inclusionProof !== null &&
+        r.archiveRecord !== null &&
+        r.witnessReceipt !== null;
+
+      const existing = this.db
+        .prepare(`SELECT id, created_at FROM checkpoint_anchors WHERE tenant_id = ? AND checkpoint_id = ?`)
+        .get(params.tenantId, params.headOutboxId) as { id: string; created_at: string } | undefined;
+      const anchorId = existing?.id ?? randomUUID();
+      const createdAt = existing?.created_at ?? params.nowIso;
+      const anchoredAt = fullyAnchored ? params.nowIso : null;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_anchors
+             SET batch_id = ?, log_id = ?, leaf_index = ?, leaf_hash = ?, tree_size = ?, root_hash = ?,
+                 state = ?, anchored = ?, leaf_opening_json = ?, sth_json = ?, inclusion_proof_json = ?,
+                 consistency_proof_json = ?, archive_record_json = ?, witness_receipt_json = ?,
+                 failure_reason = ?, updated_at = ?, anchored_at = COALESCE(anchored_at, ?)
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(
+            r.batchId,
+            r.logId,
+            r.leafIndex,
+            r.leafHash,
+            r.treeSize,
+            r.rootHash,
+            r.state,
+            fullyAnchored ? 1 : 0,
+            canonicalizeJson(params.opening),
+            r.signedTreeHead ? canonicalizeJson(r.signedTreeHead) : null,
+            r.inclusionProof ? canonicalizeJson(r.inclusionProof) : null,
+            r.consistencyProof ? canonicalizeJson(r.consistencyProof) : null,
+            r.archiveRecord ? canonicalizeJson(r.archiveRecord) : null,
+            r.witnessReceipt ? canonicalizeJson(r.witnessReceipt) : null,
+            r.failureReason,
+            params.nowIso,
+            anchoredAt,
+            params.tenantId,
+            anchorId
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO checkpoint_anchors (
+              id, tenant_id, aggregate_id, covered_from_sequence, covered_to_sequence,
+              checkpoint_id, batch_id, log_id, leaf_index, leaf_hash, tree_size, root_hash,
+              state, anchored, leaf_opening_json, sth_json, inclusion_proof_json,
+              consistency_proof_json, archive_record_json, witness_receipt_json,
+              failure_reason, created_at, updated_at, anchored_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            anchorId,
+            params.tenantId,
+            params.opening.aggregateId,
+            params.coveredFromSequence,
+            params.coveredToSequence,
+            params.headOutboxId,
+            r.batchId,
+            r.logId,
+            r.leafIndex,
+            r.leafHash,
+            r.treeSize,
+            r.rootHash,
+            r.state,
+            fullyAnchored ? 1 : 0,
+            canonicalizeJson(params.opening),
+            r.signedTreeHead ? canonicalizeJson(r.signedTreeHead) : null,
+            r.inclusionProof ? canonicalizeJson(r.inclusionProof) : null,
+            r.consistencyProof ? canonicalizeJson(r.consistencyProof) : null,
+            r.archiveRecord ? canonicalizeJson(r.archiveRecord) : null,
+            r.witnessReceipt ? canonicalizeJson(r.witnessReceipt) : null,
+            r.failureReason,
+            createdAt,
+            params.nowIso,
+            anchoredAt
+          );
+      }
+
+      const nextStatus: CheckpointOutboxStatus = fullyAnchored
+        ? "ACKNOWLEDGED"
+        : r.state === "WITNESS_PENDING"
+          ? "DEGRADED_UNWITNESSED"
+          : r.state === "FORK_DETECTED"
+            ? "FAILED"
+            : "PENDING";
+      const nextAttemptAt = params.retryAtIso ?? params.nowIso;
+
+      for (const outboxId of params.coveredOutboxIds) {
+        this.db
+          .prepare(
+            `UPDATE checkpoint_outbox
+             SET status = ?,
+                 coalesced_into_id = ?,
+                 last_error = ?,
+                 next_attempt_at = ?,
+                 updated_at = ?,
+                 acknowledged_at = CASE WHEN ? = 'ACKNOWLEDGED' THEN COALESCE(acknowledged_at, ?) ELSE acknowledged_at END
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(
+            nextStatus,
+            params.headOutboxId,
+            fullyAnchored ? null : r.failureReason,
+            nextAttemptAt,
+            params.nowIso,
+            nextStatus,
+            params.nowIso,
+            params.tenantId,
+            outboxId
+          );
+      }
+
+      const saved = this.db
+        .prepare(`SELECT * FROM checkpoint_anchors WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, anchorId) as Record<string, unknown>;
+      return this.mapCheckpointAnchorRow(saved);
+    });
+  }
+
+  async listCheckpointAnchors(tenantId: string, aggregateId?: string): Promise<CheckpointAnchorRow[]> {
+    if (!this.hasCheckpointOutboxSchema) return [];
+    const rows = aggregateId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = ? AND aggregate_id = ?
+             ORDER BY covered_to_sequence DESC`
+          )
+          .all(tenantId, aggregateId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM checkpoint_anchors
+             WHERE tenant_id = ?
+             ORDER BY updated_at DESC`
+          )
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapCheckpointAnchorRow(r));
+  }
+
+  async listCheckpointAnchorsForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointAnchorRow[]> {
+    if (!this.hasCheckpointOutboxSchema || aggregateIds.length === 0) return [];
+    const placeholders = aggregateIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_anchors
+         WHERE tenant_id = ? AND aggregate_id IN (${placeholders})
+         ORDER BY aggregate_id ASC, covered_to_sequence DESC`
+      )
+      .all(tenantId, ...aggregateIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointAnchorRow(r));
+  }
+
+  async listCheckpointOutboxForAggregates(tenantId: string, aggregateIds: string[]): Promise<CheckpointOutboxRow[]> {
+    if (!this.hasCheckpointOutboxSchema || aggregateIds.length === 0) return [];
+    const placeholders = aggregateIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM checkpoint_outbox
+         WHERE tenant_id = ? AND aggregate_id IN (${placeholders})
+         ORDER BY aggregate_id ASC, sequence ASC`
+      )
+      .all(tenantId, ...aggregateIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpointOutboxRow(r));
+  }
+
+  async getMaxAnchoredTreeSize(tenantId: string): Promise<number | null> {
+    if (!this.hasCheckpointOutboxSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT MAX(tree_size) AS max_tree_size
+         FROM checkpoint_anchors
+         WHERE tenant_id = ? AND anchored = 1`
+      )
+      .get(tenantId) as { max_tree_size?: number | null } | undefined;
+    return row?.max_tree_size !== null && row?.max_tree_size !== undefined ? Number(row.max_tree_size) : null;
+  }
+
+  private mapIntegrationRow(r: Record<string, unknown>): TenantIntegrationRow {
+    const rawCaps = JSON.parse(String(r.capabilities_json ?? "{}")) as Partial<IntegrationCapabilities>;
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: String(r.environment_id),
+      connector_id: String(r.connector_id) as IntegrationConnectorId,
+      category: String(r.category) as IntegrationCategory,
+      display_name: String(r.display_name),
+      version: String(r.version),
+      auth_type: String(r.auth_type) as IntegrationAuthType,
+      scopes: JSON.parse(String(r.scopes_json ?? "[]")) as string[],
+      supported_operations: JSON.parse(String(r.supported_operations_json ?? "[]")) as string[],
+      capabilities: {
+        read: Boolean(rawCaps.read),
+        preview: Boolean(rawCaps.preview),
+        verify: Boolean(rawCaps.verify),
+        mutate: false,
+      },
+      secret_ref: r.secret_ref ? String(r.secret_ref) : null,
+      data_classification: String(r.data_classification) as IntegrationDataClassification,
+      region_handling: String(r.region_handling),
+      health_status: String(r.health_status) as IntegrationHealthStatus,
+      last_health_check_at: r.last_health_check_at ? String(r.last_health_check_at) : null,
+      last_health_detail: r.last_health_detail ? String(r.last_health_detail) : null,
+      disconnected_at: r.disconnected_at ? String(r.disconnected_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  async listIntegrations(tenantId: string, environmentId?: string): Promise<TenantIntegrationRow[]> {
+    if (!this.hasIntegrationsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM tenant_integrations
+             WHERE tenant_id = ? AND environment_id = ?
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM tenant_integrations
+             WHERE tenant_id = ?
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapIntegrationRow(r));
+  }
+
+  async getIntegrationById(tenantId: string, integrationId: string): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, integrationId) as Record<string, unknown> | undefined;
+    return row ? this.mapIntegrationRow(row) : null;
+  }
+
+  async createIntegrationAtomic(params: {
+    integration: TenantIntegrationRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow> {
+    if (!this.hasIntegrationsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Integration registry schema is unavailable");
+    }
+    const i = params.integration;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO tenant_integrations (
+             id, tenant_id, environment_id, connector_id, category, display_name, version, auth_type,
+             scopes_json, supported_operations_json, capabilities_json, secret_ref,
+             data_classification, region_handling, health_status,
+             last_health_check_at, last_health_detail, disconnected_at,
+             created_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', NULL, NULL, NULL, ?, ?, ?)`
+        )
+        .run(
+          i.id,
+          i.tenant_id,
+          i.environment_id,
+          i.connector_id,
+          i.category,
+          i.display_name,
+          i.version,
+          i.auth_type,
+          canonicalizeJson(i.scopes),
+          canonicalizeJson(i.supported_operations),
+          canonicalizeJson({ ...i.capabilities, mutate: false }),
+          i.secret_ref,
+          i.data_classification,
+          i.region_handling,
+          i.created_by_user_id,
+          i.created_at,
+          i.updated_at
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: i.tenant_id,
+        aggregate_id: i.tenant_id,
+        event_type: "integration.registered",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: i.id,
+          environment_id: i.environment_id,
+          connector_id: i.connector_id,
+          category: i.category,
+          display_name: i.display_name,
+          capabilities: { ...i.capabilities, mutate: false },
+          has_secret_ref: Boolean(i.secret_ref),
+          health_status: "unverified",
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const saved = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(i.tenant_id, i.id) as Record<string, unknown>;
+      return this.mapIntegrationRow(saved);
+    });
+  }
+
+  async recordIntegrationHealthCheckAtomic(params: {
+    tenantId: string;
+    integrationId: string;
+    healthStatus: IntegrationHealthStatus;
+    detail: string;
+    checkedAtIso: string;
+    actorId: string;
+    actorRole: string;
+  }): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapIntegrationRow(existing);
+
+      this.db
+        .prepare(
+          `UPDATE tenant_integrations
+           SET health_status = ?, last_health_check_at = ?, last_health_detail = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.healthStatus,
+          params.checkedAtIso,
+          params.detail,
+          params.checkedAtIso,
+          params.tenantId,
+          params.integrationId
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "integration.health_checked",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: prev.id,
+          connector_id: prev.connector_id,
+          environment_id: prev.environment_id,
+          previous_status: prev.health_status,
+          health_status: params.healthStatus,
+          detail: params.detail,
+        },
+        occurred_at: params.checkedAtIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown>;
+      return this.mapIntegrationRow(updated);
+    });
+  }
+
+  async disconnectIntegrationAtomic(params: {
+    tenantId: string;
+    integrationId: string;
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<TenantIntegrationRow | null> {
+    if (!this.hasIntegrationsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapIntegrationRow(existing);
+      if (prev.disconnected_at) return prev;
+
+      this.db
+        .prepare(
+          `UPDATE tenant_integrations
+           SET health_status = 'disconnected',
+               disconnected_at = ?,
+               last_health_detail = ?,
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.nowIso,
+          `Disconnected: ${params.reason}`,
+          params.nowIso,
+          params.tenantId,
+          params.integrationId
+        );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "integration.disconnected",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          integration_id: prev.id,
+          connector_id: prev.connector_id,
+          environment_id: prev.environment_id,
+          display_name: prev.display_name,
+          reason: params.reason,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_integrations WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.integrationId) as Record<string, unknown>;
+      return this.mapIntegrationRow(updated);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Alerts & Auditable Incidents (Slice 6)
+  // ---------------------------------------------------------------------------
+  private mapAlertRuleRow(r: Record<string, unknown>): AlertRuleRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      name: String(r.name),
+      rule_type: String(r.rule_type) as AlertRuleType,
+      severity: String(r.severity) as AlertSeverity,
+      threshold: Number(r.threshold),
+      window_minutes: Number(r.window_minutes),
+      routing_channel: String(r.routing_channel),
+      enabled: Number(r.enabled) === 1,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private mapAlertInstanceRow(r: Record<string, unknown>): AlertInstanceRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      rule_id: r.rule_id ? String(r.rule_id) : null,
+      dedupe_key: String(r.dedupe_key),
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as AlertSeverity,
+      status: String(r.status) as AlertInstanceStatus,
+      firing_count: Number(r.firing_count),
+      first_triggered_at: String(r.first_triggered_at),
+      last_triggered_at: String(r.last_triggered_at),
+      acknowledged_by: r.acknowledged_by ? String(r.acknowledged_by) : null,
+      acknowledged_at: r.acknowledged_at ? String(r.acknowledged_at) : null,
+      silenced_until: r.silenced_until ? String(r.silenced_until) : null,
+      resolved_at: r.resolved_at ? String(r.resolved_at) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      linked_incident_id: r.linked_incident_id ? String(r.linked_incident_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  private mapIncidentRow(r: Record<string, unknown>): IncidentRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      environment_id: r.environment_id ? String(r.environment_id) : null,
+      title: String(r.title),
+      summary: String(r.summary),
+      severity: String(r.severity) as IncidentSeverity,
+      status: String(r.status) as IncidentStatus,
+      owner_user_id: r.owner_user_id ? String(r.owner_user_id) : null,
+      linked_alert_id: r.linked_alert_id ? String(r.linked_alert_id) : null,
+      linked_proposal_id: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+      resolution_summary: r.resolution_summary ? String(r.resolution_summary) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      resolved_at: r.resolved_at ? String(r.resolved_at) : null,
+    };
+  }
+
+  private mapIncidentNoteRow(r: Record<string, unknown>): IncidentTimelineNoteRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      incident_id: String(r.incident_id),
+      actor_id: String(r.actor_id),
+      actor_role: String(r.actor_role),
+      kind: String(r.kind) as IncidentNoteKind,
+      body: String(r.body),
+      created_at: String(r.created_at),
+    };
+  }
+
+  async listAlertRules(tenantId: string, environmentId?: string): Promise<AlertRuleRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM alert_rules
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? ORDER BY created_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAlertRuleRow(r));
+  }
+
+  async getAlertRuleById(tenantId: string, ruleId: string): Promise<AlertRuleRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, ruleId) as Record<string, unknown> | undefined;
+    return row ? this.mapAlertRuleRow(row) : null;
+  }
+
+  async createAlertRuleAtomic(params: {
+    rule: AlertRuleRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert rules schema is unavailable");
+    }
+    const r = params.rule;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO alert_rules (
+             id, tenant_id, environment_id, name, rule_type, severity, threshold, window_minutes,
+             routing_channel, enabled, created_by_user_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          r.id,
+          r.tenant_id,
+          r.environment_id,
+          r.name,
+          r.rule_type,
+          r.severity,
+          r.threshold,
+          r.window_minutes,
+          r.routing_channel,
+          r.enabled ? 1 : 0,
+          r.created_by_user_id,
+          r.created_at,
+          r.updated_at
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: r.tenant_id,
+        aggregate_id: r.tenant_id,
+        event_type: "alert_rule.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          rule_id: r.id,
+          name: r.name,
+          rule_type: r.rule_type,
+          severity: r.severity,
+          threshold: r.threshold,
+          environment_id: r.environment_id,
+        },
+        occurred_at: params.nowIso,
+      });
+      const saved = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ?`)
+        .get(r.tenant_id, r.id) as Record<string, unknown>;
+      return this.mapAlertRuleRow(saved);
+    });
+  }
+
+  async updateAlertRuleAtomic(params: {
+    tenantId: string;
+    ruleId: string;
+    patch: Partial<
+      Pick<AlertRuleRow, "name" | "severity" | "threshold" | "window_minutes" | "routing_channel" | "enabled">
+    >;
+    expectedUpdatedAt?: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<AlertRuleRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.ruleId) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+      const prev = this.mapAlertRuleRow(existing);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Alert rule '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
+      const next = {
+        name: params.patch.name ?? prev.name,
+        severity: params.patch.severity ?? prev.severity,
+        threshold: params.patch.threshold ?? prev.threshold,
+        window_minutes: params.patch.window_minutes ?? prev.window_minutes,
+        routing_channel: params.patch.routing_channel ?? prev.routing_channel,
+        enabled: params.patch.enabled ?? prev.enabled,
+      };
+      this.db
+        .prepare(
+          `UPDATE alert_rules
+           SET name = ?, severity = ?, threshold = ?, window_minutes = ?, routing_channel = ?, enabled = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          next.name,
+          next.severity,
+          next.threshold,
+          next.window_minutes,
+          next.routing_channel,
+          next.enabled ? 1 : 0,
+          params.nowIso,
+          params.tenantId,
+          params.ruleId
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "alert_rule.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { rule_id: prev.id, name: next.name, enabled: next.enabled, severity: next.severity },
+        occurred_at: params.nowIso,
+      });
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_rules WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.ruleId) as Record<string, unknown>;
+      return this.mapAlertRuleRow(updated);
+    });
+  }
+
+  async listAlertInstances(tenantId: string, environmentId?: string): Promise<AlertInstanceRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM alert_instances
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY last_triggered_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? ORDER BY last_triggered_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAlertInstanceRow(r));
+  }
+
+  async getAlertInstanceById(tenantId: string, alertId: string): Promise<AlertInstanceRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, alertId) as Record<string, unknown> | undefined;
+    return row ? this.mapAlertInstanceRow(row) : null;
+  }
+
+  async upsertFiringAlertAtomic(params: {
+    tenantId: string;
+    environmentId: string | null;
+    ruleId: string | null;
+    dedupeKey: string;
+    title: string;
+    summary: string;
+    severity: AlertSeverity;
+    linkedProposalId: string | null;
+    nowIso: string;
+  }): Promise<{ alert: AlertInstanceRow; created: boolean }> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Alert instances schema is unavailable");
+    }
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND dedupe_key = ? LIMIT 1`)
+        .get(params.tenantId, params.dedupeKey) as Record<string, unknown> | undefined;
+
+      if (!existingRaw) {
+        const id = randomUUID();
+        this.db
+          .prepare(
+            `INSERT INTO alert_instances (
+               id, tenant_id, environment_id, rule_id, dedupe_key, title, summary, severity, status,
+               firing_count, first_triggered_at, last_triggered_at, acknowledged_by, acknowledged_at,
+               silenced_until, resolved_at, linked_proposal_id, linked_incident_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'firing', 1, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)`
+          )
+          .run(
+            id,
+            params.tenantId,
+            params.environmentId,
+            params.ruleId,
+            params.dedupeKey,
+            params.title,
+            params.summary,
+            params.severity,
+            params.nowIso,
+            params.nowIso,
+            params.linkedProposalId,
+            params.nowIso,
+            params.nowIso
+          );
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.tenantId,
+          event_type: "alert.fired",
+          actor_id: "control_plane_alert_engine",
+          actor_role: "system",
+          payload: {
+            alert_id: id,
+            rule_id: params.ruleId,
+            dedupe_key: params.dedupeKey,
+            severity: params.severity,
+            title: params.title,
+          },
+          occurred_at: params.nowIso,
+        });
+        const saved = this.db
+          .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, id) as Record<string, unknown>;
+        return { alert: this.mapAlertInstanceRow(saved), created: true };
+      }
+
+      const prev = this.mapAlertInstanceRow(existingRaw);
+      const silenceActive =
+        prev.status === "silenced" && prev.silenced_until !== null && prev.silenced_until > params.nowIso;
+      const nextStatus: AlertInstanceStatus = silenceActive
+        ? "silenced"
+        : prev.status === "acknowledged"
+          ? "acknowledged"
+          : "firing";
+      const nextResolvedAt = nextStatus === "firing" ? null : prev.resolved_at;
+      const nextFirstTriggered = prev.status === "resolved" ? params.nowIso : prev.first_triggered_at;
+
+      this.db
+        .prepare(
+          `UPDATE alert_instances
+           SET title = ?, summary = ?, severity = ?, status = ?, firing_count = firing_count + 1,
+               first_triggered_at = ?, last_triggered_at = ?, resolved_at = ?,
+               linked_proposal_id = COALESCE(?, linked_proposal_id), updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.title,
+          params.summary,
+          params.severity,
+          nextStatus,
+          nextFirstTriggered,
+          params.nowIso,
+          nextResolvedAt,
+          params.linkedProposalId,
+          params.nowIso,
+          params.tenantId,
+          prev.id
+        );
+
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return { alert: this.mapAlertInstanceRow(updated), created: false };
+    });
+  }
+
+  async transitionAlertInstanceAtomic(params: {
+    tenantId: string;
+    alertId: string;
+    action: "ack" | "silence" | "resolve" | "auto_resolve";
+    reason: string;
+    actorId: string;
+    actorRole: string;
+    silencedUntilIso?: string | null;
+    nowIso: string;
+  }): Promise<AlertInstanceRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.alertId) as Record<string, unknown> | undefined;
+      if (!existingRaw) return null;
+      const prev = this.mapAlertInstanceRow(existingRaw);
+
+      if (params.action === "ack") {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'acknowledged', acknowledged_by = ?, acknowledged_at = ?, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.actorId, params.nowIso, params.nowIso, params.tenantId, prev.id);
+      } else if (params.action === "silence") {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'silenced', silenced_until = ?, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.silencedUntilIso ?? params.nowIso, params.nowIso, params.tenantId, prev.id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE alert_instances
+             SET status = 'resolved', resolved_at = ?, silenced_until = NULL, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.nowIso, params.nowIso, params.tenantId, prev.id);
+      }
+
+      const eventType =
+        params.action === "ack"
+          ? "alert.acknowledged"
+          : params.action === "silence"
+            ? "alert.silenced"
+            : "alert.resolved";
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: eventType,
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          alert_id: prev.id,
+          dedupe_key: prev.dedupe_key,
+          previous_status: prev.status,
+          action: params.action,
+          reason: params.reason,
+          ...(params.silencedUntilIso ? { silenced_until: params.silencedUntilIso } : {}),
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM alert_instances WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return this.mapAlertInstanceRow(updated);
+    });
+  }
+
+  async listIncidents(tenantId: string, environmentId?: string): Promise<IncidentRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = environmentId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM incidents
+             WHERE tenant_id = ? AND (environment_id = ? OR environment_id IS NULL)
+             ORDER BY created_at DESC`
+          )
+          .all(tenantId, environmentId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM incidents WHERE tenant_id = ? ORDER BY created_at DESC`)
+          .all(tenantId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapIncidentRow(r));
+  }
+
+  async getIncidentById(tenantId: string, incidentId: string): Promise<IncidentRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .get(tenantId, incidentId) as Record<string, unknown> | undefined;
+    return row ? this.mapIncidentRow(row) : null;
+  }
+
+  async listIncidentNotes(tenantId: string, incidentId: string): Promise<IncidentTimelineNoteRow[]> {
+    if (!this.hasAlertsSchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM incident_timeline_notes
+         WHERE tenant_id = ? AND incident_id = ?
+         ORDER BY created_at ASC`
+      )
+      .all(tenantId, incidentId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapIncidentNoteRow(r));
+  }
+
+  async createIncidentAtomic(params: {
+    incident: IncidentRow;
+    initialNote: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow> {
+    if (!this.hasAlertsSchema) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Incidents schema is unavailable");
+    }
+    const inc = params.incident;
+    const note = params.initialNote;
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO incidents (
+             id, tenant_id, environment_id, title, summary, severity, status, owner_user_id,
+             linked_alert_id, linked_proposal_id, resolution_summary, created_by_user_id,
+             created_at, updated_at, resolved_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          inc.id,
+          inc.tenant_id,
+          inc.environment_id,
+          inc.title,
+          inc.summary,
+          inc.severity,
+          inc.status,
+          inc.owner_user_id,
+          inc.linked_alert_id,
+          inc.linked_proposal_id,
+          inc.resolution_summary,
+          inc.created_by_user_id,
+          inc.created_at,
+          inc.updated_at,
+          inc.resolved_at
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(note.id, note.tenant_id, note.incident_id, note.actor_id, note.actor_role, note.kind, note.body, note.created_at);
+
+      if (inc.linked_alert_id) {
+        this.db
+          .prepare(
+            `UPDATE alert_instances SET linked_incident_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`
+          )
+          .run(inc.id, params.nowIso, inc.tenant_id, inc.linked_alert_id);
+      }
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: inc.tenant_id,
+        aggregate_id: inc.tenant_id,
+        event_type: "incident.created",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: inc.id,
+          title: inc.title,
+          severity: inc.severity,
+          linked_alert_id: inc.linked_alert_id,
+          linked_proposal_id: inc.linked_proposal_id,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const saved = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ?`)
+        .get(inc.tenant_id, inc.id) as Record<string, unknown>;
+      return this.mapIncidentRow(saved);
+    });
+  }
+
+  async updateIncidentAtomic(params: {
+    tenantId: string;
+    incidentId: string;
+    patch: Partial<Pick<IncidentRow, "status" | "severity" | "owner_user_id" | "resolution_summary">>;
+    expectedUpdatedAt?: string;
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<IncidentRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    return this.runInTx(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(params.tenantId, params.incidentId) as Record<string, unknown> | undefined;
+      if (!existingRaw) return null;
+      const prev = this.mapIncidentRow(existingRaw);
+      if (params.expectedUpdatedAt && prev.updated_at !== params.expectedUpdatedAt) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          `Incident '${prev.id}' was modified concurrently (expected ${params.expectedUpdatedAt}, found ${prev.updated_at})`
+        );
+      }
+      const nextStatus = params.patch.status ?? prev.status;
+      const nextSeverity = params.patch.severity ?? prev.severity;
+      const nextOwner = params.patch.owner_user_id !== undefined ? params.patch.owner_user_id : prev.owner_user_id;
+      const nextResSummary =
+        params.patch.resolution_summary !== undefined ? params.patch.resolution_summary : prev.resolution_summary;
+      const nextResolvedAt =
+        nextStatus === "resolved" ? prev.resolved_at ?? params.nowIso : null;
+
+      this.db
+        .prepare(
+          `UPDATE incidents
+           SET status = ?, severity = ?, owner_user_id = ?, resolution_summary = ?, updated_at = ?, resolved_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          nextStatus,
+          nextSeverity,
+          nextOwner,
+          nextResSummary,
+          params.nowIso,
+          nextResolvedAt,
+          params.tenantId,
+          prev.id
+        );
+
+      const n = params.note;
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: nextStatus === "resolved" ? "incident.resolved" : "incident.updated",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          incident_id: prev.id,
+          previous_status: prev.status,
+          status: nextStatus,
+          severity: nextSeverity,
+          resolution_summary: nextResSummary,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      const updated = this.db
+        .prepare(`SELECT * FROM incidents WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, prev.id) as Record<string, unknown>;
+      return this.mapIncidentRow(updated);
+    });
+  }
+
+  async addIncidentNoteAtomic(params: {
+    note: IncidentTimelineNoteRow;
+    actorId: string;
+    actorRole: string;
+  }): Promise<IncidentTimelineNoteRow | null> {
+    if (!this.hasAlertsSchema) return null;
+    const n = params.note;
+    return this.runInTx(() => {
+      const inc = this.db
+        .prepare(`SELECT id FROM incidents WHERE tenant_id = ? AND id = ? LIMIT 1`)
+        .get(n.tenant_id, n.incident_id) as { id?: string } | undefined;
+      if (!inc?.id) return null;
+
+      this.db
+        .prepare(
+          `INSERT INTO incident_timeline_notes (id, tenant_id, incident_id, actor_id, actor_role, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(n.id, n.tenant_id, n.incident_id, n.actor_id, n.actor_role, n.kind, n.body, n.created_at);
+
+      this.db
+        .prepare(`UPDATE incidents SET updated_at = ? WHERE tenant_id = ? AND id = ?`)
+        .run(n.created_at, n.tenant_id, n.incident_id);
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: n.tenant_id,
+        aggregate_id: n.tenant_id,
+        event_type: "incident.note_added",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { incident_id: n.incident_id, note_id: n.id, kind: n.kind },
+        occurred_at: n.created_at,
+      });
+
+      return n;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Durable Server-Side Session Revocation & Local-Dev Self-Serve Credentials
+  // ---------------------------------------------------------------------------
+  async revokeSession(params: {
+    sessionId: string;
+    tenantId?: string | null;
+    userId?: string | null;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void> {
+    if (!this.hasRevokedSessionsSchema) return;
+    this.db
+      .prepare(
+        `INSERT INTO revoked_sessions (session_id, tenant_id, user_id, reason, revoked_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (session_id) DO NOTHING`
+      )
+      .run(
+        params.sessionId,
+        params.tenantId ?? null,
+        params.userId ?? null,
+        params.reason,
+        params.revokedAtIso,
+        params.expiresAtIso
+      );
+  }
+
+  async isSessionRevoked(sessionId: string, nowIso: string): Promise<boolean> {
+    if (!this.hasRevokedSessionsSchema) return false;
+    const row = this.db
+      .prepare(`SELECT session_id FROM revoked_sessions WHERE session_id = ? AND expires_at > ? LIMIT 1`)
+      .get(sessionId, nowIso) as { session_id?: string } | undefined;
+    return Boolean(row?.session_id);
+  }
+
+  async purgeExpiredRevokedSessions(nowIso: string): Promise<number> {
+    if (!this.hasRevokedSessionsSchema) return 0;
+    const res = this.db.prepare(`DELETE FROM revoked_sessions WHERE expires_at <= ?`).run(nowIso);
+    return Number(res.changes);
+  }
+
+  async createLocalDevCredential(params: {
+    identityId: string;
+    emailNormalized: string;
+    passwordHash: string;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasLocalDevCredentialsSchema) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Local credential storage is unavailable; apply db/sqlite/013_developer_role_and_session_revocation.sql"
+      );
+    }
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO local_dev_credentials (identity_id, email_normalized, password_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.identityId,
+          params.emailNormalized.trim().toLowerCase(),
+          params.passwordHash,
+          params.nowIso,
+          params.nowIso
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        throw new HandrailError("STATE_CONFLICT", "An account with this email already exists");
+      }
+      throw err;
+    }
+  }
+
+  async getLocalDevCredentialByEmail(emailNormalized: string): Promise<{
+    identity_id: string;
+    email_normalized: string;
+    password_hash: string;
+    created_at: string;
+    updated_at: string;
+  } | null> {
+    if (!this.hasLocalDevCredentialsSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT identity_id, email_normalized, password_hash, created_at, updated_at
+         FROM local_dev_credentials
+         WHERE email_normalized = ?
+         LIMIT 1`
+      )
+      .get(emailNormalized.trim().toLowerCase()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      identity_id: String(row.identity_id),
+      email_normalized: String(row.email_normalized),
+      password_hash: String(row.password_hash),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async recordWorkerHeartbeat(params: {
+    workerName: string;
+    startedAtIso?: string;
+    successAtIso?: string;
+    errorAtIso?: string;
+    errorSummary?: string | null;
+    nowIso: string;
+  }): Promise<void> {
+    if (!this.hasWorkerHeartbeatsSchema) return;
+    const existing = this.db
+      .prepare(`SELECT * FROM worker_heartbeats WHERE worker_name = ? LIMIT 1`)
+      .get(params.workerName) as Record<string, unknown> | undefined;
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO worker_heartbeats
+           (worker_name, last_started_at, last_success_at, last_error_at, last_error_summary, consecutive_failures, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.workerName,
+          params.startedAtIso ?? null,
+          params.successAtIso ?? null,
+          params.errorAtIso ?? null,
+          params.errorSummary ?? null,
+          params.errorAtIso ? 1 : 0,
+          params.nowIso
+        );
+      return;
+    }
+    const prevFailures = Number(existing.consecutive_failures ?? 0);
+    const nextFailures = params.successAtIso ? 0 : params.errorAtIso ? prevFailures + 1 : prevFailures;
+    this.db
+      .prepare(
+        `UPDATE worker_heartbeats
+         SET last_started_at = COALESCE(?, last_started_at),
+             last_success_at = COALESCE(?, last_success_at),
+             last_error_at = COALESCE(?, last_error_at),
+             last_error_summary = CASE WHEN ? IS NOT NULL THEN NULL WHEN ? IS NOT NULL THEN ? ELSE last_error_summary END,
+             consecutive_failures = ?,
+             updated_at = ?
+         WHERE worker_name = ?`
+      )
+      .run(
+        params.startedAtIso ?? null,
+        params.successAtIso ?? null,
+        params.errorAtIso ?? null,
+        params.successAtIso ?? null,
+        params.errorAtIso ?? null,
+        params.errorSummary ?? null,
+        nextFailures,
+        params.nowIso,
+        params.workerName
+      );
+  }
+
+  async listWorkerHeartbeats(): Promise<import("./store.js").WorkerHeartbeatRow[]> {
+    if (!this.hasWorkerHeartbeatsSchema) return [];
+    const rows = this.db
+      .prepare(`SELECT * FROM worker_heartbeats ORDER BY worker_name ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      worker_name: String(r.worker_name),
+      last_started_at: r.last_started_at ? String(r.last_started_at) : null,
+      last_success_at: r.last_success_at ? String(r.last_success_at) : null,
+      last_error_at: r.last_error_at ? String(r.last_error_at) : null,
+      last_error_summary: r.last_error_summary ? String(r.last_error_summary) : null,
+      consecutive_failures: Number(r.consecutive_failures ?? 0),
+      updated_at: String(r.updated_at),
+    }));
   }
 }

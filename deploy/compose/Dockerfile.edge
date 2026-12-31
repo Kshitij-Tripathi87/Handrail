@@ -5,6 +5,7 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/checkpoint-service/package.json ./apps/checkpoint-service/
 COPY apps/control-plane-api/package.json ./apps/control-plane-api/
 COPY apps/edge-gateway/package.json ./apps/edge-gateway/
 COPY apps/web/package.json ./apps/web/

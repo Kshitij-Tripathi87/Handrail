@@ -28,11 +28,11 @@ export function CopyExample({
     <div className="min-w-0 space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <span className="text-xs font-medium text-slate-800">{label}</span>
-          {description && <p className="text-xs text-slate-500 mt-0.5">{description}</p>}
+          <span className="text-[12.5px] font-medium text-ink">{label}</span>
+          {description && <p className="text-[12px] text-ink-muted mt-0.5">{description}</p>}
         </div>
         <div className="flex items-center gap-2">
-          <span role="status" className="text-xs text-slate-600">
+          <span role="status" className="text-[12px] text-ink-secondary">
             {status === "copied"
               ? "Copied"
               : status === "fallback"
@@ -42,18 +42,20 @@ export function CopyExample({
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="btn-secondary h-7 px-2.5 text-[11.5px]"
           >
-            {status === "copied" ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+            {status === "copied" ? (
+              <Check className="w-3.5 h-3.5 text-status-ok" strokeWidth={1.5} />
+            ) : (
+              <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
+            )}
             Copy {label}
           </button>
         </div>
       </div>
       <pre
         aria-label={label}
-        className={`overflow-x-auto rounded-md bg-slate-900 ${
-          compact ? "p-2.5 text-[11px]" : "p-3.5 text-xs"
-        } leading-relaxed text-slate-100`}
+        className={`code-block ${compact ? "p-2.5 text-[11.5px]" : "p-3.5 text-[12px]"}`}
       >
         {value}
       </pre>

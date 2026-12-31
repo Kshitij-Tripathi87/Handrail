@@ -19,6 +19,14 @@ services:
       - ../../db/migrations/006_billing_metering_and_subscriptions.sql:/docker-entrypoint-initdb.d/006_billing_metering_and_subscriptions.sql:ro
       - ../../db/migrations/007_edge_credentials_and_enrollment.sql:/docker-entrypoint-initdb.d/007_edge_credentials_and_enrollment.sql:ro
       - ../../db/migrations/008_durable_notification_envelopes.sql:/docker-entrypoint-initdb.d/008_durable_notification_envelopes.sql:ro
+      - ../../db/migrations/009_durable_billing_and_seat_caps.sql:/docker-entrypoint-initdb.d/009_durable_billing_and_seat_caps.sql:ro
+      - ../../db/migrations/010_evidence_v2_and_key_lifecycle.sql:/docker-entrypoint-initdb.d/010_evidence_v2_and_key_lifecycle.sql:ro
+      - ../../db/migrations/011_checkpoint_outbox_and_anchors.sql:/docker-entrypoint-initdb.d/011_checkpoint_outbox_and_anchors.sql:ro
+      - ../../db/migrations/012_durable_restart_recovery.sql:/docker-entrypoint-initdb.d/012_durable_restart_recovery.sql:ro
+      - ../../db/migrations/013_integrations_registry.sql:/docker-entrypoint-initdb.d/013_integrations_registry.sql:ro
+      - ../../db/migrations/014_alerts_and_incidents.sql:/docker-entrypoint-initdb.d/014_alerts_and_incidents.sql:ro
+      - ../../db/migrations/015_developer_role_and_session_revocation.sql:/docker-entrypoint-initdb.d/015_developer_role_and_session_revocation.sql:ro
+      - ../../db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql:/docker-entrypoint-initdb.d/016_alert_signals_worker_health_and_tenant_fks.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

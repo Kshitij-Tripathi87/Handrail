@@ -43,6 +43,10 @@ export class SubscriptionManager {
     this.providers.set(adapter.name, adapter);
   }
 
+  getProvider(providerName: string): BillingProviderAdapter | undefined {
+    return this.providers.get(providerName);
+  }
+
   getOrCreateSubscription(tenantId: string, defaultPlanCode = "shadow_pilot_v1"): TenantSubscription {
     const existing = this.subscriptions.get(tenantId);
     if (existing) return { ...existing };
@@ -54,12 +58,24 @@ export class SubscriptionManager {
       tenant_id: tenantId,
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
+      billing_interval: plan.billing_interval,
+      currency: plan.currency,
+      base_amount_minor: plan.base_amount_minor,
+      per_seat_amount_minor: plan.per_seat_amount_minor,
+      max_active_seats: plan.max_active_seats,
+      monthly_proposal_quota: plan.monthly_proposal_quota,
       state: "trialing",
       provider: "none",
       provider_subscription_id: null,
       grace_until: null,
       current_period_start: nowDate.toISOString(),
       current_period_end: periodEnd,
+      disputed: false,
+      cancel_at_period_end: false,
+      cancelled_at: null,
+      last_provider_event_at: null,
+      last_reconciled_at: null,
+      reconciliation_status: "ok",
       read_only_enforced: false,
       target_writes_authorized: false,
       updated_at: nowDate.toISOString(),
@@ -171,9 +187,20 @@ export class SubscriptionManager {
       ...current,
       plan_code: plan.plan_code,
       plan_version: plan.plan_version,
+      billing_interval: plan.billing_interval,
+      currency: plan.currency,
+      base_amount_minor: plan.base_amount_minor,
+      per_seat_amount_minor: plan.per_seat_amount_minor,
+      max_active_seats: plan.max_active_seats,
+      monthly_proposal_quota: plan.monthly_proposal_quota,
       state: nextState,
       provider: event.provider,
+      provider_subscription_id: event.provider_subscription_id ?? current.provider_subscription_id,
       grace_until: graceUntil,
+      disputed: current.disputed || event.event_type === "charge.disputed",
+      cancel_at_period_end: event.cancel_at_period_end ?? current.cancel_at_period_end,
+      cancelled_at: event.event_type === "subscription.cancelled" ? event.occurred_at : current.cancelled_at,
+      last_provider_event_at: event.occurred_at,
       read_only_enforced: readOnly,
       target_writes_authorized: false,
       updated_at: this.now().toISOString(),

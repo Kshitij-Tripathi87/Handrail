@@ -50,6 +50,7 @@ export const RbacRole = z.enum([
   "security_admin",
   "policy_admin",
   "reviewer",
+  "developer",
   "auditor",
   "agent",
   "edge_gateway",

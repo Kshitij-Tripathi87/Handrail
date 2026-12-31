@@ -34,6 +34,7 @@ import {
   resetSyntheticSqliteTarget,
 } from "../support/synthetic-demo-fixture.js";
 import { TestFaultInjector } from "../support/failpoints.js";
+import { verifyEvidenceBundleV2Offline, type OfflineEvidenceBundleV2 } from "@handrail/verify";
 
 const demoScenarios = ["shadow", "live_approval", "policy_deny", "no_op", "dispatch_apply", "stale_version", "lost_ack"] as const;
 type DemoScenario = (typeof demoScenarios)[number];
@@ -151,6 +152,14 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/004_billing_metering_and_subscriptions.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/005_edge_credentials.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/006_durable_notification_envelopes.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/007_durable_billing_and_seat_caps.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/008_evidence_v2_and_key_lifecycle.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/009_checkpoint_outbox_and_anchors.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/010_durable_restart_recovery.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/011_integrations_registry.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/012_alerts_and_incidents.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/013_developer_role_and_session_revocation.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/014_alert_signals_worker_health_and_tenant_fks.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));
@@ -635,11 +644,15 @@ async function main() {
         },
       });
       await pumpEdges();
-      const body = res.json() as { proposal_id: string; status: string };
+      const body = res.json() as { proposal_id?: string };
+      if (res.statusCode >= 400 || !body.proposal_id) throw new Error("Shadow proposal was rejected");
+      const { proposal } = await service.getProposalDetails(tenantAId, body.proposal_id);
       return {
         proposal_id: body.proposal_id,
-        status: body.status,
-        summary: "Shadow proposal evaluated with redacted PII preview and zero database writes.",
+        status: proposal.status,
+        summary: proposal.preview_digest
+          ? "Shadow proposal evaluated; read-only preview recorded."
+          : "Shadow proposal submitted; preview not yet recorded.",
       };
     }
 
@@ -700,15 +713,19 @@ async function main() {
         },
       });
       await pumpEdges();
-      const body = res.json() as { proposal_id: string };
+      const body = res.json() as { proposal_id?: string };
+      if (res.statusCode >= 400 || !body.proposal_id) throw new Error("No-op proposal was rejected");
+      const { proposal } = await service.getProposalDetails(tenantAId, body.proposal_id);
+      const { events } = await service.getProposalEvents(tenantAId, body.proposal_id);
+      const noOp = events.some((event) => event.event_type === "proposal.shadow_no_op_recorded");
       return {
         proposal_id: body.proposal_id,
-        status: "NO_OP",
-        summary: "Classified as NO-OP because cus_103 already has support_tier=priority.",
+        status: proposal.status,
+        summary: noOp ? "Shadow no-op recorded; target already matches." : "No-op scenario submitted; inspect its outcome.",
       };
     }
 
-    // policy_deny: attempt zero-match / nonexistent row or live write against locked shadow env
+    // Legacy scenario key policy_deny: demonstrate deterministic invalid-target rejection (ZERO_MATCH).
     const res = await app.inject({
       method: "POST",
       url: "/v1/change-proposals",
@@ -722,11 +739,15 @@ async function main() {
       },
     });
     await pumpEdges();
-    const body = res.json() as { proposal_id: string };
+    const body = res.json() as { proposal_id?: string };
+    if (res.statusCode >= 400 || !body.proposal_id) throw new Error("Invalid-target proposal submission failed");
+    const { proposal } = await service.getProposalDetails(tenantAId, body.proposal_id);
+    const { events } = await service.getProposalEvents(tenantAId, body.proposal_id);
+    const zeroMatch = events.some((event) => event.event_type === "proposal.preview_failed" && event.payload.error_code === "ZERO_MATCH");
     return {
       proposal_id: body.proposal_id,
-      status: "REJECTED",
-      summary: "Blocked deterministically by policy (zero-match / invalid target selector).",
+      status: proposal.status,
+      summary: zeroMatch ? "Blocked: target selector matched zero rows." : "Invalid-target scenario submitted; inspect its outcome.",
     };
   };
 
@@ -1113,6 +1134,37 @@ async function main() {
         assert.equal(response.status, 200);
         return await response.json() as { proposal_id: string };
       };
+      const targetDigest = () => computeSyntheticDatasetDigest(targetDb.prepare("SELECT * FROM customers").all() as Array<Record<string, unknown>>);
+      const beforeReadOnly = targetDigest();
+      for (const [scenario, expectedStatus, expectedEvent] of [
+        ["shadow", "PROPOSED", "proposal.shadow_preview_recorded"],
+        ["no_op", "PROPOSED", "proposal.shadow_no_op_recorded"],
+        ["policy_deny", "FAILED", "proposal.preview_failed"],
+      ] as const) {
+        const { proposal_id: id } = await sendScenario(scenario);
+        const { proposal } = await service.getProposalDetails(tenantAId, id);
+        const { events, chain_valid } = await service.getProposalEvents(tenantAId, id);
+        assert.equal(proposal.status, expectedStatus);
+        assert.ok(chain_valid.valid);
+        assert.ok(events.some((event) => event.event_type === expectedEvent));
+        assert.equal((targetDb.prepare("SELECT COUNT(*) AS total FROM handrail_execution_receipt WHERE proposal_id = ?")
+          .get(id) as { total: number }).total, 0);
+        assert.equal(targetDigest(), beforeReadOnly);
+        if (scenario === "shadow") {
+          const exported = await service.exportProposalEvidenceBundle({ id: auditorAId, tenantId: tenantAId, role: "auditor", mfaVerified: false }, id);
+          const bundle = exported.bundle as unknown as OfflineEvidenceBundleV2;
+          const valid = verifyEvidenceBundleV2Offline({ bundle });
+          assert.equal(valid.overall_status, "VALID_UNANCHORED");
+          assert.equal(valid.exit_code, 2);
+          const tampered = structuredClone(bundle);
+          tampered.proposal.status = "APPLIED";
+          const invalid = verifyEvidenceBundleV2Offline({ bundle: tampered });
+          assert.equal(invalid.overall_status, "INVALID");
+          assert.equal(invalid.exit_code, 1);
+          console.log("Evidence rehearsal passed: valid UNANCHORED bundle and rejected tampered bundle.");
+        }
+        console.log(`Synthetic rehearsal passed: ${scenario}, ${id}, ${proposal.status}, 0 target receipt(s).`);
+      }
       for (const [scenario, targetId, expectedStatus, expectedReceipts, expectedEvent] of [
         ["live_approval", "cus_102", "APPLIED", 1, "proposal.applied"],
         ["stale_version", "cus_104", "STALE", 0, "proposal.stale"],
@@ -1154,7 +1206,7 @@ async function main() {
     } finally {
       await shutdown();
     }
-    console.log("Smoke check PASSED: health, synthetic execution, stale rejection, and lost acknowledgement reconciliation.");
+    console.log("Smoke check PASSED: health, shadow preview, no-op, invalid target, offline evidence, synthetic execution, stale rejection, and lost acknowledgement reconciliation.");
     process.exit(0);
   }
 

@@ -7,7 +7,31 @@ import type { AuthenticatedAgent, AuthenticatedHuman } from "@handrail/proposal-
 import type { OidcClient } from "../oidc.js";
 import type { ControlPlaneAppOptions, OutboxWakeupHub } from "../app.js";
 
+/**
+ * One canonical cookie policy for the signed Control Plane session.
+ * OIDC uses SameSite=Lax so the identity-provider top-level redirect can return;
+ * the local-only password flow may use Strict.
+ */
+export function humanSessionCookieOptions(sameSite: "lax" | "strict" = "lax") {
+  return {
+    path: "/",
+    httpOnly: true,
+    signed: true,
+    sameSite,
+    maxAge: 30 * 60,
+    secure: process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true",
+  } as const;
+}
+
+export function clearHumanSessionCookies(reply: FastifyReply): void {
+  const secure = process.env.NODE_ENV === "production" || process.env.HANDRAIL_COOKIE_SECURE === "true";
+  reply.clearCookie("handrail_cp_session", { path: "/", httpOnly: true, sameSite: "lax", secure });
+  reply.clearCookie("handrail_oidc_tx", { path: "/auth/oidc", httpOnly: true, sameSite: "lax", secure });
+  reply.clearCookie("_csrf", { path: "/", httpOnly: true, sameSite: "strict", secure });
+}
+
 export interface HumanSession {
+  sessionId?: string;
   userId?: string;
   tenantId?: string;
   identityId?: string;
@@ -121,6 +145,9 @@ export interface ControlPlaneRouteContext {
   requireFederatedIdentity: (req: FastifyRequest) => Promise<FederatedIdentityContext>;
   requireCsrf: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   csrfUserInfo: (req: FastifyRequest) => string;
+  revokeHumanSession: (session: HumanSession | undefined, reason: string) => Promise<void>;
+  isHumanSessionRevoked: (sessionId: string | undefined) => Promise<boolean>;
+  assertAuthRateLimit: (bucketKey: string, maxRequests: number, windowMs: number) => void;
   requireEdge: (req: FastifyRequest) => Promise<EdgeIdentityContext>;
   recordUsageEventSafe: (params: UsageEventRecordInput) => Promise<void>;
 }

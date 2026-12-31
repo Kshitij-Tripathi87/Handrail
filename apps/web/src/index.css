@@ -2,46 +2,212 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --surface-canvas: #f5f7fa;
-  --surface-panel: #ffffff;
-  --border-hairline: #dce3ec;
-  --ink-primary: #0f1c2e;
-  --ink-muted: #516278;
-  --accent-control: #0b5cad;
-  font-family: "IBM Plex Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--ink-primary);
-  background-color: var(--surface-canvas);
+/* ============================================================================
+   Handrail Dual-Theme Design System
+   Default: Graphite Dark (matte obsidian surfaces, hairline & dotted dividers)
+   Toggle:  Kestrel Light (airy white surfaces, soft cool-gray canvas)
+   Accent:  Precision Cobalt (#2563EB)
+   ============================================================================ */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #090a0c;
+  --bg-sidebar: #0f1114;
+  --bg-surface: #14161a;
+  --bg-surface-subtle: #191b20;
+  --bg-surface-hover: #1f2229;
+  --bg-surface-elevated: #1c1f26;
+
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-dotted: rgba(255, 255, 255, 0.12);
+
+  --ink-primary: #f4f4f6;
+  --ink-secondary: #a1a1aa;
+  --ink-muted: #71717a;
+
+  --accent: #2563eb;
+  --accent-hover: #3b82f6;
+  --accent-soft: rgba(37, 99, 235, 0.15);
+  --accent-ink: #60a5fa;
+  --accent-border: rgba(96, 165, 250, 0.28);
+
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(16, 185, 129, 0.11);
+  --status-ok-border: rgba(52, 211, 153, 0.24);
+
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(245, 158, 11, 0.11);
+  --status-warn-border: rgba(251, 191, 36, 0.24);
+
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(239, 68, 68, 0.11);
+  --status-danger-border: rgba(248, 113, 113, 0.26);
+
+  --status-info: #60a5fa;
+  --status-info-bg: rgba(59, 130, 246, 0.13);
+  --status-info-border: rgba(96, 165, 250, 0.26);
+
+  --shadow-surface: none;
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-* {
-  box-sizing: border-box;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f8f9fb;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f9fafb;
+  --bg-surface-hover: #f3f4f6;
+  --bg-surface-elevated: #ffffff;
+
+  --border-hairline: #e5e7eb;
+  --border-strong: #d1d5db;
+  --border-dotted: #d1d5db;
+
+  --ink-primary: #111827;
+  --ink-secondary: #4b5563;
+  --ink-muted: #6b7280;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-ink: #1d4ed8;
+  --accent-border: #bfdbfe;
+
+  --status-ok: #047857;
+  --status-ok-bg: #ecfdf5;
+  --status-ok-border: #a7f3d0;
+
+  --status-warn: #b45309;
+  --status-warn-bg: #fffbeb;
+  --status-warn-border: #fde68a;
+
+  --status-danger: #b91c1c;
+  --status-danger-bg: #fef2f2;
+  --status-danger-border: #fecaca;
+
+  --status-info: #1d4ed8;
+  --status-info-bg: #eff6ff;
+  --status-info-border: #bfdbfe;
+
+  --shadow-surface: 0 1px 2px rgba(17, 24, 39, 0.04);
+  --shadow-popover: 0 12px 28px rgba(17, 24, 39, 0.12), 0 0 0 1px rgba(17, 24, 39, 0.06);
 }
 
-html,
-body {
-  margin: 0;
-  min-height: 100vh;
-  background-color: var(--surface-canvas);
-  color: var(--ink-primary);
-  overflow-x: hidden;
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-hairline);
+  }
+
+  html {
+    font-family: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html,
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    overflow-x: hidden;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Visible keyboard focus rings */
-:focus-visible {
-  outline: 2px solid var(--accent-control);
-  outline-offset: 2px;
-}
-
-/* Monospace strictly for IDs, digests, schemas, and code */
 .mono,
 code,
-pre {
-  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+pre,
+kbd {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.console-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  box-shadow: var(--shadow-surface);
+}
+
+.console-divider-dotted {
+  border: 0;
+  border-top: 1px dotted var(--border-dotted);
+}
+
+.handrail-trace-line {
+  background-color: var(--border-strong);
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors whitespace-nowrap;
+  }
+
+  .btn-secondary {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors whitespace-nowrap;
+  }
+
+  .btn-danger {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 text-[12.5px] font-medium text-status-danger hover:opacity-90 disabled:opacity-50 transition-colors whitespace-nowrap;
+  }
+
+  .btn-icon {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink disabled:opacity-50 transition-colors;
+  }
+
+  .field-input {
+    @apply w-full h-9 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[13px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors;
+  }
+
+  .field-select {
+    @apply h-9 rounded-lg border border-border-strong bg-surface-subtle px-2.5 text-[12.5px] text-ink focus:border-accent focus:outline-none transition-colors;
+  }
+
+  .field-textarea {
+    @apply w-full rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none transition-colors;
+  }
+
+  .table-head {
+    @apply border-b border-hairline bg-surface-subtle text-left text-[11.5px] font-medium text-ink-muted;
+  }
+
+  .table-th {
+    @apply px-4 py-2.5 font-medium whitespace-nowrap;
+  }
+
+  .table-td {
+    @apply px-4 py-3 text-[13px] text-ink-secondary align-middle;
+  }
+
+  .table-row {
+    @apply border-b border-hairline last:border-b-0 hover:bg-surface-hover transition-colors;
+  }
+
+  .code-block {
+    @apply overflow-x-auto rounded-lg border border-hairline bg-canvas p-3.5 text-[12px] font-mono text-ink leading-relaxed;
+  }
 }

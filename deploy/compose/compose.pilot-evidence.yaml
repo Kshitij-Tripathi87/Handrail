@@ -1,0 +1,154 @@
+# =============================================================================
+# Handrail Isolated Evidence Assurance Bundle (Account B Split-Deployment)
+# =============================================================================
+# Runs the Independent Checkpoint Service and Independent Witness with separate
+# PostgreSQL 16 databases and zero shared credentials with Account A's Control Plane.
+# For AWS production D5 qualification, deploy infra/aws/environments/account-b-evidence
+# with real AWS KMS Ed25519 + S3 Object Lock COMPLIANCE.
+# =============================================================================
+
+services:
+  checkpoint-postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CKPT_POSTGRES_USER:-handrail_ckpt}
+      POSTGRES_PASSWORD_FILE: /run/secrets/ckpt_postgres_password
+      POSTGRES_DB: ${CKPT_POSTGRES_DB:-handrail_checkpoints}
+    secrets:
+      - ckpt_postgres_password
+    volumes:
+      - checkpoint_postgres_data:/var/lib/postgresql/data
+      - ../../db/checkpoint-service/postgres/001_checkpoint_log.sql:/docker-entrypoint-initdb.d/001_checkpoint_log.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CKPT_POSTGRES_USER:-handrail_ckpt} -d ${CKPT_POSTGRES_DB:-handrail_checkpoints}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - checkpoint-data-net
+
+  witness-postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${WITNESS_POSTGRES_USER:-handrail_witness}
+      POSTGRES_PASSWORD_FILE: /run/secrets/witness_postgres_password
+      POSTGRES_DB: ${WITNESS_POSTGRES_DB:-handrail_witness}
+    secrets:
+      - witness_postgres_password
+    volumes:
+      - witness_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WITNESS_POSTGRES_USER:-handrail_witness} -d ${WITNESS_POSTGRES_DB:-handrail_witness}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - witness-data-net
+
+  witness:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.checkpoint-service
+    command: ["node", "dist/witness-main.js"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      witness-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${EVIDENCE_NODE_ENV:-production}
+      PORT: "3003"
+      HANDRAIL_WITNESS_ID: ${HANDRAIL_WITNESS_ID:-handrail-independent-witness-v1}
+      HANDRAIL_WITNESS_TRUST_DOMAIN: ${HANDRAIL_WITNESS_TRUST_DOMAIN:-independent_external}
+      WITNESS_DATABASE_URL_FILE: /run/secrets/witness_database_url
+      HANDRAIL_WITNESS_AUTH_TOKEN_FILE: /run/secrets/witness_auth_token
+      WITNESS_TRUSTED_LOG_KEYS_JSON_FILE: /run/secrets/witness_trusted_log_keys.json
+      WITNESS_KMS_KEY_ID: ${WITNESS_KMS_KEY_ID:-}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+    secrets:
+      - witness_database_url
+      - witness_auth_token
+      - witness_trusted_log_keys.json
+    networks:
+      - witness-data-net
+      - evidence-mesh-net
+
+  checkpoint-service:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.checkpoint-service
+    command: ["node", "dist/main.js"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      checkpoint-postgres:
+        condition: service_healthy
+      witness:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${EVIDENCE_NODE_ENV:-production}
+      PORT: "3002"
+      HANDRAIL_CHECKPOINT_MODE: ${HANDRAIL_CHECKPOINT_MODE:-production_aws}
+      HANDRAIL_CHECKPOINT_LOG_ID: ${HANDRAIL_CHECKPOINT_LOG_ID:-handrail-pilot-log-v1}
+      CHECKPOINT_DATABASE_URL_FILE: /run/secrets/ckpt_database_url
+      HANDRAIL_CHECKPOINT_AUTH_TOKEN_FILE: /run/secrets/ckpt_auth_token
+      HANDRAIL_WITNESS_URL: http://witness:3003
+      HANDRAIL_WITNESS_AUTH_TOKEN_FILE: /run/secrets/witness_auth_token
+      HANDRAIL_WITNESS_ID: ${HANDRAIL_WITNESS_ID:-handrail-independent-witness-v1}
+      HANDRAIL_WITNESS_TRUST_DOMAIN: ${HANDRAIL_WITNESS_TRUST_DOMAIN:-independent_external}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+      HANDRAIL_CHECKPOINT_KMS_KEY_ID: ${HANDRAIL_CHECKPOINT_KMS_KEY_ID:-}
+      HANDRAIL_ARCHIVE_BUCKET: ${HANDRAIL_ARCHIVE_BUCKET:-}
+      HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID: ${HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID:-}
+      HANDRAIL_CHECKPOINT_SQS_QUEUE_URL: ${HANDRAIL_CHECKPOINT_SQS_QUEUE_URL:-}
+    secrets:
+      - ckpt_database_url
+      - ckpt_auth_token
+      - witness_auth_token
+    networks:
+      - checkpoint-data-net
+      - evidence-mesh-net
+
+secrets:
+  ckpt_postgres_password:
+    file: ${CKPT_POSTGRES_PASSWORD_HOST_PATH:?Set checkpoint DB password file}
+  ckpt_database_url:
+    file: ${CKPT_DATABASE_URL_HOST_PATH:?Set checkpoint DB DSN file}
+  ckpt_auth_token:
+    file: ${CKPT_AUTH_TOKEN_HOST_PATH:?Set checkpoint auth token file}
+  witness_postgres_password:
+    file: ${WITNESS_POSTGRES_PASSWORD_HOST_PATH:?Set witness DB password file}
+  witness_database_url:
+    file: ${WITNESS_DATABASE_URL_HOST_PATH:?Set witness DB DSN file}
+  witness_auth_token:
+    file: ${WITNESS_AUTH_TOKEN_HOST_PATH:?Set witness auth token file}
+  witness_trusted_log_keys.json:
+    file: ${WITNESS_TRUSTED_LOG_KEYS_HOST_PATH:?Set pinned trusted log public keys JSON file}
+
+volumes:
+  checkpoint_postgres_data:
+  witness_postgres_data:
+
+networks:
+  checkpoint-data-net:
+    internal: true
+  witness-data-net:
+    internal: true
+  evidence-mesh-net:
+    internal: true

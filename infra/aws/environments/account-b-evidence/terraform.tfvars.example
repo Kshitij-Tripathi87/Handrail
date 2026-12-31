@@ -1,0 +1,32 @@
+# =============================================================================
+# Account B (Evidence Security Domain) — Example Terraform Variables (ZERO SECRETS)
+# Copy to terraform.tfvars (gitignored) and populate exact ARNs & ECR digest.
+# =============================================================================
+
+aws_region         = "ap-south-1"
+environment_name   = "pilot"
+availability_zones = ["ap-south-1a", "ap-south-1b"]
+
+# Globally unique DNS-safe bucket name (no dots) for S3 Object Lock COMPLIANCE archive
+archive_bucket_name = "handrail-pilot-evidence-worm-444455556666"
+retention_days      = 90
+
+# Account A Workers task role ARN (output workers_publisher_role_arn from Account A)
+account_a_publisher_role_arn = "arn:aws:iam::111122223333:role/handrail-pilot-acct-a-workers-task-role"
+
+# Distinct Account B Security Administrator IAM role ARN (zero Account A admin overlap)
+security_admin_role_arn = "arn:aws:iam::444455556666:role/HandrailAccountBSecurityAdmin"
+
+# Digest-pinned ECR image URI printed by scripts/aws/build-and-push-images.sh --account=b
+checkpoint_service_image_uri = "444455556666.dkr.ecr.ap-south-1.amazonaws.com/handrail/checkpoint-service@sha256:REPLACE_WITH_DIGEST"
+
+witness_trust_domain = "independent_external"
+
+# AWS Secrets Manager ARNs printed by scripts/aws/seed-secrets-manager.sh --account=b
+secret_arns = {
+  checkpoint_database_url  = "arn:aws:secretsmanager:ap-south-1:444455556666:secret:handrail/pilot/acct-b/checkpoint_database_url-XXXXXX"
+  checkpoint_auth_token    = "arn:aws:secretsmanager:ap-south-1:444455556666:secret:handrail/pilot/acct-b/checkpoint_auth_token-XXXXXX"
+  witness_database_url     = "arn:aws:secretsmanager:ap-south-1:444455556666:secret:handrail/pilot/acct-b/witness_database_url-XXXXXX"
+  witness_auth_token       = "arn:aws:secretsmanager:ap-south-1:444455556666:secret:handrail/pilot/acct-b/witness_auth_token-XXXXXX"
+  witness_trusted_log_keys = "arn:aws:secretsmanager:ap-south-1:444455556666:secret:handrail/pilot/acct-b/witness_trusted_log_keys-XXXXXX"
+}

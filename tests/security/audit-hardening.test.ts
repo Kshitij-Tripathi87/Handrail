@@ -141,7 +141,7 @@ describe("Audit Hardening Security & Bug Regressions", () => {
     expect(detail.proposal.status).toBe("PENDING_REVIEW");
     expect(detail.approval).toBeNull();
 
-    // Replaying an already completed lease must fail with STATE_CONFLICT
+    // Replaying an already completed lease with a CONFLICTING payload must fail with IDEMPOTENCY_CONFLICT (409)
     await expect(
       h.service.edgeCompleteWork(
         h.tenantAId,
@@ -156,7 +156,33 @@ describe("Audit Hardening Security & Bug Regressions", () => {
         },
         { edgeId: "edge-1", environmentId: h.stagingEnvId, shadowOnly: false }
       )
-    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+
+    // Replaying the EXACT same completed payload must return idempotently (lost HTTP ack recovery)
+    const idemReplay = await h.service.edgeCompleteWork(
+      h.tenantAId,
+      {
+        lease_id: claimed!.lease_id,
+        lease_token: claimed!.lease_token,
+        epoch: claimed!.epoch,
+        proposal_id,
+        task_type: "PREVIEW",
+        outcome: "PREVIEW_OK",
+        row_count: 1,
+        target_set_digest: createHash("sha256").update("cus_101").digest("hex"),
+        preview_digest: createHash("sha256").update("preview-1").digest("hex"),
+        policy_decision: "ALLOW",
+        redacted_diff: [
+          {
+            before: { customer_id: "cus_101", support_tier: "standard" },
+            after: { customer_id: "cus_101", support_tier: "priority" },
+            redacted_columns: ["email", "phone", "payment_reference"],
+          },
+        ],
+      },
+      { edgeId: "edge-1", environmentId: h.stagingEnvId, shadowOnly: false }
+    );
+    expect(idemReplay.idempotent_replay).toBe(true);
   });
 
   it("enforces shadow_only Edge credentials on write-enabled environments and allows repeated bundle refreshes", async () => {

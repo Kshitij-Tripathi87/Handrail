@@ -1,4 +1,117 @@
-import type { ProposalState } from "@handrail/contracts";
+import type {
+  AlertInstanceRecord,
+  AlertInstanceStatus,
+  AlertRuleRecord,
+  AlertRuleType,
+  AlertSeverity,
+  AlertsOverviewResponse,
+  AlertVolumeBucket,
+  ConsoleActivityBucket,
+  ConsoleActivityEvent,
+  ConsoleActivityResponse,
+  ConsoleAttentionItem,
+  ConsoleAttentionResponse,
+  ConsoleEvidenceFiveTruths,
+  ConsoleOverviewResponse,
+  ConsoleTimeRange,
+  EvidenceBundleV2,
+  IncidentNoteKind,
+  IncidentRecord,
+  IncidentSeverity,
+  IncidentStatus,
+  IncidentTimelineNoteRecord,
+  IntegrationCapabilities,
+  IntegrationCategory,
+  IntegrationConnectorId,
+  IntegrationDataClassification,
+  IntegrationHealthStatus,
+  IntegrationManifest,
+  IntegrationRecord,
+  ProposalEvidenceStatusSummary,
+  ProposalState,
+} from "@handrail/contracts";
+
+export type {
+  AlertInstanceRecord,
+  AlertInstanceStatus,
+  AlertRuleRecord,
+  AlertRuleType,
+  AlertSeverity,
+  AlertsOverviewResponse,
+  AlertVolumeBucket,
+  ConsoleActivityBucket,
+  ConsoleActivityEvent,
+  ConsoleActivityResponse,
+  ConsoleAttentionItem,
+  ConsoleAttentionResponse,
+  ConsoleOverviewResponse,
+  ConsoleTimeRange,
+  IncidentNoteKind,
+  IncidentRecord,
+  IncidentSeverity,
+  IncidentStatus,
+  IncidentTimelineNoteRecord,
+  IntegrationCapabilities,
+  IntegrationCategory,
+  IntegrationConnectorId,
+  IntegrationDataClassification,
+  IntegrationHealthStatus,
+  IntegrationManifest,
+  IntegrationRecord,
+};
+
+export interface PolicyVersionHistoryItem {
+  id: string;
+  environment_id: string;
+  version: number;
+  digest: string;
+  kid: string;
+  valid_until: string;
+  published_by: string;
+  published_at: string;
+  rules: Record<string, unknown>;
+}
+
+export interface PolicyVersionsResponse {
+  environment_id: string;
+  environment_name: string;
+  write_enabled: boolean;
+  active_version: number | null;
+  versions: PolicyVersionHistoryItem[];
+}
+
+export interface EvidenceSigningKeyInfo {
+  kid: string;
+  public_key_pem: string;
+  purpose: string;
+  status: string;
+  not_before: string | null;
+  not_after: string | null;
+  revoked_at: string | null;
+  compromised_at: string | null;
+  revocation_reason: string | null;
+  created_at: string;
+}
+
+export interface EvidenceKeysResponse {
+  keys: EvidenceSigningKeyInfo[];
+  limitations: string[];
+}
+
+export interface IntegrationListResponse {
+  integrations: IntegrationRecord[];
+  catalog: IntegrationManifest[];
+  shadow_only_beta: boolean;
+  target_writes_authorized: boolean;
+}
+
+export interface IntegrationHealthTestResponse {
+  integration: IntegrationRecord;
+  health_status: IntegrationHealthStatus;
+  detail: string;
+  checked_at: string;
+  checks: Array<{ name: string; ok: boolean; detail: string }>;
+}
 
 export interface ApiErrorBody {
   error: { code: string; message: string; request_id: string };
@@ -18,6 +131,7 @@ export class ConsoleApiError extends Error {
 export interface AuthConfigInfo {
   oidc_enabled: boolean;
   local_login_enabled: boolean;
+  local_registration_enabled?: boolean;
   production_mode: boolean;
   production_approvals_enabled: boolean;
   organization_membership_roles_enabled: boolean;
@@ -29,6 +143,22 @@ export interface SessionInfo {
   tenant_id: string;
   role: string;
   roles?: string[];
+  permissions?: string[];
+  mfa_verified: boolean;
+  synthetic_demo_mfa?: boolean;
+  auth_method?: "local_dev" | "oidc";
+  subject: string;
+}
+
+export interface LocalAuthResponse {
+  authenticated: boolean;
+  id: string | null;
+  identity_id?: string | null;
+  tenant_id: string | null;
+  role: string | null;
+  roles?: string[];
+  permissions?: string[];
+  verified_email?: string;
   mfa_verified: boolean;
   synthetic_demo_mfa?: boolean;
   auth_method?: "local_dev" | "oidc";
@@ -140,12 +270,13 @@ export interface OrganizationInvitationInfo {
 export interface NotificationDeliveryInfo {
   id: string;
   kind: string;
-  status: "queued" | "delivered" | "expired" | "failed";
+  status: "pending" | "sending" | "delivered" | "expired" | "failed";
   key_id: string;
   created_at: string;
   expires_at: string;
   delivered_at: string | null;
   attempts: number;
+  max_attempts?: number;
 }
 
 export interface OrganizationUsageInfo {
@@ -159,27 +290,75 @@ export interface OrganizationUsageInfo {
   target_writes_authorized: false;
 }
 
+export interface BillingPlanInfo {
+  plan_code: string;
+  plan_version: number;
+  display_name: string;
+  billing_interval: "month" | "year";
+  currency: "INR" | "USD";
+  base_amount_minor: number;
+  per_seat_amount_minor: number;
+  monthly_proposal_quota: number;
+  max_active_edges: number;
+  max_active_seats: number;
+  evidence_retention_days: number;
+  target_writes_authorized: false;
+}
+
+export interface BillingInvoiceInfo {
+  id: string;
+  provider: string;
+  provider_invoice_id: string;
+  amount_minor: number;
+  currency: string;
+  status: string;
+  period_start: string;
+  period_end: string;
+  created_at: string;
+}
+
+export interface BillingAuditInfo {
+  id: string;
+  event_type: string;
+  provider: string;
+  provider_event_id: string | null;
+  from_state: string | null;
+  to_state: string | null;
+  plan_code: string;
+  plan_version: number;
+  occurred_at: string;
+  recorded_at: string;
+}
+
 export interface OrganizationSubscriptionInfo {
   active_human_seats?: number | null;
   subscription: {
     id: string;
     plan_code: string;
     plan_version: number;
+    billing_interval?: "month" | "year";
+    currency?: "INR" | "USD";
+    base_amount_minor?: number;
+    per_seat_amount_minor?: number;
+    max_active_seats?: number;
+    monthly_proposal_quota?: number;
     state: string;
     provider: string;
+    provider_subscription_id?: string | null;
     grace_until: string | null;
+    disputed?: boolean;
+    cancel_at_period_end?: boolean;
+    cancelled_at?: string | null;
+    last_reconciled_at?: string | null;
+    reconciliation_status?: "ok" | "drift_detected" | "provider_error";
     read_only_enforced: boolean;
     target_writes_authorized: false;
   };
-  plan: {
-    plan_code: string;
-    display_name: string;
-    monthly_proposal_quota: number;
-    max_active_edges: number;
-    max_active_seats: number;
-    evidence_retention_days: number;
-    target_writes_authorized: false;
-  };
+  plan: BillingPlanInfo;
+  available_plans?: BillingPlanInfo[];
+  invoices?: BillingInvoiceInfo[];
+  billing_audit?: BillingAuditInfo[];
+  international_checkout_enabled?: boolean;
   g7_customer_writes_enabled: boolean;
 }
 
@@ -206,6 +385,7 @@ export interface ProposalSummary {
   terminal_reason: string | null;
   decision_source: string | null;
   reconciliation_required: boolean;
+  operator_intervention_required?: boolean;
   parameters: Record<string, unknown>;
   request_digest: string;
   preview_digest: string | null;
@@ -283,11 +463,14 @@ export interface ProposalDetailResponse {
     write_enabled: boolean;
     kill_switch_state: boolean;
   } | null;
+  evidence_assurance?: ConsoleEvidenceFiveTruths;
 }
 
 export interface ProposalEventRow {
   id: string;
+  tenant_id?: string;
   aggregate_id?: string;
+  hash_version?: "v1" | "v2";
   prev_hash?: string | null;
   sequence: number;
   event_type: string;
@@ -363,7 +546,7 @@ export interface DemoStatusInfo {
 }
 
 async function fetchCsrfToken(): Promise<string> {
-  const res = await fetch("/auth/csrf", { credentials: "include" });
+  const res = await fetch("/auth/csrf", { credentials: "same-origin" });
   if (!res.ok) throw new ConsoleApiError(res.status, "INTERNAL_ERROR", "Failed to fetch CSRF token");
   const json = (await res.json()) as { csrfToken: string };
   return json.csrfToken;
@@ -386,7 +569,7 @@ async function requestJson<T>(
 
   const res = await fetch(url, {
     method,
-    credentials: "include",
+    credentials: "same-origin",
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -410,14 +593,67 @@ export const consoleApi = {
   authConfig: () => requestJson<AuthConfigInfo>("GET", "/auth/config"),
   identity: () => requestJson<IdentitySessionInfo>("GET", "/auth/identity"),
   me: () => requestJson<SessionInfo>("GET", "/auth/me"),
-  login: (tenantId: string, username: string, password: string) =>
-    requestJson<SessionInfo>("POST", "/auth/login", { tenant_id: tenantId, username, password }),
-  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
-  listProposals: (status?: ProposalState) =>
-    requestJson<{ proposals: ProposalSummary[] }>(
-      "GET",
-      status ? `/v1/change-proposals?status=${encodeURIComponent(status)}` : "/v1/change-proposals"
+  login: (tenantId: string | undefined, username: string, password: string) =>
+    requestJson<LocalAuthResponse>(
+      "POST",
+      "/auth/login",
+      tenantId && tenantId.trim().length > 0
+        ? { tenant_id: tenantId.trim(), username, password }
+        : { username, password },
+      true
     ),
+  registerLocal: (email: string, password: string) =>
+    requestJson<LocalAuthResponse>("POST", "/auth/register", { email, password }, true),
+  logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
+  listProposals: (status?: ProposalState, environmentId?: string) => {
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (environmentId) params.set("environment_id", environmentId);
+    const qs = params.toString();
+    return requestJson<{ proposals: ProposalSummary[] }>(
+      "GET",
+      qs ? `/v1/change-proposals?${qs}` : "/v1/change-proposals"
+    );
+  },
+  getConsoleOverview: (opts: { range?: ConsoleTimeRange; environmentId?: string; from?: string; to?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.range) params.set("range", opts.range);
+    if (opts.environmentId) params.set("environment_id", opts.environmentId);
+    if (opts.from) params.set("from", opts.from);
+    if (opts.to) params.set("to", opts.to);
+    const qs = params.toString();
+    return requestJson<ConsoleOverviewResponse>(
+      "GET",
+      qs ? `/v1/console/overview?${qs}` : "/v1/console/overview"
+    );
+  },
+  getConsoleAttention: (environmentId?: string) =>
+    requestJson<ConsoleAttentionResponse>(
+      "GET",
+      environmentId
+        ? `/v1/console/attention?environment_id=${encodeURIComponent(environmentId)}`
+        : "/v1/console/attention"
+    ),
+  listActivity: (opts: {
+    environmentId?: string;
+    eventType?: string;
+    q?: string;
+    cursor?: number;
+    limit?: number;
+    from?: string;
+    to?: string;
+  } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.environmentId) params.set("environment_id", opts.environmentId);
+    if (opts.eventType) params.set("event_type", opts.eventType);
+    if (opts.q) params.set("q", opts.q);
+    if (opts.cursor !== undefined) params.set("cursor", String(opts.cursor));
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.from) params.set("from", opts.from);
+    if (opts.to) params.set("to", opts.to);
+    const qs = params.toString();
+    return requestJson<ConsoleActivityResponse>("GET", qs ? `/v1/activity?${qs}` : "/v1/activity");
+  },
   getProposal: (id: string) => requestJson<ProposalDetailResponse>("GET", `/v1/change-proposals/${encodeURIComponent(id)}`),
   getProposalEvents: (id: string) =>
     requestJson<{ proposal_id: string; events: ProposalEventRow[]; chain_valid: { valid: boolean; brokenAt?: number } }>(
@@ -475,6 +711,133 @@ export const consoleApi = {
     ),
   listEdges: () =>
     requestJson<{ gateways: EdgeGatewayInfo[]; credentials: EdgeCredentialInfo[] }>("GET", "/v1/edges"),
+  listIntegrations: (environmentId?: string) =>
+    requestJson<IntegrationListResponse>(
+      "GET",
+      environmentId ? `/v1/integrations?environment_id=${encodeURIComponent(environmentId)}` : "/v1/integrations"
+    ),
+  getIntegration: (id: string) =>
+    requestJson<{ integration: IntegrationRecord; manifest: IntegrationManifest }>(
+      "GET",
+      `/v1/integrations/${encodeURIComponent(id)}`
+    ),
+  createIntegration: (body: {
+    connector_id: IntegrationConnectorId;
+    environment_id: string;
+    display_name: string;
+    secret_ref?: string | null;
+    data_classification?: IntegrationDataClassification;
+    region_handling?: string;
+    scopes?: string[];
+  }) =>
+    requestJson<{ integration: IntegrationRecord; manifest: IntegrationManifest; notice: string }>(
+      "POST",
+      "/v1/integrations",
+      body,
+      true
+    ),
+  testIntegration: (id: string) =>
+    requestJson<IntegrationHealthTestResponse>(
+      "POST",
+      `/v1/integrations/${encodeURIComponent(id)}/test`,
+      {},
+      true
+    ),
+  disconnectIntegration: (id: string, reason = "Disconnected by administrator") =>
+    requestJson<{ disconnected: boolean; integration: IntegrationRecord }>(
+      "DELETE",
+      `/v1/integrations/${encodeURIComponent(id)}`,
+      { reason },
+      true
+    ),
+  getAlertsOverview: (environmentId?: string) =>
+    requestJson<AlertsOverviewResponse>(
+      "GET",
+      environmentId ? `/v1/alerts?environment_id=${encodeURIComponent(environmentId)}` : "/v1/alerts"
+    ),
+  createAlertRule: (body: {
+    name: string;
+    environment_id?: string | null;
+    rule_type: AlertRuleType;
+    severity: AlertSeverity;
+    threshold?: number;
+    window_minutes?: number;
+    routing_channel?: string;
+    enabled?: boolean;
+  }) => requestJson<{ rule: AlertRuleRecord }>("POST", "/v1/alerts/rules", body, true),
+  updateAlertRule: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      severity: AlertSeverity;
+      threshold: number;
+      window_minutes: number;
+      routing_channel: string;
+      enabled: boolean;
+    }>
+  ) => requestJson<{ rule: AlertRuleRecord }>("PATCH", `/v1/alerts/rules/${encodeURIComponent(id)}`, patch, true),
+  evaluateAlertRules: (environmentId?: string) =>
+    requestJson<
+      AlertsOverviewResponse & {
+        evaluation: { evaluated_rules: number; firing_upserted: number; auto_resolved: number };
+      }
+    >("POST", "/v1/alerts/evaluate", environmentId ? { environment_id: environmentId } : {}, true),
+  acknowledgeAlert: (id: string, reason = "Acknowledged in console") =>
+    requestJson<{ alert: AlertInstanceRecord }>("POST", `/v1/alerts/${encodeURIComponent(id)}/ack`, { reason }, true),
+  silenceAlert: (id: string, durationMinutes: number, reason: string) =>
+    requestJson<{ alert: AlertInstanceRecord }>(
+      "POST",
+      `/v1/alerts/${encodeURIComponent(id)}/silence`,
+      { duration_minutes: durationMinutes, reason },
+      true
+    ),
+  resolveAlert: (id: string, reason = "Resolved in console") =>
+    requestJson<{ alert: AlertInstanceRecord }>(
+      "POST",
+      `/v1/alerts/${encodeURIComponent(id)}/resolve`,
+      { reason },
+      true
+    ),
+  listIncidents: (environmentId?: string) =>
+    requestJson<{
+      incidents: IncidentRecord[];
+      summary: {
+        open_count: number;
+        investigating_count: number;
+        mitigated_count: number;
+        resolved_count: number;
+      };
+    }>("GET", environmentId ? `/v1/incidents?environment_id=${encodeURIComponent(environmentId)}` : "/v1/incidents"),
+  getIncident: (id: string) =>
+    requestJson<{ incident: IncidentRecord; notes: IncidentTimelineNoteRecord[] }>(
+      "GET",
+      `/v1/incidents/${encodeURIComponent(id)}`
+    ),
+  createIncident: (body: {
+    title: string;
+    summary: string;
+    severity: IncidentSeverity;
+    environment_id?: string | null;
+    linked_alert_id?: string | null;
+    linked_proposal_id?: string | null;
+  }) => requestJson<{ incident: IncidentRecord }>("POST", "/v1/incidents", body, true),
+  updateIncident: (
+    id: string,
+    body: {
+      status?: IncidentStatus;
+      severity?: IncidentSeverity;
+      owner_user_id?: string | null;
+      resolution_summary?: string | null;
+      reason: string;
+    }
+  ) => requestJson<{ incident: IncidentRecord }>("PATCH", `/v1/incidents/${encodeURIComponent(id)}`, body, true),
+  addIncidentNote: (id: string, body: string, kind: IncidentNoteKind = "comment") =>
+    requestJson<{ note: IncidentTimelineNoteRecord }>(
+      "POST",
+      `/v1/incidents/${encodeURIComponent(id)}/notes`,
+      { kind, body },
+      true
+    ),
   revokeEdge: (credentialId: string, reason = "Revoked in Operator Console") =>
     requestJson<{ revoked: boolean; edge_id: string }>(
       "POST",
@@ -653,15 +1016,51 @@ export const consoleApi = {
     requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),
   getOrganizationSubscription: (orgId: string) =>
     requestJson<OrganizationSubscriptionInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/subscription`),
+  startBillingCheckout: (orgId: string, body: { provider?: string; plan_code: string; currency?: "INR" | "USD"; seat_count?: number }) =>
+    requestJson<{ checkout: { provider: string; provider_subscription_id: string; checkout_url: string | null; status: string } }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/checkout`,
+      body,
+      true
+    ),
+  reconcileBilling: (orgId: string) =>
+    requestJson<{ reconciled: boolean; drifted: boolean }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/reconcile`,
+      {},
+      true
+    ),
+  cancelBillingSubscription: (orgId: string, cancelAtPeriodEnd = true, reason = "Customer requested cancellation") =>
+    requestJson<{ cancelled: boolean; cancel_at_period_end: boolean }>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/billing/cancel`,
+      { cancel_at_period_end: cancelAtPeriodEnd, reason },
+      true
+    ),
   getDemoStatus: async (): Promise<DemoStatusInfo | null> => {
     try {
-      const res = await fetch("/demo/status", { credentials: "include" });
+      const res = await fetch("/demo/status", { credentials: "same-origin" });
       if (!res.ok) return null;
       return (await res.json()) as DemoStatusInfo;
     } catch {
       return null;
     }
   },
+  getEvidenceBundle: (proposalId: string, opts: { forensic?: boolean } = {}) =>
+    requestJson<EvidenceBundleV2>(
+      "GET",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/evidence-bundle${
+        opts.forensic ? "?forensic=true" : ""
+      }`
+    ),
+  listPolicyVersions: (environmentId: string) =>
+    requestJson<PolicyVersionsResponse>("GET", `/v1/policies/${encodeURIComponent(environmentId)}/versions`),
+  listEvidenceKeys: () => requestJson<EvidenceKeysResponse>("GET", "/v1/evidence/keys"),
+  getEvidenceStatusBatch: (proposalIds: string[]) =>
+    requestJson<{ statuses: Record<string, ProposalEvidenceStatusSummary> }>(
+      "GET",
+      `/v1/evidence/status?proposal_ids=${encodeURIComponent(proposalIds.join(","))}`
+    ),
   triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply" | "stale_version" | "lost_ack", proposalId?: string) =>
     requestJson<{ proposal_id: string; status: string; summary: string }>(
       "POST",
