@@ -82,14 +82,14 @@ describe("Zero-dependency AWS SigV4 HTTP clients and standalone Checkpoint/Witne
 
     // 2. Official AWS S3 Signature Version 4 documentation vector: GET /test.txt (us-east-1)
     const awsS3DocAccessId = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
-    const awsS3DocFixture = ["wJalrXUtn", "FEMI/K7MD", "ENG/bPxRfi", "CYEXAMPLEKEY"].join("");
+    const s3Example = ["wJalrXUtn", "FEMI/K7MD", "ENG/bPxRfi", "CYEXAMPLEKEY"].join("");
     const s3Headers = signAwsV4Request({
       method: "GET",
       url: "https://examplebucket.s3.amazonaws.com/test.txt",
       region: "us-east-1",
       service: "s3",
       headers: { range: "bytes=0-9" },
-      credentials: { accessKeyId: awsS3DocAccessId, secretAccessKey: awsS3DocFixture },
+      credentials: { accessKeyId: awsS3DocAccessId, secretAccessKey: s3Example },
       now: new Date("2013-05-24T00:00:00.000Z"),
     });
     expect(s3Headers["x-amz-content-sha256"]).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EdgeLocalStore } from "@handrail/edge-gateway-core";
@@ -11,7 +12,8 @@ import { createFullPilotHarness, type FullPilotHarness } from "../support/integr
 const ROOT = resolve(import.meta.dirname, "../..");
 const CHILD_SCRIPT = resolve(import.meta.dirname, "../support/edge-crash-child.ts");
 const requireFromTests = createRequire(import.meta.url);
-const TSX_CLI = requireFromTests.resolve("tsx/cli");
+// Load TypeScript directly in the child process; no CLI wrapper or auxiliary IPC server.
+const TSX_LOADER = pathToFileURL(requireFromTests.resolve("tsx")).href;
 
 interface ChildRunResult {
   exitCode: number | null;
@@ -21,7 +23,7 @@ interface ChildRunResult {
 
 function runEdgeChildProcess(env: Record<string, string>): Promise<ChildRunResult> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [TSX_CLI, CHILD_SCRIPT], {
+    const child = spawn(process.execPath, ["--import", TSX_LOADER, CHILD_SCRIPT], {
       cwd: ROOT,
       env: { ...process.env, ...env },
       stdio: ["ignore", "pipe", "pipe"],

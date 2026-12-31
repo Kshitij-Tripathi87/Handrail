@@ -23,7 +23,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { control, createProbe, denied, pollEvents, substitution, trailReader } from "./proofs.mjs";
+
 const REQUIRED_ENV = [
+  "HANDRAIL_D5_CONTROL_BUCKET",
+  "HANDRAIL_D5_TRAIL_ARN",
+  "HANDRAIL_D5_PRINCIPAL_ARN",
+  "HANDRAIL_D5_ACCOUNT_A",
   "AWS_REGION",
   "HANDRAIL_CHECKPOINT_KMS_KEY_ID",
   "HANDRAIL_ARCHIVE_BUCKET",
@@ -70,7 +76,10 @@ async function run() {
       { id: "D5-2", name: "S3 Object Lock COMPLIANCE write + pinned VersionId readback", status: "DRY_RUN_READY" },
       { id: "D5-3", name: "S3 Object Lock COMPLIANCE DeleteObjectVersion denied (403)", status: "DRY_RUN_READY" },
       { id: "D5-4", name: "Independent Witness HTTP receipt + 409 fork rejection", status: "DRY_RUN_READY" },
-      { id: "D5-5", name: "Missing required env var audit", status: missing.length === 0 ? "PASS" : "PENDING_ENV", missing },
+      { id: "D5-3-CONTROL", name: "S3 DELETE 403 attribution with permitted unlocked synthetic control", status: "DRY_RUN_READY" },
+      { id: "D5-5", name: "S3 key overwrite/version substitution negative proof", status: "DRY_RUN_READY" },
+      { id: "D5-6", name: "CloudTrail actual S3 object data-event verification", status: "DRY_RUN_READY" },
+      { id: "D5-ENV", name: "Missing required env var audit", status: missing.length === 0 ? "PASS" : "PENDING_ENV", missing },
     ];
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -95,9 +104,23 @@ async function run() {
   const sseKmsKeyId = process.env.HANDRAIL_ARCHIVE_SSE_KMS_KEY_ID.trim();
   const witnessUrl = process.env.HANDRAIL_WITNESS_URL.trim();
   const witnessToken = process.env.HANDRAIL_WITNESS_AUTH_TOKEN.trim();
-  const logId = process.env.HANDRAIL_CHECKPOINT_LOG_ID?.trim() || `d5-qual-${randomUUID().slice(0, 8)}`;
-
-  const credsProvider = ckpt.createDefaultAwsCredentialsProvider();
+  const logId = `d5-qual-${randomUUID()}`;
+  const trail = process.env.HANDRAIL_D5_TRAIL_ARN.trim();
+  const account = trail.split(":")[4];
+  const accountA = process.env.HANDRAIL_D5_ACCOUNT_A.trim();
+  const principal = process.env.HANDRAIL_D5_PRINCIPAL_ARN.trim();
+  const controlBucket = process.env.HANDRAIL_D5_CONTROL_BUCKET.trim();
+  if (!/^\d{12}$/.test(accountA) || !/^\d{12}$/.test(account) || account === accountA ||
+      !trail.startsWith(`arn:aws:cloudtrail:${region}:${account}:trail/`) ||
+      ![kmsKeyId, sseKmsKeyId].every(id => id.startsWith(`arn:aws:kms:${region}:${account}:key/`)) ||
+      controlBucket === bucket || !witnessUrl.startsWith("https://")) throw new Error("Invalid D5 staging configuration");
+  const ctx = { region, account, principal, bucket, trail, start: Date.now() };
+  const credentials = await ckpt.createDefaultAwsCredentialsProvider()();
+  const credsProvider = async () => credentials;
+  const probe = createProbe({ region, credentials, sign: ckpt.signAwsV4Request, account, kms: sseKmsKeyId });
+  const read = trailReader(ctx, credentials);
+  const pair = await control(probe, controlBucket);
+  report.checks.push({ id: "D5-3-CONTROL", status: "PASS", ...pair });
   const kmsClient = new ckpt.HttpAwsKmsEd25519Client({ region, credentialsProvider: credsProvider });
   const signer = new ckpt.AwsKmsEd25519CheckpointSigner({ client: kmsClient, keyId: kmsKeyId });
 
@@ -163,28 +186,11 @@ async function run() {
   });
 
   // 3. Negative proof: attempt DeleteObjectVersion against the locked version -> MUST be denied (403)
-  const delUrl = `https://${bucket}.s3.${region}.amazonaws.com/${archiveRec.objectKey
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/")}?versionId=${encodeURIComponent(archiveRec.versionId)}`;
-  const creds = await credsProvider();
-  const delHeaders = ckpt.signAwsV4Request({
-    method: "DELETE",
-    url: delUrl,
-    region,
-    service: "s3",
-    credentials: creds,
-  });
-  const delRes = await fetch(delUrl, { method: "DELETE", headers: delHeaders });
-  if (delRes.status !== 403) {
-    throw new Error(`D5-3 FAILED: Expected HTTP 403 AccessDenied deleting COMPLIANCE object, got ${delRes.status}`);
-  }
-  report.checks.push({
-    id: "D5-3",
-    name: "S3 Object Lock COMPLIANCE DeleteObjectVersion denied",
-    status: "PASS",
-    httpStatus: delRes.status,
-  });
+  ctx.key = archiveRec.objectKey;
+  const deletion = await probe(bucket, ctx.key, "DELETE", archiveRec.versionId);
+  denied(deletion);
+  report.checks.push({ id: "D5-3", status: "PASS", httpStatus: deletion.status,
+    name: "Archive version deletion denied (bucket policy also denies deletion)" });
 
   // 4. Independent Witness submission + equivocation fork rejection (409)
   const witnessClient = new ckpt.HttpCheckpointWitnessClient({
@@ -222,16 +228,28 @@ async function run() {
     trustDomain: receipt.trustDomain,
   });
 
-  report.verdict = "D5_LIVE_AWS_QUALIFIED";
+  const { other, pinned } = await substitution(probe, archiveRec, archive);
+  report.checks.push({ id: "D5-5", status: "PASS", replacementVersion: other.id });
+  const events = await pollEvents(ctx, [
+    { name: "PutObject", requestId: other.requestId, version: other.id },
+    { name: "GetObject", requestId: pinned.requestId, version: archiveRec.versionId },
+    { name: "DeleteObject", requestId: deletion.requestId, version: archiveRec.versionId, error: "AccessDenied" },
+  ], read, probe);
+  report.checks.push({ id: "D5-6", status: "PASS", events });
+  report.live_probes = "PASS";
+  // Independent witness ownership and Account A separation still need operator evidence.
+  report.verdict = "NOT_QUALIFIED";
   const outputJson = `${JSON.stringify(report, null, 2)}\n`;
   if (outputPath) {
     mkdirSync(dirname(resolve(outputPath)), { recursive: true });
     writeFileSync(resolve(outputPath), outputJson, "utf8");
   }
   console.log(outputJson);
+  // Non-zero is intentional: a partial D5 report is not release authorization.
+  process.exitCode = 2;
 }
 
 run().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  console.error("D5 NOT_QUALIFIED", err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
