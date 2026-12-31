@@ -829,7 +829,7 @@ export function OverviewPage({
                 Lost ack
               </button>
               <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("policy_deny")} className="rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-[12px] font-medium text-status-danger disabled:opacity-50">
-                Policy deny
+                Invalid target
               </button>
               <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("no_op")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
                 No-op

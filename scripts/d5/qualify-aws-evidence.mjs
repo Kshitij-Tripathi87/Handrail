@@ -70,7 +70,10 @@ async function run() {
       { id: "D5-2", name: "S3 Object Lock COMPLIANCE write + pinned VersionId readback", status: "DRY_RUN_READY" },
       { id: "D5-3", name: "S3 Object Lock COMPLIANCE DeleteObjectVersion denied (403)", status: "DRY_RUN_READY" },
       { id: "D5-4", name: "Independent Witness HTTP receipt + 409 fork rejection", status: "DRY_RUN_READY" },
-      { id: "D5-5", name: "Missing required env var audit", status: missing.length === 0 ? "PASS" : "PENDING_ENV", missing },
+      { id: "D5-3-CONTROL", name: "S3 DELETE 403 attribution with permitted unlocked synthetic control", status: "PENDING_IMPLEMENTATION" },
+      { id: "D5-5", name: "S3 key overwrite/version substitution negative proof", status: "PENDING_IMPLEMENTATION" },
+      { id: "D5-6", name: "CloudTrail actual S3 object data-event verification", status: "PENDING_IMPLEMENTATION" },
+      { id: "D5-ENV", name: "Missing required env var audit", status: missing.length === 0 ? "PASS" : "PENDING_ENV", missing },
     ];
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -222,13 +225,22 @@ async function run() {
     trustDomain: receipt.trustDomain,
   });
 
-  report.verdict = "D5_LIVE_AWS_QUALIFIED";
+  // The four live checks above are necessary but not sufficient to qualify D5.
+  // Never emit a qualified verdict until the remaining live proofs are implemented and pass.
+  report.checks.push(
+    { id: "D5-5", name: "S3 key overwrite/version substitution negative proof", status: "PENDING_IMPLEMENTATION" },
+    { id: "D5-6", name: "CloudTrail actual S3 object data-event verification", status: "PENDING_IMPLEMENTATION" },
+    { id: "D5-3-CONTROL", name: "S3 DELETE 403 attribution with permitted unlocked synthetic control", status: "PENDING_IMPLEMENTATION" }
+  );
+  report.verdict = "NOT_QUALIFIED";
   const outputJson = `${JSON.stringify(report, null, 2)}\n`;
   if (outputPath) {
     mkdirSync(dirname(resolve(outputPath)), { recursive: true });
     writeFileSync(resolve(outputPath), outputJson, "utf8");
   }
   console.log(outputJson);
+  // Non-zero is intentional: a partial D5 report is not release authorization.
+  process.exitCode = 2;
 }
 
 run().catch((err) => {

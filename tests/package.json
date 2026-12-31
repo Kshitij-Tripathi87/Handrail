@@ -22,7 +22,7 @@
     "test:load": "vitest run performance/shadow-api-load.test.ts",
     "stress:smoke": "tsx performance/run-stress-suite.ts --profile=ci-smoke",
     "stress:pilot": "tsx performance/run-stress-suite.ts --profile=pilot-gate",
-    "demo:live": "tsx demo/start-hosted-demo.ts",
+    "demo:live": "node --import tsx demo/start-hosted-demo.ts",
     "demo:reset": "tsx demo/reset-synthetic-target.ts"
   },
   "dependencies": {
