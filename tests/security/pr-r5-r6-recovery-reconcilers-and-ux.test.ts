@@ -303,7 +303,7 @@ describe("WP-R5 & WP-R6: Notification/Billing/Budget/Retention Recovery & Operat
         status: "provider_call_started",
         provider: "openai",
         model: "gpt-4.1-mini",
-        provider_request_key: "req-ambiguous-1",
+        provider_request_key: `req-${attemptId}`,
         budget_reservation_id: protectedResId,
         input_tokens: 100,
         output_tokens: 0,
