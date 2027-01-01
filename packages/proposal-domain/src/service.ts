@@ -6,9 +6,12 @@ import {
   AgentRunLimitsSchema,
   ApprovalArtifactSchema,
   ApproveProposalRequestSchema,
+  assertNoSecretsInCheckpointPayload,
   assertValidAgentRunTransition,
   assertValidTransition,
   canonicalizeJson,
+  ClaimAgentRunLeaseRequestSchema,
+  CommitAgentStepCheckpointRequestSchema,
   CreateAgentRunRequestSchema,
   CreateAlertRuleRequestSchema,
   CreateChangeProposalRequestSchema,
@@ -24,11 +27,15 @@ import {
   getIntegrationManifest,
   HandrailError,
   hasHumanPermission,
+  HeartbeatAgentRunLeaseRequestSchema,
   HumanRbacRole,
   INTEGRATION_MANIFEST_CATALOG,
   ReconcileProposalRequestSchema,
+  RecordAgentStepAttemptOutcomeRequestSchema,
   RegisterAgentRequestSchema,
   RejectProposalRequestSchema,
+  ReleaseAgentRunLeaseRequestSchema,
+  ResolveAgentRunRecoveryRequestSchema,
   ResolveAlertRequestSchema,
   RevokeEdgeRequestSchema,
   RevokeInvitationRequestSchema,
@@ -36,6 +43,7 @@ import {
   SetMemberRolesRequestSchema,
   SilenceAlertRequestSchema,
   SimulatePolicyRequestSchema,
+  StartAgentStepAttemptRequestSchema,
   TransitionOrganizationLifecycleRequestSchema,
   UndoProposalRequestSchema,
   UpdateAlertRuleRequestSchema,
@@ -80,7 +88,13 @@ import { evaluateProposalPolicy, PolicyRuleSetV2Schema, redactDiffRows, type Pol
 import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
   computeEdgeCompletionDigest,
+  deriveAgentStepIdempotencyKey,
+  hashAgentCheckpointSnapshot,
+  hashAgentLeaseToken,
+  type AgentCheckpointRow,
   type AgentRunRow,
+  type AgentStepAttemptRow,
+  type AgentStepRow,
   type ApprovalDecisionRow,
   type ChangeProposalRow,
   type ControlPlaneStore,
@@ -89,6 +103,7 @@ import {
   type OrgOidcProviderRow,
   type OutboxEventRow,
   type PolicyVersionRow,
+  type TrajectoryRecordRow,
 } from "./store.js";
 import {
   encryptSecretEnvelope,
@@ -1745,6 +1760,11 @@ export class ControlPlaneService {
     return run;
   }
 
+  private redactAgentRun(run: AgentRunRow): Omit<AgentRunRow, "lease_token_hash"> {
+    const { lease_token_hash: _hidden, ...publicRun } = run;
+    return publicRun;
+  }
+
   async getAgentRunDetails(
     tenantId: string,
     runId: string,
@@ -1755,14 +1775,16 @@ export class ControlPlaneService {
     if (agentScope && (run.agent_id !== agentScope.agentId || run.environment_id !== agentScope.environmentId)) {
       throw new HandrailError("NOT_FOUND", "Agent run not found");
     }
-    const [steps, latestCheckpoint, trajectory] = await Promise.all([
+    const [steps, latestCheckpoint, trajectory, attempts] = await Promise.all([
       this.store.listAgentSteps(tenantId, runId),
       this.store.getLatestAgentCheckpoint(tenantId, runId),
       this.store.listTrajectoryRecords(tenantId, runId),
+      this.store.listAgentStepAttempts ? this.store.listAgentStepAttempts(tenantId, runId) : Promise.resolve([]),
     ]);
     return {
-      run,
+      run: this.redactAgentRun(run),
       steps,
+      attempts,
       latest_checkpoint: latestCheckpoint,
       trajectory,
     };
@@ -1772,12 +1794,12 @@ export class ControlPlaneService {
     tenantId: string,
     limit = 50,
     agentScope?: { agentId: string; environmentId: string }
-  ): Promise<AgentRunRow[]> {
+  ): Promise<Array<Omit<AgentRunRow, "lease_token_hash">>> {
     const rows = await this.store.listAgentRuns(tenantId, limit);
-    if (!agentScope) return rows;
-    return rows.filter(
-      (r) => r.agent_id === agentScope.agentId && r.environment_id === agentScope.environmentId
-    );
+    const filtered = !agentScope
+      ? rows
+      : rows.filter((r) => r.agent_id === agentScope.agentId && r.environment_id === agentScope.environmentId);
+    return filtered.map((r) => this.redactAgentRun(r));
   }
 
   async transitionAgentRun(
@@ -1842,6 +1864,12 @@ export class ControlPlaneService {
       });
       throw new HandrailError("PROPOSAL_EXPIRED", "Agent run has expired");
     }
+    if (run.recovery_state === "operator_required" || run.recovery_state === "incompatible_checkpoint") {
+      throw new HandrailError(
+        "STATE_CONFLICT",
+        `Agent run requires operator recovery resolution (${run.recovery_state}) before resuming`
+      );
+    }
     return this.transitionAgentRun(tenantId, runId, "RESUME", "running");
   }
 
@@ -1866,6 +1894,372 @@ export class ControlPlaneService {
       cancelRequested: true,
       lastError: reason ?? "Cancellation requested",
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // WP-R3: Durable Agent-Run Lease, Step Attempts & Checkpoint Recovery
+  // ---------------------------------------------------------------------------
+
+  private async assertAgentRunAccessible(agent: AuthenticatedAgent, runId: string): Promise<AgentRunRow> {
+    await this.assertOrganizationActiveForOperations(agent.tenantId, "operate agent runs");
+    const run = await this.store.getAgentRun(agent.tenantId, runId);
+    if (!run || run.agent_id !== agent.id || run.environment_id !== agent.environmentId) {
+      throw new HandrailError("NOT_FOUND", "Agent run not found");
+    }
+    const env = await this.store.getEnvironmentById(agent.tenantId, run.environment_id);
+    if (env?.kill_switch_state) {
+      throw new HandrailError("KILL_SWITCH_ACTIVE", "Environment kill switch is active");
+    }
+    return run;
+  }
+
+  async claimAgentRunLease(agent: AuthenticatedAgent, runId: string, rawBody: unknown) {
+    const parsed = ClaimAgentRunLeaseRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid agent-run lease claim request", parsed.error.issues);
+    }
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.claimAgentRunLeaseAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run lease storage is unavailable");
+    }
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const leaseExpiresAtIso = new Date(now.getTime() + parsed.data.lease_ttl_ms).toISOString();
+    const rawLeaseToken = `hr_rl_${randomBytes(24).toString("hex")}`;
+    const leaseTokenHash = hashAgentLeaseToken(rawLeaseToken);
+
+    const res = await this.store.claimAgentRunLeaseAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      workerId: parsed.data.worker_id,
+      leaseTokenHash,
+      leaseExpiresAtIso,
+      runtimeVersion: parsed.data.runtime_version,
+      supportedSchemaVersions: parsed.data.supported_checkpoint_schema_versions,
+      nowIso,
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return {
+      run: this.redactAgentRun(res.run),
+      lease_token: rawLeaseToken,
+      lease_epoch: res.leaseEpoch,
+      lease_expires_at: leaseExpiresAtIso,
+      recovered: res.recovered,
+      checkpoint: res.checkpoint,
+    };
+  }
+
+  async heartbeatAgentRunLease(agent: AuthenticatedAgent, runId: string, rawBody: unknown) {
+    const parsed = HeartbeatAgentRunLeaseRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid agent-run heartbeat request", parsed.error.issues);
+    }
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.heartbeatAgentRunLeaseAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run lease storage is unavailable");
+    }
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const leaseExpiresAtIso = new Date(now.getTime() + parsed.data.lease_ttl_ms).toISOString();
+    const res = await this.store.heartbeatAgentRunLeaseAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      workerId: parsed.data.worker_id,
+      leaseEpoch: parsed.data.lease_epoch,
+      leaseTokenHash: hashAgentLeaseToken(parsed.data.lease_token),
+      leaseExpiresAtIso,
+      nowIso,
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return {
+      run: this.redactAgentRun(res.run),
+      lease_epoch: res.run.lease_epoch ?? parsed.data.lease_epoch,
+      lease_expires_at: leaseExpiresAtIso,
+    };
+  }
+
+  async releaseAgentRunLease(agent: AuthenticatedAgent, runId: string, rawBody: unknown) {
+    const parsed = ReleaseAgentRunLeaseRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid agent-run lease release request", parsed.error.issues);
+    }
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.releaseAgentRunLeaseAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run lease storage is unavailable");
+    }
+    const res = await this.store.releaseAgentRunLeaseAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      workerId: parsed.data.worker_id,
+      leaseEpoch: parsed.data.lease_epoch,
+      leaseTokenHash: hashAgentLeaseToken(parsed.data.lease_token),
+      nextStatus: parsed.data.next_status,
+      reason: parsed.data.reason,
+      nowIso: this.now().toISOString(),
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return { run: this.redactAgentRun(res.run) };
+  }
+
+  async startAgentStepAttempt(agent: AuthenticatedAgent, runId: string, rawBody: unknown) {
+    const parsed = StartAgentStepAttemptRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid step attempt payload", parsed.error.issues);
+    }
+    assertNoSecretsInCheckpointPayload(parsed.data.input_redacted, "$.input_redacted");
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.startAgentStepAttemptAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run step attempt storage is unavailable");
+    }
+
+    const d = parsed.data;
+    const nowIso = this.now().toISOString();
+    const inputDigest = hashAgentCheckpointSnapshot(d.input_redacted);
+    const idempotencyKey =
+      d.idempotency_key ??
+      deriveAgentStepIdempotencyKey({
+        tenantId: agent.tenantId,
+        runId,
+        stepIndex: d.step_index,
+        logicalActionName: d.logical_action_name,
+        inputDigest,
+      });
+
+    const initialStatus: AgentStepAttemptRow["status"] =
+      d.kind === "model" ? "provider_call_started" : "started";
+    const res = await this.store.startAgentStepAttemptAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      workerId: d.worker_id,
+      leaseEpoch: d.lease_epoch,
+      leaseTokenHash: hashAgentLeaseToken(d.lease_token),
+      attempt: {
+        id: randomUUID(),
+        tenant_id: agent.tenantId,
+        run_id: runId,
+        step_index: d.step_index,
+        idempotency_key: idempotencyKey,
+        lease_epoch: d.lease_epoch,
+        kind: d.kind,
+        side_effect_capable: d.side_effect_capable || d.kind === "proposal",
+        input_digest: inputDigest,
+        input_redacted: d.input_redacted,
+        status: initialStatus,
+        provider: d.provider ?? null,
+        model: d.model ?? null,
+        provider_request_key: d.provider_request_key ?? null,
+        budget_reservation_id: d.budget_reservation_id ?? null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_micros: 0,
+        external_proposal_id: null,
+        external_operation_ref: null,
+        recovery_disposition: null,
+        error_code: null,
+        error_message: null,
+        started_at: nowIso,
+        finished_at: null,
+      },
+      nowIso,
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return { attempt: res.attempt, idempotent: res.idempotent };
+  }
+
+  async recordAgentStepAttemptOutcome(
+    agent: AuthenticatedAgent,
+    runId: string,
+    attemptId: string,
+    rawBody: unknown
+  ) {
+    const parsed = RecordAgentStepAttemptOutcomeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid step attempt outcome payload", parsed.error.issues);
+    }
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.updateAgentStepAttemptAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run step attempt storage is unavailable");
+    }
+    const d = parsed.data;
+    const res = await this.store.updateAgentStepAttemptAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      attemptId,
+      workerId: d.worker_id,
+      leaseEpoch: d.lease_epoch,
+      leaseTokenHash: hashAgentLeaseToken(d.lease_token),
+      status: d.status,
+      inputTokens: d.input_tokens,
+      outputTokens: d.output_tokens,
+      costMicros: d.cost_micros,
+      externalProposalId: d.external_proposal_id,
+      externalOperationRef: d.external_operation_ref,
+      recoveryDisposition: d.recovery_disposition ?? null,
+      errorCode: d.error_code,
+      errorMessage: d.error_message,
+      nowIso: this.now().toISOString(),
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return { attempt: res.attempt };
+  }
+
+  async commitAgentStepCheckpoint(agent: AuthenticatedAgent, runId: string, rawBody: unknown) {
+    const parsed = CommitAgentStepCheckpointRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid checkpoint commit payload", parsed.error.issues);
+    }
+    const d = parsed.data;
+    assertNoSecretsInCheckpointPayload(d.input_redacted, "$.input_redacted");
+    assertNoSecretsInCheckpointPayload(d.output_redacted, "$.output_redacted");
+    assertNoSecretsInCheckpointPayload(d.state_redacted, "$.state_redacted");
+
+    await this.assertAgentRunAccessible(agent, runId);
+    if (!this.store.commitAgentStepCheckpointAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run checkpoint storage is unavailable");
+    }
+
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const leaseExpiresAtIso = new Date(now.getTime() + d.lease_ttl_ms).toISOString();
+    const stepId = d.step_id ?? randomUUID();
+
+    // Canonical state snapshot + versioned resume envelope digest (WP-R3 §C4)
+    const snapshotPayload: Record<string, unknown> = {
+      schema_version: d.checkpoint_schema_version,
+      runtime_version: d.runtime_version,
+      current_node_id: d.current_node_id,
+      next_node_id: d.next_node_id,
+      waiting_proposal_ids: d.waiting_proposal_ids,
+      policy_versions: d.policy_versions,
+      state: d.state_redacted,
+    };
+    const stateDigest = hashAgentCheckpointSnapshot(snapshotPayload);
+    const envelopeDigest = hashAgentCheckpointSnapshot({
+      protocol: "handrail.agent-checkpoint-envelope.v1",
+      tenant_id: agent.tenantId,
+      run_id: runId,
+      agent_id: agent.id,
+      environment_id: agent.environmentId,
+      step_index: d.step_index,
+      prev_checkpoint_digest: d.expected_prev_checkpoint_digest,
+      state_digest: stateDigest,
+      recorded_at: nowIso,
+    });
+
+    const stepRow: AgentStepRow = {
+      id: stepId,
+      tenant_id: agent.tenantId,
+      run_id: runId,
+      step_index: d.step_index,
+      kind: d.kind,
+      status: d.step_status,
+      input_redacted: d.input_redacted,
+      output_redacted: d.output_redacted,
+      proposal_id: d.proposal_id ?? null,
+      error_code: d.error_code ?? null,
+      duration_ms: d.duration_ms,
+      created_at: nowIso,
+    };
+
+    const checkpointRow: AgentCheckpointRow = {
+      id: randomUUID(),
+      tenant_id: agent.tenantId,
+      run_id: runId,
+      step_index: d.step_index,
+      state_digest: stateDigest,
+      snapshot_redacted: snapshotPayload,
+      checkpoint_schema_version: d.checkpoint_schema_version,
+      runtime_version: d.runtime_version,
+      prev_checkpoint_digest: d.expected_prev_checkpoint_digest,
+      envelope_digest: envelopeDigest,
+      current_node_id: d.current_node_id,
+      next_node_id: d.next_node_id,
+      created_at: nowIso,
+    };
+
+    const trajectoryPayload: Record<string, unknown> = {
+      step_id: stepId,
+      kind: d.kind,
+      status: d.step_status,
+      current_node_id: d.current_node_id,
+      next_node_id: d.next_node_id,
+      proposal_id: d.proposal_id ?? null,
+      state_digest: stateDigest,
+      usage_delta: d.usage_delta,
+    };
+    const trajectoryRow: TrajectoryRecordRow = {
+      id: randomUUID(),
+      tenant_id: agent.tenantId,
+      run_id: runId,
+      step_index: d.step_index,
+      record_type: d.trajectory_record_type,
+      payload_redacted: trajectoryPayload,
+      digest: hashAgentCheckpointSnapshot(trajectoryPayload),
+      created_at: nowIso,
+    };
+
+    const res = await this.store.commitAgentStepCheckpointAtomic({
+      tenantId: agent.tenantId,
+      runId,
+      workerId: d.worker_id,
+      leaseEpoch: d.lease_epoch,
+      leaseTokenHash: hashAgentLeaseToken(d.lease_token),
+      expectedPrevCheckpointDigest: d.expected_prev_checkpoint_digest,
+      step: stepRow,
+      attemptId: d.attempt_id ?? null,
+      checkpoint: checkpointRow,
+      trajectory: trajectoryRow,
+      usageDelta: d.usage_delta,
+      nextStatus: d.next_status,
+      leaseExpiresAtIso,
+      nowIso,
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return {
+      idempotent: res.idempotent,
+      run: this.redactAgentRun(res.run),
+      step: res.step,
+      checkpoint: res.checkpoint,
+    };
+  }
+
+  async resolveAgentRunRecovery(human: AuthenticatedHuman, runId: string, rawBody: unknown) {
+    this.assertHumanPermissionForAction(human, "agent_runs.manage", "resolve agent-run recovery state", {
+      requireFreshMfa: true,
+    });
+    const parsed = ResolveAgentRunRecoveryRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Invalid recovery resolution payload", parsed.error.issues);
+    }
+    if (!this.store.resolveAgentRunRecoveryAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Agent-run recovery storage is unavailable");
+    }
+    const res = await this.store.resolveAgentRunRecoveryAtomic({
+      tenantId: human.tenantId,
+      runId,
+      actorId: human.id,
+      actorRole: human.role,
+      resolution: parsed.data.resolution,
+      reason: parsed.data.reason,
+      clearAttemptIds: parsed.data.clear_attempt_ids,
+      nowIso: this.now().toISOString(),
+    });
+    if (!res.ok) {
+      throw new HandrailError(res.errorCode, res.errorMessage);
+    }
+    return { run: this.redactAgentRun(res.run) };
   }
 
   // ---------------------------------------------------------------------------

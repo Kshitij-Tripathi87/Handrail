@@ -47,7 +47,13 @@ export interface WorkerNotificationReport {
 
 export interface WorkerTickReport {
   sweeper: { acquired: boolean; expiredProposals: number; reconciliationQueued: number };
-  runCoordinator: { acquired: boolean; expiredRuns: number };
+  runCoordinator: {
+    acquired: boolean;
+    expiredRuns: number;
+    recoverableRuns: number;
+    cancelledRecoveredRuns: number;
+    operatorRequiredRuns: number;
+  };
   budgetReconciler: { acquired: boolean; expiredReservations: number };
   evidenceVerifier: { acquired: boolean; verifiedAggregates: number; brokenAggregates: string[] };
   alertEvaluator: WorkerAlertEvalReport;
@@ -191,21 +197,60 @@ export class WorkersRuntime {
     }
   }
 
-  async runCoordinatorOnce(): Promise<{ acquired: boolean; expiredRuns: number }> {
+  async runCoordinatorOnce(): Promise<{
+    acquired: boolean;
+    expiredRuns: number;
+    recoverableRuns: number;
+    cancelledRecoveredRuns: number;
+    operatorRequiredRuns: number;
+  }> {
     try {
       const lockRes = await this.store.tryRunWithLeaderLock("handrail:worker:run_coordinator", async () => {
         const tenants = await this.store.listActiveTenantIds();
         const nowIso = this.now().toISOString();
         let expiredRuns = 0;
+        let recoverableRuns = 0;
+        let cancelledRecoveredRuns = 0;
+        let operatorRequiredRuns = 0;
         for (const tenantId of tenants) {
-          const ids = await this.store.expireStaleAgentRuns(tenantId, nowIso);
-          expiredRuns += ids.length;
+          if (this.store.sweepRecoverableAgentRuns) {
+            const swept = await this.store.sweepRecoverableAgentRuns(tenantId, nowIso);
+            expiredRuns += swept.expiredIds.length;
+            recoverableRuns += swept.recoverableIds.length;
+            cancelledRecoveredRuns += swept.cancelledRecoveredIds.length;
+            operatorRequiredRuns += swept.operatorRequiredIds.length;
+            if (swept.expiredIds.length > 0) {
+              this.telemetry?.incLabeled("handrail_agent_run_recovery_total", { result: "expired" }, swept.expiredIds.length);
+            }
+            if (swept.recoverableIds.length > 0) {
+              this.telemetry?.incLabeled("handrail_agent_run_recovery_total", { result: "recoverable" }, swept.recoverableIds.length);
+            }
+            if (swept.cancelledRecoveredIds.length > 0) {
+              this.telemetry?.incLabeled("handrail_agent_run_recovery_total", { result: "cancel_recovered" }, swept.cancelledRecoveredIds.length);
+            }
+            if (swept.operatorRequiredIds.length > 0) {
+              this.telemetry?.incLabeled("handrail_agent_run_recovery_total", { result: "operator_required" }, swept.operatorRequiredIds.length);
+            }
+          } else {
+            const ids = await this.store.expireStaleAgentRuns(tenantId, nowIso);
+            expiredRuns += ids.length;
+          }
         }
-        return expiredRuns;
+        return { expiredRuns, recoverableRuns, cancelledRecoveredRuns, operatorRequiredRuns };
       });
-      const out = { acquired: lockRes.acquired, expiredRuns: lockRes.result ?? 0 };
+      const out = {
+        acquired: lockRes.acquired,
+        expiredRuns: lockRes.result?.expiredRuns ?? 0,
+        recoverableRuns: lockRes.result?.recoverableRuns ?? 0,
+        cancelledRecoveredRuns: lockRes.result?.cancelledRecoveredRuns ?? 0,
+        operatorRequiredRuns: lockRes.result?.operatorRequiredRuns ?? 0,
+      };
       if (out.acquired) {
-        await this.recordHeartbeatSafe("run_coordinator", "ok", null);
+        await this.recordHeartbeatSafe(
+          "run_coordinator",
+          out.operatorRequiredRuns > 0 ? "degraded" : "ok",
+          out.operatorRequiredRuns > 0 ? `${out.operatorRequiredRuns} agent run(s) require operator recovery` : null
+        );
       }
       return out;
     } catch (err) {
@@ -545,7 +590,13 @@ export class WorkersRuntime {
           this.onError?.(err);
           return {
             sweeper: { acquired: false, expiredProposals: 0, reconciliationQueued: 0 },
-            runCoordinator: { acquired: false, expiredRuns: 0 },
+            runCoordinator: {
+              acquired: false,
+              expiredRuns: 0,
+              recoverableRuns: 0,
+              cancelledRecoveredRuns: 0,
+              operatorRequiredRuns: 0,
+            },
             budgetReconciler: { acquired: false, expiredReservations: 0 },
             evidenceVerifier: { acquired: false, verifiedAggregates: 0, brokenAggregates: [] },
             alertEvaluator: {
