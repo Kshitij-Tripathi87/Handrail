@@ -65,6 +65,7 @@ import {
 } from "@handrail/contracts";
 import { buildServerEvidenceBundleV2, deriveConsoleEvidenceFiveTruths } from "./evidence-bundle.js";
 import { computeConsoleActivity, computeConsoleAttention, computeConsoleOverview } from "./console-overview.js";
+import { computeConsoleRecoverySummary, computeProposalRecoveryDetail } from "./console-recovery.js";
 import {
   assertNonSecretIntegrationField,
   evaluateIntegrationHealth,
@@ -4997,6 +4998,27 @@ export class ControlPlaneService {
       tenantId: human.tenantId,
       nowMs: this.now().getTime(),
       ...query,
+    });
+  }
+
+  async getConsoleRecoverySummary(
+    human: AuthenticatedHuman,
+    query: { environmentId?: string; g7CustomerWritesEnabled?: boolean }
+  ) {
+    return computeConsoleRecoverySummary({
+      store: this.store,
+      tenantId: human.tenantId,
+      nowMs: this.now().getTime(),
+      ...query,
+    });
+  }
+
+  async getProposalRecoveryDetail(human: AuthenticatedHuman, proposalId: string) {
+    return computeProposalRecoveryDetail({
+      store: this.store,
+      tenantId: human.tenantId,
+      proposalId,
+      nowMs: this.now().getTime(),
     });
   }
 

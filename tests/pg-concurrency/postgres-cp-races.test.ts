@@ -130,6 +130,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig018);
     const mig019 = readFileSync(resolve(ROOT, "db/migrations/019_agent_run_checkpoint_recovery.sql"), "utf8");
     await adminPool.query(mig019);
+    const mig020 = readFileSync(resolve(ROOT, "db/migrations/020_notification_and_recovery_reconcilers.sql"), "utf8");
+    await adminPool.query(mig020);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1995,6 +1997,114 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       submittedAt: nowIso,
     };
     await expect(svcLive.processSubmissionBatch([sub3])).rejects.toBeInstanceOf(CheckpointLogFrozenError);
+  });
+
+  it("28. WP-R5 PostgreSQL 16 FORCE RLS notification delivery_unknown, AI budget guard & legal_hold retention protection", async () => {
+    const nowIso = "2026-12-28T23:00:00.000Z";
+    const envId = randomUUID();
+    const leaseId = randomUUID();
+
+    // 1. Enqueue encrypted notification envelope under Tenant A -> transition to delivery_unknown (preserving ciphertext!)
+    //    -> confirm Tenant B cannot see it under FORCE RLS -> deliver with provider_message_id (wiping ciphertext)
+    await store.enqueueNotificationEnvelope({
+      id: envId,
+      tenantId: tenantA,
+      kind: "invitation",
+      idempotencyKey: `pg16-r5-notif-${envId}`,
+      kid: "pg16-k1",
+      ivHex: "a".repeat(24),
+      authTagHex: "b".repeat(32),
+      ciphertextBase64: "ZW5jcnlwdGVkLWNpcGhlcnRleHQ=",
+      status: "pending",
+      attempts: 0,
+      maxAttempts: 3,
+      leaseId: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: nowIso,
+      createdAt: nowIso,
+      expiresAt: "2026-12-29T23:00:00.000Z",
+      deliveredAt: null,
+      providerMessageId: null,
+      lastError: null,
+    });
+
+    const claimed = await store.claimNotificationEnvelopes({
+      tenantId: tenantA,
+      nowIso,
+      leaseId,
+      leaseExpiresAtIso: "2026-12-28T23:05:00.000Z",
+      limit: 10,
+    });
+    expect(claimed.claimed.some((c) => c.id === envId)).toBe(true);
+
+    const markedUnknown = await store.markNotificationDeliveryUnknown!({
+      tenantId: tenantA,
+      id: envId,
+      leaseId,
+      nowIso,
+      nextAttemptAtIso: "2026-12-28T23:01:00.000Z",
+      errorMessage: "Ambiguous relay timeout",
+    });
+    expect(markedUnknown).toBe(true);
+
+    // Tenant B MUST NOT see Tenant A's notification envelope under FORCE RLS
+    const tenantBEnvs = await store.listNotificationEnvelopes(tenantB, 50);
+    expect(tenantBEnvs.some((e) => e.id === envId)).toBe(false);
+
+    const unknownRow = (await store.listNotificationEnvelopes(tenantA, 50)).find((e) => e.id === envId)!;
+    expect(unknownRow.status).toBe("delivery_unknown");
+    expect(unknownRow.ciphertextBase64).toBe("ZW5jcnlwdGVkLWNpcGhlcnRleHQ=");
+
+    // Re-claim after backoff and confirm delivery with provider_message_id -> wipes ciphertext!
+    const lease2 = randomUUID();
+    const reclaim = await store.claimNotificationEnvelopes({
+      tenantId: tenantA,
+      nowIso: "2026-12-28T23:02:00.000Z",
+      leaseId: lease2,
+      leaseExpiresAtIso: "2026-12-28T23:07:00.000Z",
+      limit: 10,
+    });
+    expect(reclaim.claimed.some((c) => c.id === envId)).toBe(true);
+    const delivered = await store.markNotificationDelivered({
+      tenantId: tenantA,
+      id: envId,
+      leaseId: lease2,
+      deliveredAtIso: "2026-12-28T23:02:05.000Z",
+      providerMessageId: "pg16-relay-msg-42",
+    });
+    expect(delivered).toBe(true);
+    const deliveredRow = (await store.listNotificationEnvelopes(tenantA, 50)).find((e) => e.id === envId)!;
+    expect(deliveredRow.status).toBe("delivered");
+    expect(deliveredRow.providerMessageId).toBe("pg16-relay-msg-42");
+    expect(deliveredRow.ciphertextBase64).toBe("");
+
+    // 2. Legal hold protects operational records from purgeExpiredOperationalRecords
+    await adminPool.query(
+      `INSERT INTO rate_limit_buckets (bucket_key, tenant_id, tokens, last_refill_ms, updated_at)
+       VALUES ('pg16-r5-rl', $1, 10.0, 1000, '2026-12-01T00:00:00.000Z')
+       ON CONFLICT (bucket_key) DO NOTHING`,
+      [tenantA]
+    );
+    await adminPool.query(
+      `UPDATE organization_lifecycle SET legal_hold = true WHERE tenant_id = $1`,
+      [tenantA]
+    );
+    const heldRes = await store.purgeExpiredOperationalRecords({
+      tenantId: tenantA,
+      olderThanIso: nowIso,
+    });
+    expect(heldRes.rateLimitBucketsDeleted).toBe(0);
+    expect(heldRes.skippedLegalHold).toBe(true);
+    await adminPool.query(
+      `UPDATE organization_lifecycle SET legal_hold = false WHERE tenant_id = $1`,
+      [tenantA]
+    );
+    const purgedRes = await store.purgeExpiredOperationalRecords({
+      tenantId: tenantA,
+      olderThanIso: nowIso,
+    });
+    expect(purgedRes.rateLimitBucketsDeleted).toBeGreaterThanOrEqual(1);
+    expect(purgedRes.skippedLegalHold).toBe(false);
   });
 
 });

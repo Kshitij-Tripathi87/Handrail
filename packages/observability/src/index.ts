@@ -42,6 +42,8 @@ export const HANDRAIL_CORE_METRICS = [
   "handrail_alert_eval_runs_total",
   "handrail_alert_eval_failures_total",
   "handrail_notifications_drained_total",
+  "handrail_notifications_delivery_unknown_total",
+  "handrail_billing_reconciliations_total",
   "handrail_worker_tick_errors_total",
   "handrail_agent_run_recovery_total",
 ] as const;

@@ -70,7 +70,7 @@ export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
   {
     id: "alerts",
     to: "/alerts",
-    aliases: ["/incidents"],
+    aliases: ["/incidents", "/recovery"],
     label: "Alerts & Incidents",
     section: "Operations",
     icon: Bell,
@@ -78,6 +78,7 @@ export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
     subTabs: [
       { to: "/alerts", label: "Alerts" },
       { to: "/incidents", label: "Incidents" },
+      { to: "/recovery", label: "Recovery" },
     ],
   },
   // Infrastructure (2)

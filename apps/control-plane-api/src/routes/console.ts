@@ -41,6 +41,17 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: ControlPlaneRou
     return opts.service.getConsoleAttention(human, { environmentId });
   });
 
+  app.get("/v1/console/recovery", async (req, reply) => {
+    const human = await requireHuman(req);
+    const q = req.query as { environment_id?: string };
+    const environmentId = parseOptionalEnvId(q.environment_id);
+    reply.header("cache-control", "private, no-store");
+    return opts.service.getConsoleRecoverySummary(human, {
+      environmentId,
+      g7CustomerWritesEnabled: Boolean(opts.oidc?.allowProductionApprovals),
+    });
+  });
+
   app.get("/v1/activity", async (req, reply) => {
     const human = await requireHuman(req);
     const q = req.query as {

@@ -2690,13 +2690,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async purgeExpiredOperationalRecords(params: {
     tenantId: string;
     olderThanIso: string;
-  }): Promise<{ rateLimitBucketsDeleted: number }> {
+  }): Promise<{ rateLimitBucketsDeleted: number; skippedLegalHold?: boolean }> {
     return this.runInTenantTx(params.tenantId, async (client) => {
+      const holdRes = await client
+        .query<{ legal_hold: boolean }>(
+          `SELECT legal_hold FROM organization_lifecycle WHERE tenant_id = $1`,
+          [params.tenantId]
+        )
+        .catch(() => ({ rows: [] as Array<{ legal_hold: boolean }> }));
+      if (holdRes.rows[0]?.legal_hold) {
+        return { rateLimitBucketsDeleted: 0, skippedLegalHold: true };
+      }
       const res = await client.query(
         `DELETE FROM rate_limit_buckets WHERE tenant_id = $1 AND updated_at < $2`,
         [params.tenantId, params.olderThanIso]
       );
-      return { rateLimitBucketsDeleted: res.rowCount ?? 0 };
+      return { rateLimitBucketsDeleted: res.rowCount ?? 0, skippedLegalHold: false };
     });
   }
 
@@ -3185,6 +3194,26 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async expireStaleAiBudgetReservations(tenantId: string, olderThanIso: string, nowIso: string): Promise<number> {
     return this.runInTenantTx(tenantId, async (client) => {
+      const hasAttempts = await this.hasAgentRunRecoverySchema(client);
+      if (hasAttempts) {
+        // WP-R5 E3: never expire a budget reservation still linked to an active or ambiguous
+        // agent_step_attempts provider call!
+        const res = await client.query(
+          `UPDATE ai_budget_usage u
+           SET status = 'expired', settled_at = $1
+           WHERE u.tenant_id = $2
+             AND u.status = 'reserved'
+             AND u.created_at <= $3
+             AND NOT EXISTS (
+               SELECT 1 FROM agent_step_attempts a
+               WHERE a.tenant_id = u.tenant_id
+                 AND a.budget_reservation_id = u.id
+                 AND a.status IN ('started', 'provider_call_started', 'provider_call_unknown')
+             )`,
+          [nowIso, tenantId, olderThanIso]
+        );
+        return res.rowCount ?? 0;
+      }
       const res = await client.query(
         `UPDATE ai_budget_usage SET status = 'expired', settled_at = $1
          WHERE tenant_id = $2 AND status = 'reserved' AND created_at <= $3`,
@@ -4818,6 +4847,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       createdAt: toPgIso(r.created_at),
       expiresAt: toPgIso(r.expires_at),
       deliveredAt: r.delivered_at ? toPgIso(r.delivered_at) : null,
+      providerMessageId: r.provider_message_id ? String(r.provider_message_id) : null,
       lastError: r.last_error ? String(r.last_error) : null,
     };
   }
@@ -4881,7 +4911,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         `UPDATE notification_envelopes
          SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
          WHERE tenant_id = $1
-           AND (status = 'pending' OR (status = 'sending' AND lease_expires_at <= $2))
+           AND (status IN ('pending', 'delivery_unknown') OR (status = 'sending' AND lease_expires_at <= $2))
            AND expires_at <= $2`,
         [params.tenantId, params.nowIso]
       );
@@ -4902,7 +4932,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              AND expires_at > $2
              AND attempts < max_attempts
              AND (
-               (status = 'pending' AND next_attempt_at <= $2)
+               (status IN ('pending', 'delivery_unknown') AND next_attempt_at <= $2)
                OR (status = 'sending' AND lease_expires_at <= $2)
              )
            ORDER BY created_at ASC, id ASC
@@ -4932,13 +4962,50 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     id: string;
     leaseId: string;
     deliveredAtIso: string;
+    providerMessageId?: string | null;
+  }): Promise<boolean> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const hasV2 = await client
+        .query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'notification_envelopes' AND column_name = 'provider_message_id'`
+        )
+        .then((r) => Number(r.rows[0]?.cnt ?? 0) > 0)
+        .catch(() => false);
+      const res = hasV2
+        ? await client.query(
+            `UPDATE notification_envelopes
+             SET status = 'delivered', delivered_at = $4,
+                 provider_message_id = COALESCE($5, provider_message_id),
+                 ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+             WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'`,
+            [params.tenantId, params.id, params.leaseId, params.deliveredAtIso, params.providerMessageId ?? null]
+          )
+        : await client.query(
+            `UPDATE notification_envelopes
+             SET status = 'delivered', delivered_at = $4, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+             WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'`,
+            [params.tenantId, params.id, params.leaseId, params.deliveredAtIso]
+          );
+      return (res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async markNotificationDeliveryUnknown(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
   }): Promise<boolean> {
     return this.runInTenantTx(params.tenantId, async (client) => {
       const res = await client.query(
         `UPDATE notification_envelopes
-         SET status = 'delivered', delivered_at = $4, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         SET status = 'delivery_unknown', lease_id = NULL, lease_expires_at = NULL,
+             next_attempt_at = $4, last_error = $5
          WHERE tenant_id = $1 AND id = $2 AND lease_id = $3 AND status = 'sending'`,
-        [params.tenantId, params.id, params.leaseId, params.deliveredAtIso]
+        [params.tenantId, params.id, params.leaseId, params.nextAttemptAtIso, params.errorMessage]
       );
       return (res.rowCount ?? 0) === 1;
     });
@@ -5042,6 +5109,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       last_provider_event_at: r.last_provider_event_at ? toPgIso(r.last_provider_event_at) : null,
       last_reconciled_at: r.last_reconciled_at ? toPgIso(r.last_reconciled_at) : null,
       reconciliation_status: (String(r.reconciliation_status ?? "ok") as DurableTenantSubscriptionRow["reconciliation_status"]),
+      reconcile_next_attempt_at: r.reconcile_next_attempt_at ? toPgIso(r.reconcile_next_attempt_at) : null,
+      reconcile_failures: Number(r.reconcile_failures ?? 0),
       read_only_enforced: Boolean(r.read_only_enforced),
       target_writes_authorized: false,
       updated_at: toPgIso(r.updated_at),
@@ -5652,31 +5721,66 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       const effectiveState = current.disputed || current.state === "cancelled" ? current.state : params.providerState;
       const readOnly = effectiveState === "suspended" || effectiveState === "cancelled";
 
-      const res = await client.query(
-        `UPDATE tenant_subscriptions
-         SET state = $1, plan_code = $2, plan_version = $3, max_active_seats = $4,
-             monthly_proposal_quota = $5, read_only_enforced = $6,
-             current_period_start = COALESCE($7, current_period_start),
-             current_period_end = COALESCE($8, current_period_end),
-             cancel_at_period_end = COALESCE($9, cancel_at_period_end),
-             last_reconciled_at = $10, reconciliation_status = $11, updated_at = $10
-         WHERE tenant_id = $12
-         RETURNING *`,
-        [
-          effectiveState,
-          targetPlan.plan_code,
-          targetPlan.plan_version,
-          targetPlan.max_active_seats,
-          targetPlan.monthly_proposal_quota,
-          readOnly,
-          params.currentPeriodStart ?? null,
-          params.currentPeriodEnd ?? null,
-          params.cancelAtPeriodEnd ?? null,
-          params.nowIso,
-          params.status,
-          params.tenantId,
-        ]
-      );
+      const hasBackoffCols = await client
+        .query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'tenant_subscriptions' AND column_name = 'reconcile_next_attempt_at'`
+        )
+        .then((r) => Number(r.rows[0]?.cnt ?? 0) > 0)
+        .catch(() => false);
+
+      const res = hasBackoffCols
+        ? await client.query(
+            `UPDATE tenant_subscriptions
+             SET state = $1, plan_code = $2, plan_version = $3, max_active_seats = $4,
+                 monthly_proposal_quota = $5, read_only_enforced = $6,
+                 current_period_start = COALESCE($7, current_period_start),
+                 current_period_end = COALESCE($8, current_period_end),
+                 cancel_at_period_end = COALESCE($9, cancel_at_period_end),
+                 last_reconciled_at = $10, reconciliation_status = $11,
+                 reconcile_next_attempt_at = NULL, reconcile_failures = 0, updated_at = $10
+             WHERE tenant_id = $12
+             RETURNING *`,
+            [
+              effectiveState,
+              targetPlan.plan_code,
+              targetPlan.plan_version,
+              targetPlan.max_active_seats,
+              targetPlan.monthly_proposal_quota,
+              readOnly,
+              params.currentPeriodStart ?? null,
+              params.currentPeriodEnd ?? null,
+              params.cancelAtPeriodEnd ?? null,
+              params.nowIso,
+              params.status,
+              params.tenantId,
+            ]
+          )
+        : await client.query(
+            `UPDATE tenant_subscriptions
+             SET state = $1, plan_code = $2, plan_version = $3, max_active_seats = $4,
+                 monthly_proposal_quota = $5, read_only_enforced = $6,
+                 current_period_start = COALESCE($7, current_period_start),
+                 current_period_end = COALESCE($8, current_period_end),
+                 cancel_at_period_end = COALESCE($9, cancel_at_period_end),
+                 last_reconciled_at = $10, reconciliation_status = $11, updated_at = $10
+             WHERE tenant_id = $12
+             RETURNING *`,
+            [
+              effectiveState,
+              targetPlan.plan_code,
+              targetPlan.plan_version,
+              targetPlan.max_active_seats,
+              targetPlan.monthly_proposal_quota,
+              readOnly,
+              params.currentPeriodStart ?? null,
+              params.currentPeriodEnd ?? null,
+              params.cancelAtPeriodEnd ?? null,
+              params.nowIso,
+              params.status,
+              params.tenantId,
+            ]
+          );
       await client.query(
         `INSERT INTO billing_audit_events (
            id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
@@ -5695,6 +5799,68 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             drifted: params.drifted,
             status: params.status,
             ...params.details,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+        ]
+      );
+      return this.mapSubscriptionRow(res.rows[0]);
+    });
+  }
+
+  async recordSubscriptionReconciliationFailure(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    errorMessage: string;
+    nextAttemptAtIso: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const defaultPlan = await this.getBillingPlanTx(client, "shadow_pilot_v1");
+      const current = await this.ensureTenantSubscriptionTx(client, params.tenantId, defaultPlan, params.nowIso);
+      const hasBackoffCols = await client
+        .query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'tenant_subscriptions' AND column_name = 'reconcile_next_attempt_at'`
+        )
+        .then((r) => Number(r.rows[0]?.cnt ?? 0) > 0)
+        .catch(() => false);
+      const res = hasBackoffCols
+        ? await client.query(
+            `UPDATE tenant_subscriptions
+             SET reconciliation_status = 'provider_error',
+                 reconcile_next_attempt_at = $1,
+                 reconcile_failures = reconcile_failures + 1,
+                 updated_at = $2
+             WHERE tenant_id = $3
+             RETURNING *`,
+            [params.nextAttemptAtIso, params.nowIso, params.tenantId]
+          )
+        : await client.query(
+            `UPDATE tenant_subscriptions
+             SET reconciliation_status = 'provider_error', updated_at = $1
+             WHERE tenant_id = $2
+             RETURNING *`,
+            [params.nowIso, params.tenantId]
+          );
+      await client.query(
+        `INSERT INTO billing_audit_events (
+           id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+           plan_code, plan_version, details_json, occurred_at, recorded_at
+         ) VALUES ($1,$2,'subscription.reconciliation_failed',$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$10)`,
+        [
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          current.state,
+          current.plan_code,
+          current.plan_version,
+          canonicalizeJson({
+            error: params.errorMessage.slice(0, 240),
+            next_attempt_at: params.nextAttemptAtIso,
             target_writes_authorized: false,
           }),
           params.nowIso,

@@ -163,6 +163,7 @@ async function main() {
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/015_auth_rate_limits.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/016_org_oidc_providers_and_agent_sod.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/017_agent_run_checkpoint_recovery.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/018_notification_and_recovery_reconcilers.sql"), "utf8"));
 
   const targetDb = openControlPlaneSqlite(targetDbPath);
   targetDb.exec(readFileSync(resolve(ROOT, "db/target/002_customers_sqlite.sql"), "utf8"));

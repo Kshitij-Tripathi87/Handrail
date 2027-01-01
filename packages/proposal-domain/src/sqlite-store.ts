@@ -345,6 +345,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasLocalDevCredentialsSchema: boolean;
   private readonly hasWorkerHeartbeatsSchema: boolean;
   private readonly hasAgentRunRecoverySchema: boolean;
+  private readonly hasNotificationRecoveryV2Schema: boolean;
+  private readonly hasBillingReconcileBackoffSchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -384,6 +386,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
     this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
     this.hasAgentRunRecoverySchema = hasTable("agent_step_attempts");
+    this.hasNotificationRecoveryV2Schema = hasColumn("notification_envelopes", "provider_message_id");
+    this.hasBillingReconcileBackoffSchema = hasColumn("tenant_subscriptions", "reconcile_next_attempt_at");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -2430,12 +2434,20 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   async purgeExpiredOperationalRecords(params: {
     tenantId: string;
     olderThanIso: string;
-  }): Promise<{ rateLimitBucketsDeleted: number }> {
+  }): Promise<{ rateLimitBucketsDeleted: number; skippedLegalHold?: boolean }> {
     if (!this.hasV2Schema) return { rateLimitBucketsDeleted: 0 };
+    if (this.hasIdentitySchema) {
+      const holdRow = this.db
+        .prepare(`SELECT legal_hold FROM organization_lifecycle WHERE tenant_id = ?`)
+        .get(params.tenantId) as { legal_hold?: number } | undefined;
+      if (Number(holdRow?.legal_hold ?? 0) === 1) {
+        return { rateLimitBucketsDeleted: 0, skippedLegalHold: true };
+      }
+    }
     const res = this.db
       .prepare(`DELETE FROM rate_limit_buckets WHERE tenant_id = ? AND updated_at < ?`)
       .run(params.tenantId, params.olderThanIso);
-    return { rateLimitBucketsDeleted: Number(res.changes) };
+    return { rateLimitBucketsDeleted: Number(res.changes), skippedLegalHold: false };
   }
 
   // ---------------------------------------------------------------------------
@@ -2902,6 +2914,26 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
 
   async expireStaleAiBudgetReservations(tenantId: string, olderThanIso: string, nowIso: string): Promise<number> {
     if (!this.hasV2Schema) return 0;
+    if (this.hasAgentRunRecoverySchema) {
+      // WP-R5 E3: never expire a budget reservation still linked to an active or ambiguous
+      // agent_step_attempts provider call!
+      const res = this.db
+        .prepare(
+          `UPDATE ai_budget_usage
+           SET status = 'expired', settled_at = ?
+           WHERE tenant_id = ?
+             AND status = 'reserved'
+             AND created_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM agent_step_attempts a
+               WHERE a.tenant_id = ai_budget_usage.tenant_id
+                 AND a.budget_reservation_id = ai_budget_usage.id
+                 AND a.status IN ('started', 'provider_call_started', 'provider_call_unknown')
+             )`
+        )
+        .run(nowIso, tenantId, olderThanIso);
+      return Number(res.changes);
+    }
     const res = this.db
       .prepare(
         `UPDATE ai_budget_usage SET status = 'expired', settled_at = ? WHERE tenant_id = ? AND status = 'reserved' AND created_at <= ?`
@@ -4794,6 +4826,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       createdAt: String(r.created_at),
       expiresAt: String(r.expires_at),
       deliveredAt: r.delivered_at ? String(r.delivered_at) : null,
+      providerMessageId: r.provider_message_id ? String(r.provider_message_id) : null,
       lastError: r.last_error ? String(r.last_error) : null,
     };
   }
@@ -4857,7 +4890,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
           `UPDATE notification_envelopes
            SET status = 'expired', ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
            WHERE tenant_id = ?
-             AND (status = 'pending' OR (status = 'sending' AND lease_expires_at <= ?))
+             AND (status IN ('pending', 'delivery_unknown') OR (status = 'sending' AND lease_expires_at <= ?))
              AND expires_at <= ?`
         )
         .run(params.tenantId, params.nowIso, params.nowIso);
@@ -4881,7 +4914,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
              AND expires_at > ?
              AND attempts < max_attempts
              AND (
-               (status = 'pending' AND next_attempt_at <= ?)
+               (status IN ('pending', 'delivery_unknown') AND next_attempt_at <= ?)
                OR (status = 'sending' AND lease_expires_at <= ?)
              )
            ORDER BY created_at ASC, id ASC
@@ -4916,15 +4949,46 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     id: string;
     leaseId: string;
     deliveredAtIso: string;
+    providerMessageId?: string | null;
   }): Promise<boolean> {
     this.assertNotificationsSchema();
+    const res = this.hasNotificationRecoveryV2Schema
+      ? this.db
+          .prepare(
+            `UPDATE notification_envelopes
+             SET status = 'delivered', delivered_at = ?, provider_message_id = COALESCE(?, provider_message_id),
+                 ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+             WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+          )
+          .run(params.deliveredAtIso, params.providerMessageId ?? null, params.tenantId, params.id, params.leaseId)
+      : this.db
+          .prepare(
+            `UPDATE notification_envelopes
+             SET status = 'delivered', delivered_at = ?, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+             WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
+          )
+          .run(params.deliveredAtIso, params.tenantId, params.id, params.leaseId);
+    return Number(res.changes) === 1;
+  }
+
+  async markNotificationDeliveryUnknown(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
+  }): Promise<boolean> {
+    this.assertNotificationsSchema();
+    if (!this.hasNotificationRecoveryV2Schema) return false;
     const res = this.db
       .prepare(
         `UPDATE notification_envelopes
-         SET status = 'delivered', delivered_at = ?, ciphertext_base64 = '', lease_id = NULL, lease_expires_at = NULL
+         SET status = 'delivery_unknown', lease_id = NULL, lease_expires_at = NULL,
+             next_attempt_at = ?, last_error = ?
          WHERE tenant_id = ? AND id = ? AND lease_id = ? AND status = 'sending'`
       )
-      .run(params.deliveredAtIso, params.tenantId, params.id, params.leaseId);
+      .run(params.nextAttemptAtIso, params.errorMessage, params.tenantId, params.id, params.leaseId);
     return Number(res.changes) === 1;
   }
 
@@ -5046,6 +5110,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       last_provider_event_at: r.last_provider_event_at ? String(r.last_provider_event_at) : null,
       last_reconciled_at: r.last_reconciled_at ? String(r.last_reconciled_at) : null,
       reconciliation_status: (String(r.reconciliation_status ?? "ok") as DurableTenantSubscriptionRow["reconciliation_status"]),
+      reconcile_next_attempt_at: r.reconcile_next_attempt_at ? String(r.reconcile_next_attempt_at) : null,
+      reconcile_failures: Number(r.reconcile_failures ?? 0),
       read_only_enforced: Number(r.read_only_enforced) === 1,
       target_writes_authorized: false,
       updated_at: String(r.updated_at),
@@ -5673,32 +5739,62 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         : this.getBillingPlanSync(current.plan_code);
       const effectiveState = current.disputed || current.state === "cancelled" ? current.state : params.providerState;
       const readOnly = effectiveState === "suspended" || effectiveState === "cancelled";
-      this.db
-        .prepare(
-          `UPDATE tenant_subscriptions
-           SET state = ?, plan_code = ?, plan_version = ?, max_active_seats = ?,
-               monthly_proposal_quota = ?, read_only_enforced = ?,
-               current_period_start = COALESCE(?, current_period_start),
-               current_period_end = COALESCE(?, current_period_end),
-               cancel_at_period_end = COALESCE(?, cancel_at_period_end),
-               last_reconciled_at = ?, reconciliation_status = ?, updated_at = ?
-           WHERE tenant_id = ?`
-        )
-        .run(
-          effectiveState,
-          targetPlan.plan_code,
-          targetPlan.plan_version,
-          targetPlan.max_active_seats,
-          targetPlan.monthly_proposal_quota,
-          readOnly ? 1 : 0,
-          params.currentPeriodStart ?? null,
-          params.currentPeriodEnd ?? null,
-          params.cancelAtPeriodEnd !== undefined ? (params.cancelAtPeriodEnd ? 1 : 0) : null,
-          params.nowIso,
-          params.status,
-          params.nowIso,
-          params.tenantId
-        );
+      if (this.hasBillingReconcileBackoffSchema) {
+        this.db
+          .prepare(
+            `UPDATE tenant_subscriptions
+             SET state = ?, plan_code = ?, plan_version = ?, max_active_seats = ?,
+                 monthly_proposal_quota = ?, read_only_enforced = ?,
+                 current_period_start = COALESCE(?, current_period_start),
+                 current_period_end = COALESCE(?, current_period_end),
+                 cancel_at_period_end = COALESCE(?, cancel_at_period_end),
+                 last_reconciled_at = ?, reconciliation_status = ?,
+                 reconcile_next_attempt_at = NULL, reconcile_failures = 0, updated_at = ?
+             WHERE tenant_id = ?`
+          )
+          .run(
+            effectiveState,
+            targetPlan.plan_code,
+            targetPlan.plan_version,
+            targetPlan.max_active_seats,
+            targetPlan.monthly_proposal_quota,
+            readOnly ? 1 : 0,
+            params.currentPeriodStart ?? null,
+            params.currentPeriodEnd ?? null,
+            params.cancelAtPeriodEnd !== undefined ? (params.cancelAtPeriodEnd ? 1 : 0) : null,
+            params.nowIso,
+            params.status,
+            params.nowIso,
+            params.tenantId
+          );
+      } else {
+        this.db
+          .prepare(
+            `UPDATE tenant_subscriptions
+             SET state = ?, plan_code = ?, plan_version = ?, max_active_seats = ?,
+                 monthly_proposal_quota = ?, read_only_enforced = ?,
+                 current_period_start = COALESCE(?, current_period_start),
+                 current_period_end = COALESCE(?, current_period_end),
+                 cancel_at_period_end = COALESCE(?, cancel_at_period_end),
+                 last_reconciled_at = ?, reconciliation_status = ?, updated_at = ?
+             WHERE tenant_id = ?`
+          )
+          .run(
+            effectiveState,
+            targetPlan.plan_code,
+            targetPlan.plan_version,
+            targetPlan.max_active_seats,
+            targetPlan.monthly_proposal_quota,
+            readOnly ? 1 : 0,
+            params.currentPeriodStart ?? null,
+            params.currentPeriodEnd ?? null,
+            params.cancelAtPeriodEnd !== undefined ? (params.cancelAtPeriodEnd ? 1 : 0) : null,
+            params.nowIso,
+            params.status,
+            params.nowIso,
+            params.tenantId
+          );
+      }
       this.db
         .prepare(
           `INSERT INTO billing_audit_events (
@@ -5719,6 +5815,69 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             drifted: params.drifted,
             status: params.status,
             ...params.details,
+            target_writes_authorized: false,
+          }),
+          params.nowIso,
+          params.nowIso
+        );
+      const updated = this.db
+        .prepare(`SELECT * FROM tenant_subscriptions WHERE tenant_id = ?`)
+        .get(params.tenantId) as Record<string, unknown>;
+      return this.mapSubscriptionRow(updated);
+    });
+  }
+
+  async recordSubscriptionReconciliationFailure(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    errorMessage: string;
+    nextAttemptAtIso: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow> {
+    this.assertDurableBillingSchema();
+    return this.runInTx(() => {
+      const defaultPlan = this.getBillingPlanSync("shadow_pilot_v1");
+      const current = this.ensureTenantSubscriptionSync(params.tenantId, defaultPlan, params.nowIso);
+      if (this.hasBillingReconcileBackoffSchema) {
+        this.db
+          .prepare(
+            `UPDATE tenant_subscriptions
+             SET reconciliation_status = 'provider_error',
+                 reconcile_next_attempt_at = ?,
+                 reconcile_failures = reconcile_failures + 1,
+                 updated_at = ?
+             WHERE tenant_id = ?`
+          )
+          .run(params.nextAttemptAtIso, params.nowIso, params.tenantId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE tenant_subscriptions
+             SET reconciliation_status = 'provider_error', updated_at = ?
+             WHERE tenant_id = ?`
+          )
+          .run(params.nowIso, params.tenantId);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO billing_audit_events (
+             id, tenant_id, event_type, provider, provider_event_id, from_state, to_state,
+             plan_code, plan_version, details_json, occurred_at, recorded_at
+           ) VALUES (?, ?, 'subscription.reconciliation_failed', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          randomUUID(),
+          params.tenantId,
+          params.provider,
+          params.providerSubscriptionId,
+          current.state,
+          current.state,
+          current.plan_code,
+          current.plan_version,
+          canonicalizeJson({
+            error: params.errorMessage.slice(0, 240),
+            next_attempt_at: params.nextAttemptAtIso,
             target_writes_authorized: false,
           }),
           params.nowIso,

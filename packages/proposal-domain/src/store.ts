@@ -127,6 +127,8 @@ export interface DurableTenantSubscriptionRow {
   last_provider_event_at: string | null;
   last_reconciled_at: string | null;
   reconciliation_status: "ok" | "drift_detected" | "provider_error";
+  reconcile_next_attempt_at?: string | null;
+  reconcile_failures?: number;
   read_only_enforced: boolean;
   target_writes_authorized: false;
   updated_at: string;
@@ -971,7 +973,7 @@ export interface NotificationEnvelopeRow {
   ivHex: string;
   authTagHex: string;
   ciphertextBase64: string;
-  status: "pending" | "sending" | "delivered" | "expired" | "failed";
+  status: "pending" | "sending" | "delivery_unknown" | "delivered" | "expired" | "failed";
   attempts: number;
   maxAttempts: number;
   leaseId: string | null;
@@ -980,6 +982,7 @@ export interface NotificationEnvelopeRow {
   createdAt: string;
   expiresAt: string;
   deliveredAt: string | null;
+  providerMessageId?: string | null;
   lastError: string | null;
 }
 
@@ -1229,6 +1232,14 @@ export interface ControlPlaneStore {
     actorRole: string;
     nowIso: string;
   }): Promise<DurableTenantSubscriptionRow>;
+  recordSubscriptionReconciliationFailure?(params: {
+    tenantId: string;
+    provider: string;
+    providerSubscriptionId: string;
+    errorMessage: string;
+    nextAttemptAtIso: string;
+    nowIso: string;
+  }): Promise<DurableTenantSubscriptionRow>;
   requestSubscriptionCancellation?(params: {
     tenantId: string;
     actorId: string;
@@ -1253,6 +1264,15 @@ export interface ControlPlaneStore {
     id: string;
     leaseId: string;
     deliveredAtIso: string;
+    providerMessageId?: string | null;
+  }): Promise<boolean>;
+  markNotificationDeliveryUnknown?(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
   }): Promise<boolean>;
   markNotificationExpired(params: {
     tenantId: string;
@@ -1557,7 +1577,7 @@ export interface ControlPlaneStore {
   purgeExpiredOperationalRecords(params: {
     tenantId: string;
     olderThanIso: string;
-  }): Promise<{ rateLimitBucketsDeleted: number }>;
+  }): Promise<{ rateLimitBucketsDeleted: number; skippedLegalHold?: boolean }>;
 
   // Durable multi-step agent runs (Machine #2)
   createAgentRun(row: AgentRunRow): Promise<void>;

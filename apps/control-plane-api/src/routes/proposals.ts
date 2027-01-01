@@ -152,6 +152,14 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     return opts.service.getProposalDetails(human.tenantId, id);
   });
 
+  app.get("/v1/change-proposals/:id/recovery", async (req, reply) => {
+    const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "proposals.read", "view proposal recovery timeline");
+    const { id } = req.params as { id: string };
+    reply.header("cache-control", "private, no-store");
+    return opts.service.getProposalRecoveryDetail(human, id);
+  });
+
   app.get("/v1/change-proposals/:id/events", async (req) => {
     const { id } = req.params as { id: string };
     const q = req.query as { cursor?: string; limit?: string };
