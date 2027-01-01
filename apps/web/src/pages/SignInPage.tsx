@@ -24,7 +24,11 @@ function HandrailMark({ className = "h-4 w-4" }: { className?: string }) {
   );
 }
 
-function buildSafeOidcStartHref(pathname: string, search: string): string {
+function buildSafeOidcStartHref(pathname: string, search: string, orgSlug?: string): string {
+  const params = new URLSearchParams();
+  if (orgSlug && orgSlug.trim().length > 0) {
+    params.set("org", orgSlug.trim().toLowerCase());
+  }
   const candidate = `${pathname}${search}`;
   if (
     candidate.length > 1 &&
@@ -34,9 +38,10 @@ function buildSafeOidcStartHref(pathname: string, search: string): string {
     !candidate.startsWith("/auth/") &&
     !candidate.includes("\\")
   ) {
-    return `/auth/oidc/start?return_to=${encodeURIComponent(candidate)}`;
+    params.set("return_to", candidate);
   }
-  return "/auth/oidc/start";
+  const qs = params.toString();
+  return qs ? `/auth/oidc/start?${qs}` : "/auth/oidc/start";
 }
 
 export function SignInPage({
@@ -60,6 +65,10 @@ export function SignInPage({
   const [registerPassword, setRegisterPassword] = useState("");
   const [registerConfirm, setRegisterConfirm] = useState("");
   const [localTab, setLocalTab] = useState<"signin" | "register">("signin");
+  const [ssoEmail, setSsoEmail] = useState("");
+  const [ssoDiscoverBusy, setSsoDiscoverBusy] = useState(false);
+  const [discoveredOrgSlug, setDiscoveredOrgSlug] = useState<string | null>(null);
+  const [ssoDiscoverNote, setSsoDiscoverNote] = useState<string | null>(null);
   const [busyPersona, setBusyPersona] = useState<string | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
@@ -172,6 +181,32 @@ export function SignInPage({
     }
   };
 
+  const submitSsoDiscover = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const cleaned = ssoEmail.trim();
+    if (!cleaned) return;
+    setSsoDiscoverBusy(true);
+    setDiscoveredOrgSlug(null);
+    setSsoDiscoverNote(null);
+    setError(null);
+    try {
+      const res = await consoleApi.discoverOrgOidc(cleaned);
+      if (res.sso_enabled && res.org_slug) {
+        setDiscoveredOrgSlug(res.org_slug);
+      } else {
+        setSsoDiscoverNote("No organization SSO provider is configured for that domain.");
+      }
+    } catch (err: unknown) {
+      setError(
+        err instanceof ConsoleApiError
+          ? `[${err.code}] ${err.message}`
+          : "Could not look up organization SSO provider."
+      );
+    } finally {
+      setSsoDiscoverBusy(false);
+    }
+  };
+
   const canUseLocalLogin = authConfig?.local_login_enabled === true && authConfig.production_mode === false;
   const canUseLocalRegister = canUseLocalLogin && authConfig?.local_registration_enabled !== false;
   const personas = demoStatus?.enabled && canUseLocalLogin ? demoStatus.personas : [];
@@ -233,12 +268,58 @@ export function SignInPage({
               </a>
             ) : authConfig ? (
               <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12.5px] text-ink-secondary">
-                Single Sign-On is not configured for this environment.
+                Global Single Sign-On is not configured for this environment.
               </div>
             ) : authConfigError ? null : (
               <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12.5px] text-ink-muted">
                 Checking sign-in methods…
               </div>
+            )}
+
+            {authConfig && (
+              <form onSubmit={(event) => void submitSsoDiscover(event)} className="space-y-2.5 pt-1">
+                <label className="block text-[12px] font-medium text-ink-secondary">
+                  Organization SSO by work email
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      type="email"
+                      value={ssoEmail}
+                      onChange={(event) => {
+                        setSsoEmail(event.target.value);
+                        setDiscoveredOrgSlug(null);
+                        setSsoDiscoverNote(null);
+                      }}
+                      placeholder="you@company.com"
+                      aria-label="Work email for organization SSO"
+                      required
+                      className="flex-1 min-w-0 rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted"
+                    />
+                    <button
+                      type="submit"
+                      disabled={ssoDiscoverBusy}
+                      className="shrink-0 rounded-lg border border-hairline bg-surface px-3 py-2 text-[12.5px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50 transition-colors"
+                    >
+                      {ssoDiscoverBusy ? "Checking…" : "Find SSO"}
+                    </button>
+                  </div>
+                </label>
+
+                {discoveredOrgSlug && (
+                  <a
+                    href={buildSafeOidcStartHref(location.pathname, location.search, discoveredOrgSlug)}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-accent-hover"
+                  >
+                    <LockKeyhole className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                    <span>Continue with {discoveredOrgSlug} SSO</span>
+                    <ArrowRight className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                  </a>
+                )}
+                {ssoDiscoverNote && (
+                  <p role="status" className="text-[12px] text-ink-muted">
+                    {ssoDiscoverNote}
+                  </p>
+                )}
+              </form>
             )}
 
             {personas.length > 0 && (

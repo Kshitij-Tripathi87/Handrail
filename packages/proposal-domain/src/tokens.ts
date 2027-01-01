@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { HandrailError } from "@handrail/contracts";
 
@@ -210,4 +210,58 @@ export function validateWebhookUrl(rawUrl: string, allowLoopback = false): URL {
     throw new HandrailError("FORBIDDEN", `Webhook destination host '${host}' is blocked by SSRF policy`);
   }
   return parsed;
+}
+
+const SECRET_ENVELOPE_PREFIX = "enc_v1:";
+
+/**
+ * Authenticated AES-256-GCM encryption for stored per-organization secrets (e.g. OIDC client secrets).
+ * Fails closed in NODE_ENV=production if key material is missing or under 32 chars.
+ */
+export function encryptSecretEnvelope(plaintext: string, rawKey: string | undefined): string {
+  const keyText = rawKey?.trim() ?? "";
+  if (keyText.length < 32 || INSECURE_DEFAULTS.has(keyText)) {
+    if (process.env.NODE_ENV === "production") {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "HANDRAIL_OIDC_SECRET_ENCRYPTION_KEY (>=32 chars) is required in production to persist encrypted OIDC client secrets"
+      );
+    }
+  }
+  const effectiveKeyText =
+    keyText.length >= 32
+      ? keyText
+      : "handrail-local-dev-only-oidc-secret-encryption-key-not-for-prod";
+  const key = createHash("sha256").update(effectiveKeyText, "utf8").digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${SECRET_ENVELOPE_PREFIX}${iv.toString("base64url")}.${tag.toString("base64url")}.${ciphertext.toString("base64url")}`;
+}
+
+export function decryptSecretEnvelope(envelope: string, rawKey: string | undefined): string {
+  if (!envelope.startsWith(SECRET_ENVELOPE_PREFIX)) {
+    throw new HandrailError("INTERNAL_ERROR", "Malformed encrypted secret envelope");
+  }
+  const keyText = rawKey?.trim() ?? "";
+  if (keyText.length < 32 && process.env.NODE_ENV === "production") {
+    throw new HandrailError(
+      "POLICY_UNAVAILABLE",
+      "HANDRAIL_OIDC_SECRET_ENCRYPTION_KEY is required in production to decrypt OIDC client secrets"
+    );
+  }
+  const effectiveKeyText =
+    keyText.length >= 32
+      ? keyText
+      : "handrail-local-dev-only-oidc-secret-encryption-key-not-for-prod";
+  const parts = envelope.slice(SECRET_ENVELOPE_PREFIX.length).split(".");
+  if (parts.length !== 3) {
+    throw new HandrailError("INTERNAL_ERROR", "Malformed encrypted secret envelope parts");
+  }
+  const [ivB64, tagB64, ctB64] = parts;
+  const key = createHash("sha256").update(effectiveKeyText, "utf8").digest();
+  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
+  decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
+  return Buffer.concat([decipher.update(Buffer.from(ctB64, "base64url")), decipher.final()]).toString("utf8");
 }

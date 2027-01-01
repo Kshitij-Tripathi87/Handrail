@@ -5,6 +5,8 @@ export interface ParsedPolicyRule {
   decision?: string;
   approver_role?: string;
   approval_ttl_seconds?: number;
+  enforce_creator_sod?: boolean;
+  min_approvals?: number;
   [key: string]: unknown;
 }
 
@@ -163,6 +165,8 @@ export function computePolicyDiff(
     "decision",
     "approver_role",
     "approval_ttl_seconds",
+    "enforce_creator_sod",
+    "min_approvals",
     "max_rows_override",
     "allowed_environments",
   ];

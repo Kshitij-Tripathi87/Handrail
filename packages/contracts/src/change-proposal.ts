@@ -96,6 +96,7 @@ export const CreateChangeProposalRequestSchema = z
     parameters: z.record(z.unknown()),
     reason: z.string().max(2000).optional().default(""),
     mode: z.enum(["shadow", "live"]).default("shadow"),
+    initiator_user_id: z.string().uuid().optional(),
   })
   .strict();
 export type CreateChangeProposalRequest = z.infer<typeof CreateChangeProposalRequestSchema>;
@@ -214,6 +215,7 @@ export const TRANSITION_TABLE: ReadonlyArray<TransitionRule> = [
   { from: "PROPOSED", trigger: "REQUIRE_REVIEW", to: "PENDING_REVIEW", allowedActors: ["system"] },
   { from: "PROPOSED", trigger: "POLICY_ALLOW", to: "APPROVED", allowedActors: ["system"] },
   { from: "PROPOSED", trigger: "PREVIEW_FAIL", to: "FAILED", allowedActors: ["system", "edge_gateway"] },
+  { from: "PENDING_REVIEW", trigger: "APPROVE", to: "PENDING_REVIEW", allowedActors: ["reviewer"] },
   { from: "PENDING_REVIEW", trigger: "APPROVE", to: "APPROVED", allowedActors: ["reviewer"] },
   { from: "PENDING_REVIEW", trigger: "REJECT", to: "REJECTED", allowedActors: ["reviewer"] },
   { from: "PENDING_REVIEW", trigger: "CANCEL", to: "REJECTED", allowedActors: ["agent", "security_admin"] },

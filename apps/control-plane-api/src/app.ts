@@ -16,6 +16,8 @@ import {
 } from "@handrail/observability";
 import {
   ControlPlaneService,
+  decryptSecretEnvelope,
+  resolveSecretValue,
   timingSafeStringEqual,
   type AuthenticatedAgent,
   type AuthenticatedHuman,
@@ -129,6 +131,14 @@ export interface ControlPlaneAppOptions {
   now?: () => number;
   edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string; shadowOnly?: boolean }>;
   oidc?: OidcConfig;
+  /** Optional AES-256-GCM key material for per-org encrypted OIDC client secrets (defaults to HANDRAIL_OIDC_SECRET_ENCRYPTION_KEY). */
+  oidcSecretEncryptionKey?: string;
+  /** Default OIDC callback URL used by per-org OIDC providers when global opts.oidc is omitted. */
+  oidcDefaultRedirectUri?: string;
+  /** Test-only override allowing http:// loopback issuers for per-org OIDC providers (ignored in production). */
+  allowHttpOrgOidcForTests?: boolean;
+  /** Test-only fetch implementation override for per-org OIDC discovery/token/JWKS calls. */
+  oidcFetchFn?: typeof fetch;
   telemetry?: HandrailTelemetry;
   wakeupHub?: OutboxWakeupHub;
   usageLedger?: UsageLedger;
@@ -144,9 +154,81 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
   const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
+  const oidcSecretEncryptionKey =
+    opts.oidcSecretEncryptionKey ?? resolveSecretValue(process.env, "HANDRAIL_OIDC_SECRET_ENCRYPTION_KEY");
   // OIDC, session, quota, and rate-limit timing share the configured clock; production defaults to wall time.
   const clockNow = () => opts.now?.() ?? opts.oidc?.now?.() ?? Date.now();
   const nowDate = () => new Date(clockNow());
+
+  async function resolveOidcClientForRequest(params?: { orgSlug?: string; tenantId?: string }): Promise<{
+    client: OidcClient;
+    issuer: string;
+    tenantId: string;
+    perOrg: boolean;
+    allowOrganizationAdministration: boolean;
+  }> {
+    const orgSlug = params?.orgSlug?.trim().toLowerCase();
+    const tenantId = params?.tenantId?.trim();
+    if (orgSlug || tenantId) {
+      const provider = orgSlug
+        ? await opts.store.lookupOrgOidcProviderBySlug?.(orgSlug)
+        : tenantId
+          ? await opts.store.lookupOrgOidcProviderByTenant?.(tenantId)
+          : null;
+      if (!provider || !provider.enabled) {
+        throw new HandrailError("NOT_FOUND", "Organization SSO identity provider is not configured or disabled");
+      }
+      const redirectUri =
+        opts.oidcDefaultRedirectUri ??
+        opts.oidc?.redirectUri ??
+        process.env.HANDRAIL_OIDC_REDIRECT_URI ??
+        (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:4000/auth/oidc/callback");
+      if (!redirectUri) {
+        throw new HandrailError("POLICY_UNAVAILABLE", "OIDC redirect URI is not configured on this Control Plane");
+      }
+      const decryptedSecret = provider.client_secret_enc
+        ? decryptSecretEnvelope(provider.client_secret_enc, oidcSecretEncryptionKey)
+        : undefined;
+      const perOrgClient = new OidcClient({
+        issuer: provider.issuer,
+        clientId: provider.client_id,
+        clientSecret: decryptedSecret,
+        redirectUri,
+        tenantId: provider.tenant_id,
+        authorizationEndpoint: provider.authorization_endpoint ?? undefined,
+        tokenEndpoint: provider.token_endpoint ?? undefined,
+        jwksUri: provider.jwks_uri ?? undefined,
+        scopes: provider.scopes,
+        roleClaim: provider.role_claim,
+        allowedMfaAcrValues: provider.allowed_mfa_acr_values,
+        allowOrganizationAdministration: true,
+        allowProductionApprovals: Boolean(opts.oidc?.allowProductionApprovals),
+        maxMfaAgeSeconds: opts.oidc?.maxMfaAgeSeconds,
+        maxIdTokenAgeSeconds: opts.oidc?.maxIdTokenAgeSeconds,
+        allowHttpIssuer: process.env.NODE_ENV !== "production" && Boolean(opts.allowHttpOrgOidcForTests ?? opts.oidc?.allowHttpIssuer),
+        fetchFn: opts.oidcFetchFn ?? opts.oidc?.fetchFn,
+        now: clockNow,
+      });
+      return {
+        client: perOrgClient,
+        issuer: provider.issuer,
+        tenantId: provider.tenant_id,
+        perOrg: true,
+        allowOrganizationAdministration: true,
+      };
+    }
+
+    if (!oidcClient || !opts.oidc) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
+    }
+    return {
+      client: oidcClient,
+      issuer: opts.oidc.issuer,
+      tenantId: opts.oidc.tenantId,
+      perOrg: false,
+      allowOrganizationAdministration: Boolean(opts.oidc.allowOrganizationAdministration),
+    };
+  }
   const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
   const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
   const subscriptionManager = opts.subscriptionManager ?? new SubscriptionManager(nowDate);
@@ -495,14 +577,33 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     if (isProd) {
-      if (sess.authMethod !== "oidc" || !oidcClient || !opts.oidc) {
+      if (sess.authMethod !== "oidc") {
         throw new HandrailError(
           "POLICY_UNAVAILABLE",
           "Production human access requires federated OIDC authentication"
         );
       }
 
-      const maxMfaAgeMs = (opts.oidc.maxMfaAgeSeconds ?? 900) * 1000;
+      const globalIssuer = opts.oidc?.issuer;
+      const isGlobalOidc = Boolean(oidcClient && opts.oidc && (!sess.issuer || sess.issuer === globalIssuer));
+      let effectiveIssuer: string;
+      let orgAdminAllowed: boolean;
+      if (isGlobalOidc && opts.oidc) {
+        effectiveIssuer = opts.oidc.issuer;
+        orgAdminAllowed = Boolean(opts.oidc.allowOrganizationAdministration);
+      } else {
+        const orgProvider = await opts.store.lookupOrgOidcProviderByTenant?.(sess.tenantId);
+        if (!orgProvider || !orgProvider.enabled || !sess.issuer || orgProvider.issuer !== sess.issuer) {
+          throw new HandrailError(
+            "UNAUTHENTICATED",
+            "Organization OIDC provider has been disabled or changed; please sign in again"
+          );
+        }
+        effectiveIssuer = orgProvider.issuer;
+        orgAdminAllowed = true;
+      }
+
+      const maxMfaAgeMs = (opts.oidc?.maxMfaAgeSeconds ?? 900) * 1000;
       const mfaVerifiedAtMs = sess.mfaVerifiedAtMs;
       const freshIdpMfa = Boolean(
         !sess.syntheticDemoMfa &&
@@ -512,20 +613,20 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         nowMs - (mfaVerifiedAtMs ?? 0) <= maxMfaAgeMs
       );
 
-      if (options.requireWriteAuthority && (!opts.oidc.allowProductionApprovals || !freshIdpMfa)) {
+      if (options.requireWriteAuthority && (!opts.oidc?.allowProductionApprovals || !freshIdpMfa)) {
         throw new HandrailError(
           "POLICY_UNAVAILABLE",
           "Customer target writes remain disabled until Gate G7 is approved and a fresh IdP MFA step-up is present"
         );
       }
-      if (options.requireControlPlaneAdmin && (!opts.oidc.allowOrganizationAdministration || !freshIdpMfa)) {
+      if (options.requireControlPlaneAdmin && (!orgAdminAllowed || !freshIdpMfa)) {
         throw new HandrailError(
           "FORBIDDEN",
           "Control Plane administration requires enabled organization membership roles and a fresh IdP MFA step-up"
         );
       }
 
-      if (!opts.oidc.allowOrganizationAdministration) {
+      if (!orgAdminAllowed) {
         // Backward-compatible single-tenant shadow observer mode: OIDC is
         // admitted only as auditor and cannot invoke configuration or target writes.
         const existingUser = await opts.store.getUserBySubject(sess.tenantId, sess.subject ?? sess.userId);
@@ -553,7 +654,7 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       }
 
       const subject = sess.subject ?? sess.userId;
-      const identityId = await findIdentityId.call(opts.store, opts.oidc.issuer, subject);
+      const identityId = await findIdentityId.call(opts.store, effectiveIssuer, subject);
       if (!identityId) {
         throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
       }
@@ -585,13 +686,30 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
 
     if (sess.authMethod === "oidc") {
+      const globalIssuer = opts.oidc?.issuer;
+      const isGlobalOidc = Boolean(opts.oidc && (!sess.issuer || sess.issuer === globalIssuer));
+      let devOidcIssuer = globalIssuer;
+      let devOrgAdmin = Boolean(opts.oidc?.allowOrganizationAdministration);
+      if (!isGlobalOidc && sess.issuer) {
+        const orgProvider = await opts.store.lookupOrgOidcProviderByTenant?.(sess.tenantId);
+        if (!orgProvider || !orgProvider.enabled || orgProvider.issuer !== sess.issuer) {
+          throw new HandrailError(
+            "UNAUTHENTICATED",
+            "Organization OIDC provider has been disabled or changed; please sign in again"
+          );
+        }
+        devOidcIssuer = orgProvider.issuer;
+        devOrgAdmin = true;
+      }
+
       if (
-        opts.oidc?.allowOrganizationAdministration &&
+        devOrgAdmin &&
+        devOidcIssuer &&
         typeof opts.store.findActiveFederatedIdentityId === "function" &&
         typeof opts.store.getActiveFederatedIdentityMembership === "function"
       ) {
         const subject = sess.subject ?? sess.userId;
-        const identityId = await opts.store.findActiveFederatedIdentityId(opts.oidc.issuer, subject);
+        const identityId = await opts.store.findActiveFederatedIdentityId(devOidcIssuer, subject);
         if (!identityId) {
           throw new HandrailError("UNAUTHENTICATED", "Federated identity is inactive or no longer recognized");
         }
@@ -696,18 +814,39 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     if (await isHumanSessionRevoked(sess.sessionId)) {
       throw new HandrailError("UNAUTHENTICATED", "Identity session has been revoked; please sign in again");
     }
+    let issuer: string | null;
     if (process.env.NODE_ENV === "production") {
-      if (sess.authMethod !== "oidc" || !opts.oidc) {
+      if (sess.authMethod !== "oidc") {
         throw new HandrailError("POLICY_UNAVAILABLE", "Production identity access requires federated OIDC authentication");
       }
-      if (sess.issuer && sess.issuer !== opts.oidc.issuer) {
+      if (opts.oidc && (!sess.issuer || sess.issuer === opts.oidc.issuer)) {
+        issuer = opts.oidc.issuer;
+      } else if (sess.tenantId && sess.issuer) {
+        const orgProvider = await opts.store.lookupOrgOidcProviderByTenant?.(sess.tenantId);
+        if (!orgProvider || !orgProvider.enabled || orgProvider.issuer !== sess.issuer) {
+          throw new HandrailError("UNAUTHENTICATED", "Session identity issuer does not match an active OIDC provider");
+        }
+        issuer = orgProvider.issuer;
+      } else {
         throw new HandrailError("UNAUTHENTICATED", "Session identity issuer does not match configured OIDC provider");
       }
+    } else if (
+      sess.authMethod === "oidc" &&
+      sess.tenantId &&
+      sess.issuer &&
+      sess.issuer !== opts.oidc?.issuer
+    ) {
+      const orgProvider = await opts.store.lookupOrgOidcProviderByTenant?.(sess.tenantId);
+      if (!orgProvider || !orgProvider.enabled || orgProvider.issuer !== sess.issuer) {
+        throw new HandrailError(
+          "UNAUTHENTICATED",
+          "Organization OIDC provider has been disabled or changed; please sign in again"
+        );
+      }
+      issuer = orgProvider.issuer;
+    } else {
+      issuer = sess.issuer ?? opts.oidc?.issuer ?? null;
     }
-    const issuer =
-      process.env.NODE_ENV === "production"
-        ? (opts.oidc?.issuer ?? null)
-        : (sess.issuer ?? opts.oidc?.issuer ?? null);
     if (issuer && opts.store.findActiveFederatedIdentityId) {
       const identityId = await opts.store.findActiveFederatedIdentityId(issuer, sess.subject);
       if (!identityId) {
@@ -841,6 +980,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     telemetry,
     wakeupHub,
     oidcClient,
+    resolveOidcClientForRequest,
+    oidcSecretEncryptionKey,
     clockNow,
     nowDate,
     usageLedger,

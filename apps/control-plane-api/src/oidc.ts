@@ -69,6 +69,8 @@ export interface OidcPkceTransaction {
   codeVerifier: string;
   codeChallenge: string;
   returnTo?: string;
+  tenantId?: string;
+  providerIssuer?: string;
   issuedAtMs: number;
   expiresAtMs: number;
 }
@@ -153,13 +155,27 @@ export function isValidOidcPkceTransaction(
   if (tx.returnTo !== undefined && sanitizeReturnToPath(tx.returnTo) !== tx.returnTo) {
     return false;
   }
+  if (
+    tx.tenantId !== undefined &&
+    (typeof tx.tenantId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tx.tenantId))
+  ) {
+    return false;
+  }
+  if (
+    tx.providerIssuer !== undefined &&
+    (typeof tx.providerIssuer !== "string" || tx.providerIssuer.length < 8 || tx.providerIssuer.length > 2048)
+  ) {
+    return false;
+  }
   return expectedChallenge === tx.codeChallenge;
 }
 
 export function createPkceTransaction(
   nowMs = Date.now(),
   ttlMs = MAX_PKCE_TRANSACTION_TTL_MS,
-  returnTo?: unknown
+  returnTo?: unknown,
+  binding?: { tenantId?: string; providerIssuer?: string }
 ): OidcPkceTransaction {
   if (!Number.isSafeInteger(nowMs) || !Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > MAX_PKCE_TRANSACTION_TTL_MS) {
     throw new Error("OIDC PKCE transaction clock and TTL must be safe integers within the 10-minute limit");
@@ -172,6 +188,8 @@ export function createPkceTransaction(
     codeVerifier,
     codeChallenge,
     returnTo: sanitizeReturnToPath(returnTo),
+    ...(binding?.tenantId ? { tenantId: binding.tenantId } : {}),
+    ...(binding?.providerIssuer ? { providerIssuer: binding.providerIssuer } : {}),
     issuedAtMs: nowMs,
     expiresAtMs: nowMs + ttlMs,
   };

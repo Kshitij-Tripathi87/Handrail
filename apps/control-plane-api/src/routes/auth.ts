@@ -57,6 +57,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     opts,
     telemetry,
     oidcClient,
+    resolveOidcClientForRequest,
     clockNow,
     requireFederatedIdentity,
     requireHuman,
@@ -89,14 +90,43 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     };
   });
 
+  app.get("/auth/oidc/discover", async (req) => {
+    await assertAuthRateLimit(`oidc_discover:${req.ip}`, 30, 60_000);
+    const q = req.query as { email?: unknown };
+    if (typeof q.email !== "string") {
+      throw new HandrailError("INVALID_REQUEST", "Valid email query parameter is required");
+    }
+    const trimmed = q.email.trim().toLowerCase();
+    const at = trimmed.lastIndexOf("@");
+    if (at <= 0 || at >= trimmed.length - 3) {
+      throw new HandrailError("INVALID_REQUEST", "Valid email query parameter is required");
+    }
+    const domain = trimmed.slice(at + 1);
+    const match = opts.store.discoverOrgOidcProviderByEmailDomain
+      ? await opts.store.discoverOrgOidcProviderByEmailDomain(domain)
+      : null;
+    if (!match) {
+      return { sso_enabled: false, org_slug: null };
+    }
+    return {
+      sso_enabled: true,
+      org_slug: match.org_slug,
+    };
+  });
+
   app.get("/auth/oidc/start", async (req, reply) => {
     await assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
-    if (!oidcClient) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
-    }
-    const q = req.query as { return_to?: unknown };
-    const tx = createPkceTransaction(clockNow(), undefined, sanitizeReturnToPath(q.return_to));
-    const authUrl = await oidcClient.buildAuthorizationUrl(tx);
+    const q = req.query as { return_to?: unknown; org?: unknown; tenant_id?: unknown };
+    const orgSlug = typeof q.org === "string" && q.org.trim().length > 0 ? q.org.trim() : undefined;
+    const tenantId = typeof q.tenant_id === "string" && q.tenant_id.trim().length > 0 ? q.tenant_id.trim() : undefined;
+    const resolved = await resolveOidcClientForRequest({ orgSlug, tenantId });
+    const tx = createPkceTransaction(
+      clockNow(),
+      undefined,
+      sanitizeReturnToPath(q.return_to),
+      resolved.perOrg ? { tenantId: resolved.tenantId, providerIssuer: resolved.issuer } : undefined
+    );
+    const authUrl = await resolved.client.buildAuthorizationUrl(tx);
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
       httpOnly: true,
@@ -110,12 +140,22 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/auth/oidc/step-up", async (req, reply) => {
     await assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
-    if (!oidcClient) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
-    }
-    const q = req.query as { return_to?: unknown };
-    const tx = createPkceTransaction(clockNow(), undefined, sanitizeReturnToPath(q.return_to));
-    const authUrl = await oidcClient.buildAuthorizationUrl(tx, { prompt: "login", maxAge: 0 });
+    const q = req.query as { return_to?: unknown; org?: unknown; tenant_id?: unknown };
+    const orgSlug = typeof q.org === "string" && q.org.trim().length > 0 ? q.org.trim() : undefined;
+    const tenantId =
+      typeof q.tenant_id === "string" && q.tenant_id.trim().length > 0
+        ? q.tenant_id.trim()
+        : req.cpSession?.issuer && req.cpSession.issuer !== opts.oidc?.issuer
+          ? req.cpSession.tenantId
+          : undefined;
+    const resolved = await resolveOidcClientForRequest({ orgSlug, tenantId });
+    const tx = createPkceTransaction(
+      clockNow(),
+      undefined,
+      sanitizeReturnToPath(q.return_to),
+      resolved.perOrg ? { tenantId: resolved.tenantId, providerIssuer: resolved.issuer } : undefined
+    );
+    const authUrl = await resolved.client.buildAuthorizationUrl(tx, { prompt: "login", maxAge: 0 });
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
       httpOnly: true,
@@ -129,9 +169,6 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/auth/oidc/callback", async (req, reply) => {
     await assertAuthRateLimit(`oidc_cb:${req.ip}`, 30, 60_000);
-    if (!oidcClient) {
-      throw new HandrailError("POLICY_UNAVAILABLE", "OIDC identity provider is not configured");
-    }
     const q = req.query as { code?: unknown; state?: unknown; error?: unknown };
     const rawTx = req.cookies?.["handrail_oidc_tx"];
     reply.clearCookie("handrail_oidc_tx", { path: "/auth/oidc" });
@@ -170,8 +207,15 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
     }
 
-    const { idToken } = await oidcClient.exchangeAuthorizationCode(q.code, tx.codeVerifier);
-    const principal = await oidcClient.verifyIdToken(idToken, tx.nonce);
+    const resolved = tx.tenantId
+      ? await resolveOidcClientForRequest({ tenantId: tx.tenantId })
+      : await resolveOidcClientForRequest();
+    if (tx.providerIssuer && resolved.issuer !== tx.providerIssuer) {
+      throw new HandrailError("UNAUTHENTICATED", "Organization OIDC provider changed during authentication; retry sign-in");
+    }
+
+    const { idToken } = await resolved.client.exchangeAuthorizationCode(q.code, tx.codeVerifier);
+    const principal = await resolved.client.verifyIdToken(idToken, tx.nonce);
 
     const existingUser = await opts.store.getUserBySubject(principal.tenantId, principal.sub);
     if (existingUser && existingUser.status !== "active") {
@@ -182,7 +226,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     let sessionTenantId: string | undefined = principal.tenantId;
     let sessionIdentityId: string | undefined;
     let sessionRoles: RbacRole[] = [principal.role];
-    if (opts.oidc?.allowOrganizationAdministration === true) {
+    if (resolved.allowOrganizationAdministration) {
       const upsertIdentity = opts.store.upsertFederatedIdentity;
       const findIdentityId = opts.store.findActiveFederatedIdentityId;
       const linkMembership = opts.store.linkFederatedIdentityToUser;
@@ -191,8 +235,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         typeof upsertIdentity !== "function" ||
         typeof findIdentityId !== "function" ||
         typeof linkMembership !== "function" ||
-        typeof getMembership !== "function" ||
-        !opts.oidc
+        typeof getMembership !== "function"
       ) {
         throw new HandrailError(
           "POLICY_UNAVAILABLE",
@@ -201,12 +244,12 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       }
 
       await upsertIdentity.call(opts.store, {
-        issuer: opts.oidc.issuer,
+        issuer: resolved.issuer,
         subject: principal.sub,
         email: principal.email,
         emailVerified: principal.emailVerified,
       });
-      const identityId = await findIdentityId.call(opts.store, opts.oidc.issuer, principal.sub);
+      const identityId = await findIdentityId.call(opts.store, resolved.issuer, principal.sub);
       if (!identityId) {
         throw new HandrailError("UNAUTHENTICATED", "Federated identity is disabled or not active");
       }
@@ -224,16 +267,24 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         sessionTenantId = principal.tenantId;
         sessionRoles = membership.roles;
       } else {
-        // Multi-tenant hosted flow: identity may belong to another organization or be accepting an invitation.
-        // Do NOT auto-select a tenant by email domain; leave tenant unbound until explicit selection/acceptance.
-        const orgs = opts.store.listIdentityOrganizations
-          ? await opts.store.listIdentityOrganizations(identityId, nowIso)
-          : [];
-        if (orgs.length === 0 && !principal.emailVerified) {
-          throw new HandrailError(
-            "FORBIDDEN",
-            "This federated identity has no active membership in the selected Handrail organization"
-          );
+        // Per-org IdP logins NEVER leak or auto-switch into a different tenant.
+        if (resolved.perOrg) {
+          if (!principal.emailVerified) {
+            throw new HandrailError(
+              "FORBIDDEN",
+              "This federated identity has no active membership in the selected Handrail organization"
+            );
+          }
+        } else {
+          const orgs = opts.store.listIdentityOrganizations
+            ? await opts.store.listIdentityOrganizations(identityId, nowIso)
+            : [];
+          if (orgs.length === 0 && !principal.emailVerified) {
+            throw new HandrailError(
+              "FORBIDDEN",
+              "This federated identity has no active membership in the selected Handrail organization"
+            );
+          }
         }
         sessionUserId = undefined;
         sessionTenantId = undefined;
@@ -249,7 +300,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       userId: sessionUserId,
       tenantId: sessionTenantId,
       identityId: sessionIdentityId,
-      issuer: opts.oidc?.issuer,
+      issuer: resolved.issuer,
       verifiedEmail: principal.emailVerified ? principal.email : undefined,
       role: sessionTenantId ? sessionRole : undefined,
       roles: sessionTenantId ? sessionRoles : undefined,

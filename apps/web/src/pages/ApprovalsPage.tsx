@@ -152,13 +152,20 @@ export function ApprovalsPage({
     setModalError(null);
     try {
       if (modalAction === "approve") {
-        await consoleApi.approveProposal(
+        const approveRes = await consoleApi.approveProposal(
           detail.proposal.id,
           detail.proposal.preview_digest ?? "",
           detail.proposal.policy_version,
           reason
         );
-        if (demoStatus?.enabled) {
+        if (approveRes.status === "PENDING_REVIEW") {
+          const collected = approveRes.approvals_collected ?? 1;
+          const required = approveRes.approvals_required ?? 2;
+          const remaining = Math.max(1, required - collected);
+          setNotice(
+            `Approval ${collected} of ${required} recorded for ${detail.proposal.id} — awaiting ${remaining} additional distinct reviewer${remaining === 1 ? "" : "s"}.`
+          );
+        } else if (demoStatus?.enabled) {
           const dispatch = await consoleApi
             .triggerDemoScenario("dispatch_apply", detail.proposal.id)
             .then(
@@ -168,7 +175,11 @@ export function ApprovalsPage({
           await onRefreshDemo();
           setNotice(`Approved proposal ${detail.proposal.id}. ${dispatch}`);
         } else {
-          setNotice(`Approved proposal ${detail.proposal.id}`);
+          const quorumNote =
+            approveRes.approvals_required && approveRes.approvals_required > 1
+              ? ` (quorum ${approveRes.approvals_collected ?? approveRes.approvals_required}/${approveRes.approvals_required} met)`
+              : "";
+          setNotice(`Approved proposal ${detail.proposal.id}${quorumNote}`);
         }
       } else {
         await consoleApi.rejectProposal(detail.proposal.id, reason);

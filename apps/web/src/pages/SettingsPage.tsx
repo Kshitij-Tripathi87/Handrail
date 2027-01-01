@@ -9,7 +9,8 @@ import {
   type SessionInfo,
 } from "../api";
 import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
-import { canManageSecurity } from "../lib/rbac";
+import { OrgOidcSettingsCard } from "../components/settings/OrgOidcSettingsCard";
+import { canManageSecurity, canReadOrganization } from "../lib/rbac";
 import { getRoleDefinition } from "../lib/roles";
 
 export function SettingsPage({
@@ -280,6 +281,8 @@ export function SettingsPage({
           )}
         </div>
       )}
+
+      {session && canReadOrganization(session) && <OrgOidcSettingsCard session={session} />}
 
       {session && canManageSecurity(session) && (
         <form onSubmit={(e) => void handleWebhook(e)} className="console-card p-5 space-y-3 max-w-md">

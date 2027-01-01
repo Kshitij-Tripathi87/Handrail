@@ -132,6 +132,14 @@ export interface ControlPlaneRouteContext {
   telemetry: HandrailTelemetry;
   wakeupHub: OutboxWakeupHub;
   oidcClient: OidcClient | null;
+  resolveOidcClientForRequest: (params?: { orgSlug?: string; tenantId?: string }) => Promise<{
+    client: OidcClient;
+    issuer: string;
+    tenantId: string;
+    perOrg: boolean;
+    allowOrganizationAdministration: boolean;
+  }>;
+  oidcSecretEncryptionKey: string | undefined;
   clockNow: () => number;
   nowDate: () => Date;
   usageLedger: UsageLedger;

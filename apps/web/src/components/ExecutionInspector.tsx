@@ -38,6 +38,7 @@ const EVENT_LABELS: Record<string, string> = {
   "proposal.preview_failed": "Edge preview failed",
   "proposal.pending_review": "Queued for human reviewer approval",
   "proposal.auto_approved_non_prod": "Auto-approved by non-production policy",
+  "proposal.approval_recorded": "Partial quorum approval recorded (awaiting additional reviewer)",
   "proposal.approved": "Signed human approval bound to exact diff",
   "proposal.rejected": "Rejected by human reviewer",
   "proposal.cancelled": "Cancelled before dispatch",
@@ -104,9 +105,12 @@ function buildStages(detail: ProposalDetailResponse, chainValid: boolean | null)
   } else if (isDenied || isNoOp) {
     stage3State = "skipped";
     stage3Detail = isDenied ? "Blocked before review" : "No change required";
-  } else if (approval?.decision === "approved") {
+  } else if (approval?.decision === "approved" && proposal.status !== "PENDING_REVIEW") {
     stage3State = "done";
     stage3Detail = `Signed by ${approval.reviewer_id.slice(0, 12)}`;
+  } else if (approval?.decision === "approved" && proposal.status === "PENDING_REVIEW") {
+    stage3State = "active";
+    stage3Detail = "Partial quorum — awaiting additional approver";
   } else if (isHumanRejected || approval?.decision === "rejected") {
     stage3State = "blocked";
     stage3Detail = "Rejected by reviewer";

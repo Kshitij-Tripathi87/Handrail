@@ -18,6 +18,8 @@ export const PolicyActionRuleSchema = z
     decision: PolicyRuleDecision,
     approver_role: z.string().min(1).default("reviewer"),
     approval_ttl_seconds: z.number().int().positive().default(900),
+    enforce_creator_sod: z.boolean().optional(),
+    min_approvals: z.number().int().min(1).max(3).optional(),
   })
   .strict();
 export type PolicyActionRule = z.infer<typeof PolicyActionRuleSchema>;
@@ -58,6 +60,8 @@ export interface ProposalPolicyOutcome {
   policyDigest?: string;
   approverRole?: string;
   approvalTtlSeconds?: number;
+  enforceCreatorSod?: boolean;
+  minApprovals?: number;
 }
 
 export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPolicyOutcome {
@@ -227,6 +231,8 @@ export function evaluateProposalPolicy(input: ProposalPolicyInput): ProposalPoli
       policyDigest: input.policyDigest,
       approverRole: rule.approver_role,
       approvalTtlSeconds: rule.approval_ttl_seconds,
+      enforceCreatorSod: rule.enforce_creator_sod ?? false,
+      minApprovals: rule.min_approvals ?? 1,
     };
   }
 

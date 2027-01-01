@@ -126,6 +126,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig016);
     const mig017 = readFileSync(resolve(ROOT, "db/migrations/017_auth_rate_limits.sql"), "utf8");
     await adminPool.query(mig017);
+    const mig018 = readFileSync(resolve(ROOT, "db/migrations/018_org_oidc_providers_and_agent_sod.sql"), "utf8");
+    await adminPool.query(mig018);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1555,6 +1557,89 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
         [randomUUID(), tenantA, aggId, tenantAOutbox[0].id, randomUUID(), tenantAOutbox[0].leaf_hash, nowIso]
       )
     ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("25. Wave 2 (S7) org_oidc_providers FORCE RLS, 1:1 issuer uniqueness, and narrow SECURITY DEFINER pre-auth lookup", async () => {
+    const rlsCheck = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'org_oidc_providers'`
+    );
+    expect(rlsCheck.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+
+    const nowIso = "2026-12-28T19:00:00.000Z";
+    const slugA = `pg-oidc-a-${randomUUID().slice(0, 8)}`;
+    const issuerA = `https://idp-${slugA}.example.com`;
+    const created = await store.upsertOrgOidcProviderAtomic!({
+      provider: {
+        tenant_id: tenantA,
+        org_slug: slugA,
+        issuer: issuerA,
+        client_id: "handrail-pg-a",
+        client_secret_enc: "v1:encrypted-blob",
+        authorization_endpoint: `${issuerA}/authorize`,
+        token_endpoint: `${issuerA}/token`,
+        jwks_uri: `${issuerA}/jwks.json`,
+        scopes: "openid profile email",
+        role_claim: "groups",
+        allowed_mfa_acr_values: ["urn:mfa:webauthn"],
+        verified_email_domains: [`${slugA}.example.com`],
+        enabled: true,
+        created_by_user_id: null,
+        updated_by_user_id: null,
+      },
+      actorId: "pg-rls-test",
+      actorRole: "org_owner",
+      nowIso,
+    });
+    expect(created.tenant_id).toBe(tenantA);
+    expect(created.issuer).toBe(issuerA);
+
+    // Cross-tenant FORCE RLS isolation: Tenant B cannot read Tenant A's provider via direct tenant-scoped query
+    expect(await store.getOrgOidcProvider!(tenantB)).toBeNull();
+
+    // Strict 1:1 issuer uniqueness: Tenant B attempting to hijack Tenant A's issuer MUST fail with STATE_CONFLICT
+    await expect(
+      store.upsertOrgOidcProviderAtomic!({
+        provider: {
+          tenant_id: tenantB,
+          org_slug: `pg-oidc-b-${randomUUID().slice(0, 8)}`,
+          issuer: issuerA,
+          client_id: "hijack-client",
+          client_secret_enc: null,
+          authorization_endpoint: null,
+          token_endpoint: null,
+          jwks_uri: null,
+          scopes: "openid profile email",
+          role_claim: "groups",
+          allowed_mfa_acr_values: [],
+          verified_email_domains: [],
+          enabled: true,
+          created_by_user_id: null,
+          updated_by_user_id: null,
+        },
+        actorId: "pg-rls-test",
+        actorRole: "org_owner",
+        nowIso,
+      })
+    ).rejects.toMatchObject({ code: "STATE_CONFLICT" });
+
+    // Pre-auth narrow SECURITY DEFINER lookups succeed under handrail_cp_runtime without exposing other tenants
+    const bySlug = await store.lookupOrgOidcProviderBySlug!(slugA);
+    expect(bySlug?.tenant_id).toBe(tenantA);
+    const byDomain = await store.discoverOrgOidcProviderByEmailDomain!(`${slugA}.example.com`);
+    expect(byDomain).toEqual({ tenant_id: tenantA, org_slug: slugA, issuer: issuerA });
+
+    // Cleanup deletion leaves pre-auth lookup returning null
+    expect(
+      await store.deleteOrgOidcProviderAtomic!({
+        tenantId: tenantA,
+        actorId: "pg-rls-test",
+        actorRole: "org_owner",
+        nowIso,
+      })
+    ).toBe(true);
+    expect(await store.lookupOrgOidcProviderBySlug!(slugA)).toBeNull();
   });
 
 });

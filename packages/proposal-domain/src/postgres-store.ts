@@ -102,6 +102,7 @@ import {
   type SigningKeyRow,
   type TenantIntegrationRow,
   type TenantQuotaRow,
+  type OrgOidcProviderRow,
   type TrajectoryRecordRow,
   type TransitionAtomicInput,
   type UserRow,
@@ -134,6 +135,9 @@ function mapPgProposal(r: Record<string, unknown>): ChangeProposalRow {
     tenant_id: String(r.tenant_id),
     environment_id: String(r.environment_id),
     agent_id: String(r.agent_id),
+    ...(r.initiator_user_id !== undefined
+      ? { initiator_user_id: r.initiator_user_id ? String(r.initiator_user_id) : null }
+      : {}),
     action_name: String(r.action_name),
     action_version: Number(r.action_version),
     policy_version_id: String(r.policy_version_id),
@@ -244,6 +248,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   private alertsSchemaPromise: Promise<boolean> | null = null;
   private revokedSessionsSchemaPromise: Promise<boolean> | null = null;
   private authRateLimitsSchemaPromise: Promise<boolean> | null = null;
+  private orgOidcSchemaPromise: Promise<boolean> | null = null;
+  private agentSodSchemaPromise: Promise<boolean> | null = null;
   private localDevCredentialsSchemaPromise: Promise<boolean> | null = null;
   private workerHeartbeatsSchemaPromise: Promise<boolean> | null = null;
 
@@ -378,6 +384,41 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         .catch(() => false);
     }
     return this.authRateLimitsSchemaPromise;
+  }
+
+  private hasOrgOidcSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.orgOidcSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.orgOidcSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name = 'org_oidc_providers'`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 1)
+        .catch(() => false);
+    }
+    return this.orgOidcSchemaPromise;
+  }
+
+  private hasAgentSodSchema(client?: PoolClient): Promise<boolean> {
+    if (!this.agentSodSchemaPromise) {
+      const executor = client ?? this.pool;
+      this.agentSodSchemaPromise = executor
+        .query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM information_schema.columns
+           WHERE table_schema = 'public'
+             AND (
+               (table_name = 'agent_clients' AND column_name = 'created_by_user_id')
+               OR (table_name = 'change_proposals' AND column_name = 'initiator_user_id')
+             )`
+        )
+        .then((res) => Number(res.rows[0]?.cnt ?? 0) === 2)
+        .catch(() => false);
+    }
+    return this.agentSodSchemaPromise;
   }
 
   private hasLocalDevCredentialsSchema(client?: PoolClient): Promise<boolean> {
@@ -962,6 +1003,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         scopes: parseJsonField<string[]>(r.scopes_json),
         expires_at: toPgIso(r.expires_at),
         revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+        created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
         created_at: toPgIso(r.created_at),
       };
     });
@@ -983,6 +1025,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         scopes: parseJsonField<string[]>(r.scopes_json),
         expires_at: toPgIso(r.expires_at),
         revoked_at: r.revoked_at ? toPgIso(r.revoked_at) : null,
+        created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
         created_at: toPgIso(r.created_at),
       }));
     });
@@ -1220,44 +1263,86 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         pr.environment_id,
       ]);
 
+      const hasSod = await this.hasAgentSodSchema(client);
       await client.query("SAVEPOINT sp_create_proposal");
-      await client.query(
-        `INSERT INTO change_proposals (
-          id, tenant_id, environment_id, agent_id, action_name, action_version,
-          policy_version_id, policy_version, policy_digest, mode, status,
-          terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
-          parameters_json, request_digest, preview_digest, target_set_digest,
-          idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
-        [
-          pr.id,
-          pr.tenant_id,
-          pr.environment_id,
-          pr.agent_id,
-          pr.action_name,
-          pr.action_version,
-          pr.policy_version_id,
-          pr.policy_version,
-          pr.policy_digest,
-          pr.mode,
-          pr.status,
-          pr.terminal_reason,
-          pr.decision_source,
-          pr.reconciliation_required,
-          pr.reconciliation_attempts,
-          canonicalizeJson(pr.parameters),
-          pr.request_digest,
-          pr.preview_digest,
-          pr.target_set_digest,
-          pr.idempotency_key_hash,
-          pr.reason,
-          pr.revision,
-          pr.expires_at,
-          pr.undo_expires_at,
-          pr.created_at,
-          pr.updated_at,
-        ]
-      );
+      if (hasSod) {
+        await client.query(
+          `INSERT INTO change_proposals (
+            id, tenant_id, environment_id, agent_id, initiator_user_id, action_name, action_version,
+            policy_version_id, policy_version, policy_digest, mode, status,
+            terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
+            parameters_json, request_digest, preview_digest, target_set_digest,
+            idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
+          [
+            pr.id,
+            pr.tenant_id,
+            pr.environment_id,
+            pr.agent_id,
+            pr.initiator_user_id ?? null,
+            pr.action_name,
+            pr.action_version,
+            pr.policy_version_id,
+            pr.policy_version,
+            pr.policy_digest,
+            pr.mode,
+            pr.status,
+            pr.terminal_reason,
+            pr.decision_source,
+            pr.reconciliation_required,
+            pr.reconciliation_attempts,
+            canonicalizeJson(pr.parameters),
+            pr.request_digest,
+            pr.preview_digest,
+            pr.target_set_digest,
+            pr.idempotency_key_hash,
+            pr.reason,
+            pr.revision,
+            pr.expires_at,
+            pr.undo_expires_at,
+            pr.created_at,
+            pr.updated_at,
+          ]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO change_proposals (
+            id, tenant_id, environment_id, agent_id, action_name, action_version,
+            policy_version_id, policy_version, policy_digest, mode, status,
+            terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
+            parameters_json, request_digest, preview_digest, target_set_digest,
+            idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
+          [
+            pr.id,
+            pr.tenant_id,
+            pr.environment_id,
+            pr.agent_id,
+            pr.action_name,
+            pr.action_version,
+            pr.policy_version_id,
+            pr.policy_version,
+            pr.policy_digest,
+            pr.mode,
+            pr.status,
+            pr.terminal_reason,
+            pr.decision_source,
+            pr.reconciliation_required,
+            pr.reconciliation_attempts,
+            canonicalizeJson(pr.parameters),
+            pr.request_digest,
+            pr.preview_digest,
+            pr.target_set_digest,
+            pr.idempotency_key_hash,
+            pr.reason,
+            pr.revision,
+            pr.expires_at,
+            pr.undo_expires_at,
+            pr.created_at,
+            pr.updated_at,
+          ]
+        );
+      }
 
       const idemRes = await client.query(
         `INSERT INTO idempotency_records (id, tenant_id, agent_id, action_scope, key_hash, request_fingerprint, proposal_id, created_at)
@@ -1356,14 +1441,17 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async getLatestApproval(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow | null> {
+    const all = await this.listApprovals(tenantId, proposalId);
+    return all[0] ?? null;
+  }
+
+  async listApprovals(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow[]> {
     return this.runInTenantTx(tenantId, async (client) => {
       const res = await client.query(
-        `SELECT * FROM approval_decisions WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at DESC LIMIT 1`,
+        `SELECT * FROM approval_decisions WHERE tenant_id = $1 AND proposal_id = $2 ORDER BY created_at DESC`,
         [tenantId, proposalId]
       );
-      const r = res.rows[0];
-      if (!r) return null;
-      return {
+      return res.rows.map((r) => ({
         id: String(r.id),
         tenant_id: String(r.tenant_id),
         proposal_id: String(r.proposal_id),
@@ -1376,7 +1464,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         consumed_at: r.consumed_at ? toPgIso(r.consumed_at) : null,
         expires_at: toPgIso(r.expires_at),
         created_at: toPgIso(r.created_at),
-      };
+      }));
     });
   }
 
@@ -1447,17 +1535,23 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         }
 
         if (input.consumeApprovalProposalId) {
-          const consumed = input.consumeApprovalId
+          const idsToConsume =
+            input.consumeApprovalIds && input.consumeApprovalIds.length > 0
+              ? input.consumeApprovalIds
+              : input.consumeApprovalId
+                ? [input.consumeApprovalId]
+                : null;
+          const consumed = idsToConsume
             ? await client.query(
                 `UPDATE approval_decisions
                  SET consumed_at = $1
                  WHERE tenant_id = $2
                    AND proposal_id = $3
-                   AND id = $4
+                   AND id = ANY($4::uuid[])
                    AND decision = 'approved'
                    AND consumed_at IS NULL
                    AND expires_at > $1`,
-                [input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.consumeApprovalId]
+                [input.updatedAt, input.tenantId, input.consumeApprovalProposalId, idsToConsume]
               )
             : await client.query(
                 `UPDATE approval_decisions
@@ -1469,7 +1563,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
                    AND expires_at > $1`,
                 [input.updatedAt, input.tenantId, input.consumeApprovalProposalId]
               );
-          if ((consumed.rowCount ?? 0) !== 1) {
+          const expectedCount = idsToConsume ? idsToConsume.length : 1;
+          if ((consumed.rowCount ?? 0) !== expectedCount) {
             throw rollbackSentinel;
           }
         }
@@ -4098,25 +4193,48 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }): Promise<AgentClientRow> {
     return this.runInTenantTx(params.agent.tenant_id, async (client) => {
       const a = params.agent;
+      const hasSod = await this.hasAgentSodSchema(client);
       try {
-        await client.query(
-          `INSERT INTO agent_clients
-           (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
-          [
-            a.id,
-            a.tenant_id,
-            a.environment_id,
-            a.client_id,
-            a.key_id,
-            a.token_hash,
-            a.audience,
-            canonicalizeJson(a.scopes),
-            a.expires_at,
-            a.revoked_at,
-            a.created_at,
-          ]
-        );
+        if (hasSod) {
+          await client.query(
+            `INSERT INTO agent_clients
+             (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_by_user_id, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)`,
+            [
+              a.id,
+              a.tenant_id,
+              a.environment_id,
+              a.client_id,
+              a.key_id,
+              a.token_hash,
+              a.audience,
+              canonicalizeJson(a.scopes),
+              a.expires_at,
+              a.revoked_at,
+              a.created_by_user_id ?? params.actorId,
+              a.created_at,
+            ]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO agent_clients
+             (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
+            [
+              a.id,
+              a.tenant_id,
+              a.environment_id,
+              a.client_id,
+              a.key_id,
+              a.token_hash,
+              a.audience,
+              canonicalizeJson(a.scopes),
+              a.expires_at,
+              a.revoked_at,
+              a.created_at,
+            ]
+          );
+        }
       } catch (err) {
         if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
           throw new HandrailError("STATE_CONFLICT", `Agent client '${a.client_id}' already exists`);
@@ -6920,6 +7038,179 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     if (!(await this.hasRevokedSessionsSchema())) return 0;
     const res = await this.pool.query(`DELETE FROM public.revoked_sessions WHERE expires_at <= $1`, [nowIso]);
     return Number(res.rowCount ?? 0);
+  }
+
+  private mapPgOrgOidcProvider(r: Record<string, unknown>): OrgOidcProviderRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      org_slug: String(r.org_slug),
+      issuer: String(r.issuer),
+      client_id: String(r.client_id),
+      client_secret_enc: r.client_secret_enc ? String(r.client_secret_enc) : null,
+      authorization_endpoint: r.authorization_endpoint ? String(r.authorization_endpoint) : null,
+      token_endpoint: r.token_endpoint ? String(r.token_endpoint) : null,
+      jwks_uri: r.jwks_uri ? String(r.jwks_uri) : null,
+      scopes: String(r.scopes),
+      role_claim: String(r.role_claim),
+      allowed_mfa_acr_values: parseJsonField<string[]>(r.allowed_mfa_acr_values_json),
+      verified_email_domains: parseJsonField<string[]>(r.verified_email_domains_json),
+      enabled: Boolean(r.enabled),
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      updated_by_user_id: r.updated_by_user_id ? String(r.updated_by_user_id) : null,
+      created_at: toPgIso(r.created_at),
+      updated_at: toPgIso(r.updated_at),
+    };
+  }
+
+  async upsertOrgOidcProviderAtomic(params: {
+    provider: Omit<OrgOidcProviderRow, "id" | "created_at" | "updated_at"> & { id?: string };
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrgOidcProviderRow> {
+    if (!(await this.hasOrgOidcSchema())) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Per-organization OIDC provider storage is unavailable; apply migration 018"
+      );
+    }
+    const p = params.provider;
+    return this.runInTenantTx(p.tenant_id, async (client) => {
+      try {
+        const res = await client.query(
+          `INSERT INTO public.org_oidc_providers (
+             id, tenant_id, org_slug, issuer, client_id, client_secret_enc,
+             authorization_endpoint, token_endpoint, jwks_uri, scopes, role_claim,
+             allowed_mfa_acr_values_json, verified_email_domains_json, enabled,
+             created_by_user_id, updated_by_user_id, created_at, updated_at
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$17)
+           ON CONFLICT (tenant_id) DO UPDATE SET
+             org_slug = EXCLUDED.org_slug,
+             issuer = EXCLUDED.issuer,
+             client_id = EXCLUDED.client_id,
+             client_secret_enc = COALESCE(EXCLUDED.client_secret_enc, org_oidc_providers.client_secret_enc),
+             authorization_endpoint = EXCLUDED.authorization_endpoint,
+             token_endpoint = EXCLUDED.token_endpoint,
+             jwks_uri = EXCLUDED.jwks_uri,
+             scopes = EXCLUDED.scopes,
+             role_claim = EXCLUDED.role_claim,
+             allowed_mfa_acr_values_json = EXCLUDED.allowed_mfa_acr_values_json,
+             verified_email_domains_json = EXCLUDED.verified_email_domains_json,
+             enabled = EXCLUDED.enabled,
+             updated_by_user_id = EXCLUDED.updated_by_user_id,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            p.id ?? randomUUID(),
+            p.tenant_id,
+            p.org_slug,
+            p.issuer,
+            p.client_id,
+            p.client_secret_enc,
+            p.authorization_endpoint,
+            p.token_endpoint,
+            p.jwks_uri,
+            p.scopes,
+            p.role_claim,
+            canonicalizeJson(p.allowed_mfa_acr_values),
+            canonicalizeJson(p.verified_email_domains),
+            p.enabled,
+            p.created_by_user_id ?? null,
+            p.updated_by_user_id ?? null,
+            params.nowIso,
+          ]
+        );
+        const saved = this.mapPgOrgOidcProvider(res.rows[0] as Record<string, unknown>);
+        await this.appendAudit(client, {
+          id: randomUUID(),
+          tenant_id: p.tenant_id,
+          aggregate_id: p.tenant_id,
+          event_type: "organization.oidc_provider_configured",
+          actor_id: params.actorId,
+          actor_role: params.actorRole,
+          payload: {
+            org_slug: saved.org_slug,
+            issuer: saved.issuer,
+            client_id: saved.client_id,
+            enabled: saved.enabled,
+            verified_email_domains: saved.verified_email_domains,
+          },
+          occurred_at: params.nowIso,
+        });
+        return saved;
+      } catch (err) {
+        if (typeof err === "object" && err !== null && "code" in err && err.code === "23505") {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "OIDC issuer URL or organization slug is already claimed by another organization"
+          );
+        }
+        throw err;
+      }
+    });
+  }
+
+  async getOrgOidcProvider(tenantId: string): Promise<OrgOidcProviderRow | null> {
+    if (!(await this.hasOrgOidcSchema())) return null;
+    return this.runInTenantTx(tenantId, async (client) => {
+      const res = await client.query(`SELECT * FROM public.org_oidc_providers WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+      return res.rows[0] ? this.mapPgOrgOidcProvider(res.rows[0] as Record<string, unknown>) : null;
+    });
+  }
+
+  async deleteOrgOidcProviderAtomic(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<boolean> {
+    if (!(await this.hasOrgOidcSchema())) return false;
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      const res = await client.query(
+        `DELETE FROM public.org_oidc_providers WHERE tenant_id = $1 RETURNING org_slug, issuer`,
+        [params.tenantId]
+      );
+      if ((res.rowCount ?? 0) === 0) return false;
+      const removed = res.rows[0] as { org_slug: string; issuer: string };
+      await this.appendAudit(client, {
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.oidc_provider_removed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { org_slug: removed.org_slug, issuer: removed.issuer },
+        occurred_at: params.nowIso,
+      });
+      return true;
+    });
+  }
+
+  async lookupOrgOidcProviderBySlug(orgSlug: string): Promise<OrgOidcProviderRow | null> {
+    if (!(await this.hasOrgOidcSchema())) return null;
+    const res = await this.pool.query(`SELECT * FROM public.handrail_lookup_org_oidc_by_slug($1)`, [orgSlug]);
+    return res.rows[0] ? this.mapPgOrgOidcProvider(res.rows[0] as Record<string, unknown>) : null;
+  }
+
+  async lookupOrgOidcProviderByTenant(tenantId: string): Promise<OrgOidcProviderRow | null> {
+    if (!(await this.hasOrgOidcSchema())) return null;
+    const res = await this.pool.query(`SELECT * FROM public.handrail_lookup_org_oidc_by_tenant($1)`, [tenantId]);
+    return res.rows[0] ? this.mapPgOrgOidcProvider(res.rows[0] as Record<string, unknown>) : null;
+  }
+
+  async discoverOrgOidcProviderByEmailDomain(
+    domain: string
+  ): Promise<{ tenant_id: string; org_slug: string; issuer: string } | null> {
+    if (!(await this.hasOrgOidcSchema())) return null;
+    const res = await this.pool.query<{ tenant_id: string; org_slug: string; issuer: string }>(
+      `SELECT tenant_id, org_slug, issuer FROM public.handrail_discover_org_oidc_by_domain($1)`,
+      [domain]
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    return { tenant_id: String(r.tenant_id), org_slug: String(r.org_slug), issuer: String(r.issuer) };
   }
 
   async createLocalDevCredential(params: {
