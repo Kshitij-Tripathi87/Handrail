@@ -7224,7 +7224,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
               canonicalizeJson(p.allowed_mfa_acr_values),
               canonicalizeJson(p.verified_email_domains),
               p.enabled ? 1 : 0,
-              p.updated_by_user_id ?? params.actorId,
+              p.updated_by_user_id ?? null,
               params.nowIso,
               p.tenant_id
             );
@@ -7253,8 +7253,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
               canonicalizeJson(p.allowed_mfa_acr_values),
               canonicalizeJson(p.verified_email_domains),
               p.enabled ? 1 : 0,
-              p.created_by_user_id ?? params.actorId,
-              p.updated_by_user_id ?? params.actorId,
+              p.created_by_user_id ?? null,
+              p.updated_by_user_id ?? null,
               params.nowIso,
               params.nowIso
             );
