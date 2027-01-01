@@ -137,6 +137,45 @@ export interface AuthConfigInfo {
   organization_membership_roles_enabled: boolean;
 }
 
+export interface OrgOidcDiscoveryResponse {
+  sso_enabled: boolean;
+  org_slug: string | null;
+}
+
+export interface OrgOidcProviderInfo {
+  id: string;
+  tenant_id: string;
+  org_slug: string;
+  issuer: string;
+  client_id: string;
+  client_secret_configured: boolean;
+  authorization_endpoint: string | null;
+  token_endpoint: string | null;
+  jwks_uri: string | null;
+  scopes: string;
+  role_claim: string;
+  allowed_mfa_acr_values: string[];
+  verified_email_domains: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertOrgOidcProviderPayload {
+  org_slug: string;
+  issuer: string;
+  client_id: string;
+  client_secret?: string;
+  authorization_endpoint?: string | null;
+  token_endpoint?: string | null;
+  jwks_uri?: string | null;
+  scopes?: string;
+  role_claim?: string;
+  allowed_mfa_acr_values?: string[];
+  verified_email_domains?: string[];
+  enabled?: boolean;
+}
+
 export interface SessionInfo {
   authenticated: boolean;
   id: string;
@@ -604,6 +643,11 @@ export const consoleApi = {
     ),
   registerLocal: (email: string, password: string) =>
     requestJson<LocalAuthResponse>("POST", "/auth/register", { email, password }, true),
+  discoverOrgOidc: (email: string) =>
+    requestJson<OrgOidcDiscoveryResponse>(
+      "GET",
+      `/auth/oidc/discover?email=${encodeURIComponent(email.trim())}`
+    ),
   logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
   listProposals: (status?: ProposalState, environmentId?: string) => {
     const params = new URLSearchParams();
@@ -661,7 +705,13 @@ export const consoleApi = {
       `/v1/change-proposals/${encodeURIComponent(id)}/events`
     ),
   approveProposal: (id: string, previewDigest: string, policyVersion: number, reason: string) =>
-    requestJson<{ proposal_id: string; status: ProposalState }>(
+    requestJson<{
+      proposal_id: string;
+      status: ProposalState;
+      artifact_id?: string;
+      approvals_collected?: number;
+      approvals_required?: number;
+    }>(
       "POST",
       `/v1/change-proposals/${encodeURIComponent(id)}/approve`,
       { preview_digest: previewDigest, policy_version: policyVersion, reason },
@@ -1011,6 +1061,25 @@ export const consoleApi = {
     requestJson<{ notifications: NotificationDeliveryInfo[] }>(
       "GET",
       `/v1/organizations/${encodeURIComponent(orgId)}/notifications`
+    ),
+  getOrgOidcProvider: (orgId: string) =>
+    requestJson<{ provider: OrgOidcProviderInfo | null }>(
+      "GET",
+      `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider`
+    ),
+  upsertOrgOidcProvider: (orgId: string, body: UpsertOrgOidcProviderPayload) =>
+    requestJson<{ provider: OrgOidcProviderInfo }>(
+      "PUT",
+      `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider`,
+      body,
+      true
+    ),
+  deleteOrgOidcProvider: (orgId: string) =>
+    requestJson<{ removed: boolean }>(
+      "DELETE",
+      `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider`,
+      undefined,
+      true
     ),
   getOrganizationUsage: (orgId: string) =>
     requestJson<OrganizationUsageInfo>("GET", `/v1/organizations/${encodeURIComponent(orgId)}/usage`),

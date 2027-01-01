@@ -162,6 +162,11 @@ export function PoliciesPage({
     return computePolicyDiff(baseObj, targetObj);
   }, [versions, diffBaseVersion, diffTargetVersion, selectedEnv?.active_policy_rules, parsedDraft.value]);
 
+  const draftRules = useMemo(() => {
+    const raw = parsedDraft.value?.rules;
+    return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+  }, [parsedDraft.value]);
+
   if (!session) {
     return (
       <div className="space-y-4">
@@ -173,6 +178,14 @@ export function PoliciesPage({
 
   const allowPublish = canPublishPolicies(session);
   const explicitRulesCount = Array.isArray(activeSummary?.rules) ? activeSummary.rules.length : 0;
+
+  const updateDraftRule = (index: number, patch: Record<string, unknown>) => {
+    if (!parsedDraft.value || !Array.isArray(parsedDraft.value.rules)) return;
+    const nextRules = (parsedDraft.value.rules as Array<Record<string, unknown>>).map((rule, idx) =>
+      idx === index ? { ...rule, ...patch } : rule
+    );
+    setRulesText(JSON.stringify({ ...parsedDraft.value, rules: nextRules }, null, 2));
+  };
 
   const handleEnvironmentSwitch = (id: string) => {
     setSelectedEnvId(id);
@@ -609,34 +622,60 @@ export function PoliciesPage({
                         <th className="table-th">Action</th>
                         <th className="table-th">Decision</th>
                         <th className="table-th">Approver role</th>
+                        <th className="table-th">Quorum</th>
+                        <th className="table-th">Creator SoD</th>
                         <th className="table-th">Max rows</th>
                         <th className="table-th">Approval TTL</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {activeSummary.rules.map((r, i) => (
-                        <tr key={`${r.action ?? "rule"}-${i}`} className="table-row">
-                          <td className="table-td font-mono font-medium text-ink">{r.action ?? "*"}</td>
-                          <td className="table-td">
-                            <span
-                              className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
-                                r.decision === "deny"
-                                  ? "border-status-danger-border bg-status-danger-bg text-status-danger"
-                                  : r.decision === "require_approval"
-                                    ? "border-status-warn-border bg-status-warn-bg text-status-warn"
-                                    : "border-status-ok-border bg-status-ok-bg text-status-ok"
-                              }`}
-                            >
-                              {r.decision ?? "deny"}
-                            </span>
-                          </td>
-                          <td className="table-td font-mono text-ink-secondary">{r.approver_role ?? "—"}</td>
-                          <td className="table-td tabular-nums text-ink-secondary">{r.max_rows_override ?? 1}</td>
-                          <td className="table-td tabular-nums text-ink-secondary">
-                            {r.approval_ttl_seconds ? `${r.approval_ttl_seconds}s` : "—"}
-                          </td>
-                        </tr>
-                      ))}
+                      {activeSummary.rules.map((r, i) => {
+                        const minApprovals = typeof r.min_approvals === "number" ? r.min_approvals : 1;
+                        const creatorSod = r.enforce_creator_sod === true;
+                        return (
+                          <tr key={`${r.action ?? "rule"}-${i}`} className="table-row">
+                            <td className="table-td font-mono font-medium text-ink">{r.action ?? "*"}</td>
+                            <td className="table-td">
+                              <span
+                                className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                  r.decision === "deny"
+                                    ? "border-status-danger-border bg-status-danger-bg text-status-danger"
+                                    : r.decision === "require_approval"
+                                      ? "border-status-warn-border bg-status-warn-bg text-status-warn"
+                                      : "border-status-ok-border bg-status-ok-bg text-status-ok"
+                                }`}
+                              >
+                                {r.decision ?? "deny"}
+                              </span>
+                            </td>
+                            <td className="table-td font-mono text-ink-secondary">{r.approver_role ?? "—"}</td>
+                            <td className="table-td tabular-nums">
+                              <span
+                                className={
+                                  minApprovals > 1
+                                    ? "inline-flex rounded-md border border-accent-border bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent-ink"
+                                    : "text-ink-secondary"
+                                }
+                              >
+                                {minApprovals > 1 ? `${minApprovals} distinct` : "1"}
+                              </span>
+                            </td>
+                            <td className="table-td">
+                              {creatorSod ? (
+                                <span className="inline-flex rounded-md border border-status-ok-border bg-status-ok-bg px-2 py-0.5 text-[11px] font-medium text-status-ok">
+                                  Enforced
+                                </span>
+                              ) : (
+                                <span className="text-ink-muted">Off</span>
+                              )}
+                            </td>
+                            <td className="table-td tabular-nums text-ink-secondary">{r.max_rows_override ?? 1}</td>
+                            <td className="table-td tabular-nums text-ink-secondary">
+                              {r.approval_ttl_seconds ? `${r.approval_ttl_seconds}s` : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -662,6 +701,74 @@ export function PoliciesPage({
                   <span className="text-[11px] text-ink-muted">Matches active v{selectedEnv?.active_policy_version ?? 0}</span>
                 )}
               </div>
+              {allowPublish && draftRules.length > 0 && (
+                <div
+                  aria-label="Approval governance controls"
+                  className="rounded-lg border border-hairline bg-surface-subtle p-3 space-y-2.5 text-[12px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-ink">Approval Quorum &amp; Separation of Duties</span>
+                    <span className="text-[11px] text-ink-muted">Syncs live with JSON</span>
+                  </div>
+                  <div className="space-y-2">
+                    {draftRules.map((rule, idx) => {
+                      const actionLabel = typeof rule.action === "string" ? rule.action : `rule #${idx + 1}`;
+                      const roleVal = typeof rule.approver_role === "string" ? rule.approver_role : "reviewer";
+                      const quorumVal = typeof rule.min_approvals === "number" ? rule.min_approvals : 1;
+                      const sodVal = rule.enforce_creator_sod === true;
+                      return (
+                        <div
+                          key={`${actionLabel}-${idx}`}
+                          className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded-md border border-hairline bg-surface px-2.5 py-2"
+                        >
+                          <span className="sm:col-span-4 font-mono text-[11.5px] font-medium text-ink truncate">
+                            {actionLabel}
+                          </span>
+                          <label className="sm:col-span-3 flex items-center gap-1.5 text-[11px] text-ink-muted">
+                            <span className="sr-only">Approver role for {actionLabel}</span>
+                            <select
+                              aria-label={`Approver role for ${actionLabel}`}
+                              value={roleVal}
+                              onChange={(e) => updateDraftRule(idx, { approver_role: e.target.value })}
+                              className="field-select h-7 w-full text-[11.5px]"
+                            >
+                              <option value="reviewer">reviewer</option>
+                              <option value="security_admin">security_admin</option>
+                              <option value="org_owner">org_owner</option>
+                            </select>
+                          </label>
+                          <label className="sm:col-span-2 flex items-center gap-1.5 text-[11px] text-ink-muted">
+                            <span className="sr-only">Approval quorum for {actionLabel}</span>
+                            <select
+                              aria-label={`Approval quorum for ${actionLabel}`}
+                              value={String(quorumVal)}
+                              onChange={(e) =>
+                                updateDraftRule(idx, { min_approvals: Number.parseInt(e.target.value, 10) || 1 })
+                              }
+                              className="field-select h-7 w-full text-[11.5px] tabular-nums"
+                            >
+                              <option value="1">1 approver</option>
+                              <option value="2">2 distinct</option>
+                              <option value="3">3 distinct</option>
+                            </select>
+                          </label>
+                          <label className="sm:col-span-3 flex items-center justify-end gap-1.5 text-[11.5px] text-ink-secondary cursor-pointer">
+                            <input
+                              type="checkbox"
+                              aria-label={`Enforce creator SoD for ${actionLabel}`}
+                              checked={sodVal}
+                              onChange={(e) => updateDraftRule(idx, { enforce_creator_sod: e.target.checked })}
+                              className="rounded border-border-strong"
+                            />
+                            <span>Creator SoD</span>
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <textarea
                 id="pol-json"
                 rows={15}

@@ -58,6 +58,14 @@ export function canViewBilling(session: SessionInfo | null): boolean {
   return hasPermission(session, "billing.read");
 }
 
+export function canReadOrganization(session: SessionInfo | null): boolean {
+  return hasPermission(session, "org.read");
+}
+
+export function canManageOrgOidc(session: SessionInfo | null): boolean {
+  return hasPermission(session, "org.manage_ownership");
+}
+
 export function canTriggerDemo(session: SessionInfo | null): boolean {
   return hasAnyRole(session, "developer", "reviewer", "policy_admin", "security_admin", "org_owner");
 }
