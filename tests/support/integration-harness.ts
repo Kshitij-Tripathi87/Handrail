@@ -270,6 +270,7 @@ export async function createFullPilotHarness(
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/012_alerts_and_incidents.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/013_developer_role_and_session_revocation.sql"), "utf8"));
   cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/014_alert_signals_worker_health_and_tenant_fks.sql"), "utf8"));
+  cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite/015_auth_rate_limits.sql"), "utf8"));
 
   const mainTok = generateAgentToken("ag1");
   const readOnlyTok = generateAgentToken("ag2");
@@ -478,6 +479,7 @@ export async function createFullPilotHarness(
       service,
       cookieSecret: "test-cookie-secret-do-not-use-in-prod",
       csrfSecret: "test-csrf-secret-do-not-use-in-prod",
+      now: () => clock.nowMs(),
       edgeTokensByToken: {
         [edgeToken]: { edgeId, tenantId: tenantAId, environmentId: stagingEnvId },
       },

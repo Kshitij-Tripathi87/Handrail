@@ -72,6 +72,7 @@ export function registerEdgeRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/edge/v1/work/stream", async (req, reply) => {
     const edge = await requireEdge(req);
+    await opts.service.assertEdgeOrganizationActive(edge.tenantId, "open Edge work stream");
     reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",

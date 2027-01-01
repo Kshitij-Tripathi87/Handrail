@@ -125,6 +125,8 @@ export interface ControlPlaneAppOptions {
   service: ControlPlaneService;
   cookieSecret: string;
   csrfSecret: string;
+  /** Optional deterministic epoch-ms clock shared across session, rate-limit, quota, and OIDC checks. */
+  now?: () => number;
   edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string; shadowOnly?: boolean }>;
   oidc?: OidcConfig;
   telemetry?: HandrailTelemetry;
@@ -142,8 +144,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
   const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
-  // OIDC and session timing share the configured clock; production defaults to wall time.
-  const clockNow = () => opts.oidc?.now?.() ?? Date.now();
+  // OIDC, session, quota, and rate-limit timing share the configured clock; production defaults to wall time.
+  const clockNow = () => opts.now?.() ?? opts.oidc?.now?.() ?? Date.now();
   const nowDate = () => new Date(clockNow());
   const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
   const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
@@ -213,6 +215,25 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
   }
 
+  async function revokeAllUserSessions(tenantId: string, userId: string, reason: string): Promise<void> {
+    if (!opts.store.revokeUserSessions) return;
+    const nowMs = clockNow();
+    const existingWatermarkMs = opts.store.getUserSessionsRevokedBefore
+      ? await opts.store.getUserSessionsRevokedBefore(tenantId, userId, new Date(nowMs).toISOString())
+      : null;
+    // Monotonic watermark: if a same-millisecond re-login bumped issuedAtMs past an earlier
+    // watermark, advance the new watermark so every prior session is strictly invalidated.
+    const effectiveRevokedAtMs =
+      existingWatermarkMs !== null ? Math.max(nowMs, existingWatermarkMs + 1) : nowMs;
+    await opts.store.revokeUserSessions({
+      tenantId,
+      userId,
+      reason,
+      revokedAtIso: new Date(effectiveRevokedAtMs).toISOString(),
+      expiresAtIso: new Date(effectiveRevokedAtMs + 30 * 60 * 1000).toISOString(),
+    });
+  }
+
   async function isHumanSessionRevoked(sessionId: string | undefined): Promise<boolean> {
     if (!sessionId || typeof sessionId !== "string") return false;
     const nowMs = clockNow();
@@ -231,8 +252,29 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     return false;
   }
 
-  function assertAuthRateLimit(bucketKey: string, maxRequests: number, windowMs: number): void {
+  async function assertAuthRateLimit(bucketKey: string, maxRequests: number, windowMs: number): Promise<void> {
     const nowMs = clockNow();
+    // Prefer durable multi-replica token bucket when auth_rate_limits table is available.
+    if (opts.store.consumeAuthRateLimit) {
+      const durable = await opts.store.consumeAuthRateLimit({
+        bucketKey,
+        capacity: maxRequests,
+        refillPerSecond: maxRequests / Math.max(1, windowMs / 1000),
+        cost: 1,
+        nowMs,
+      });
+      if (durable !== null) {
+        if (!durable.allowed) {
+          throw new HandrailError(
+            "RATE_LIMITED",
+            "Too many authentication attempts; please wait before retrying",
+            { retry_after_ms: Math.max(1_000, durable.retryAfterMs) }
+          );
+        }
+        return;
+      }
+    }
+
     const cutoff = nowMs - windowMs;
     const existing = authRateBuckets.get(bucketKey) ?? [];
     const recent = existing.filter((ts) => ts > cutoff);
@@ -255,6 +297,49 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
         }
       }
     }
+  }
+
+  async function assertTenantMutationRateLimit(
+    tenantId: string,
+    bucketKey: string,
+    capacity: number,
+    refillPerSecond: number
+  ): Promise<void> {
+    const nowMs = clockNow();
+    const decision = await opts.store.consumeRateLimit({
+      tenantId,
+      bucketKey,
+      capacity,
+      refillPerSecond,
+      cost: 1,
+      nowMs,
+    });
+    if (!decision.allowed) {
+      throw new HandrailError(
+        "RATE_LIMITED",
+        "Too many sensitive control-plane requests; please retry shortly",
+        { retry_after_ms: Math.max(1_000, decision.retryAfterMs) }
+      );
+    }
+  }
+
+  async function resolveFreshSessionIssuedAtMs(
+    tenantId: string | undefined,
+    userId: string | undefined,
+    nowMs: number
+  ): Promise<number> {
+    if (!tenantId || !userId || !opts.store.getUserSessionsRevokedBefore) {
+      return nowMs;
+    }
+    const revokedBeforeMs = await opts.store.getUserSessionsRevokedBefore(
+      tenantId,
+      userId,
+      new Date(nowMs).toISOString()
+    );
+    if (revokedBeforeMs !== null && nowMs <= revokedBeforeMs) {
+      return revokedBeforeMs + 1;
+    }
+    return nowMs;
   }
   const csrfUserInfo = (req: FastifyRequest): string =>
     req.cpSession?.identityId ?? req.cpSession?.subject ?? req.cpSession?.userId ?? "anonymous";
@@ -397,6 +482,16 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     }
     if (await isHumanSessionRevoked(sess.sessionId)) {
       throw new HandrailError("UNAUTHENTICATED", "Human session has been revoked; please sign in again");
+    }
+    if (opts.store.getUserSessionsRevokedBefore) {
+      const revokedBeforeMs = await opts.store.getUserSessionsRevokedBefore(
+        sess.tenantId,
+        sess.userId,
+        new Date(nowMs).toISOString()
+      );
+      if (revokedBeforeMs !== null && (sess.issuedAtMs ?? 0) <= revokedBeforeMs) {
+        throw new HandrailError("UNAUTHENTICATED", "Human session has been revoked; please sign in again");
+      }
     }
 
     if (isProd) {
@@ -757,8 +852,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
     requireCsrf,
     csrfUserInfo,
     revokeHumanSession,
+    revokeAllUserSessions,
     isHumanSessionRevoked,
+    resolveFreshSessionIssuedAtMs,
     assertAuthRateLimit,
+    assertTenantMutationRateLimit,
     requireEdge,
     recordUsageEventSafe,
   };

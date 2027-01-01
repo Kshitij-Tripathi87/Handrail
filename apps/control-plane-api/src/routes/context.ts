@@ -146,8 +146,20 @@ export interface ControlPlaneRouteContext {
   requireCsrf: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   csrfUserInfo: (req: FastifyRequest) => string;
   revokeHumanSession: (session: HumanSession | undefined, reason: string) => Promise<void>;
+  revokeAllUserSessions: (tenantId: string, userId: string, reason: string) => Promise<void>;
   isHumanSessionRevoked: (sessionId: string | undefined) => Promise<boolean>;
-  assertAuthRateLimit: (bucketKey: string, maxRequests: number, windowMs: number) => void;
+  resolveFreshSessionIssuedAtMs: (
+    tenantId: string | undefined,
+    userId: string | undefined,
+    nowMs: number
+  ) => Promise<number>;
+  assertAuthRateLimit: (bucketKey: string, maxRequests: number, windowMs: number) => Promise<void>;
+  assertTenantMutationRateLimit: (
+    tenantId: string,
+    bucketKey: string,
+    capacity: number,
+    refillPerSecond: number
+  ) => Promise<void>;
   requireEdge: (req: FastifyRequest) => Promise<EdgeIdentityContext>;
   recordUsageEventSafe: (params: UsageEventRecordInput) => Promise<void>;
 }

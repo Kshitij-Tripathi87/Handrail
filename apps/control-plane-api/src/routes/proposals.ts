@@ -1,10 +1,19 @@
 import type { FastifyInstance } from "fastify";
-import { HandrailError, ProposalState } from "@handrail/contracts";
-import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
+import { assertHumanPermission, HandrailError, ProposalState } from "@handrail/contracts";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
-  const { opts, telemetry, wakeupHub, clockNow, requireAgent, requireHuman, requireCsrf, recordUsageEventSafe } = ctx;
+  const {
+    opts,
+    telemetry,
+    wakeupHub,
+    clockNow,
+    requireAgent,
+    requireHuman,
+    requireCsrf,
+    assertTenantMutationRateLimit,
+    recordUsageEventSafe,
+  } = ctx;
 
   // ---------------------------------------------------------------------------
   // Northbound Change Proposals API (Handbook §7.3)
@@ -107,6 +116,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
 
   app.get("/v1/change-proposals", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "proposals.read", "list change proposals");
     const q = req.query as { status?: string; environment_id?: string };
     let status: ProposalState | undefined;
     if (q.status) {
@@ -138,6 +148,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
       });
     }
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "proposals.read", "view proposal details");
     return opts.service.getProposalDetails(human.tenantId, id);
   });
 
@@ -152,6 +163,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
       agentScope = { agentId: agent.id, environmentId: agent.environmentId };
     } else {
       const human = await requireHuman(req);
+      assertHumanPermission(human.roles ?? [human.role], "proposals.read", "view proposal audit events");
       tenantId = human.tenantId;
     }
     if (q.cursor !== undefined || q.limit !== undefined) {
@@ -184,9 +196,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can cancel proposals as an administrator");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "proposals.reconcile", "cancel proposals as an administrator");
     return opts.service.cancelProposal({ tenantId: human.tenantId, id: human.id, role: "security_admin" }, id);
   });
 
@@ -195,6 +205,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireWriteAuthority: true });
+      await assertTenantMutationRateLimit(human.tenantId, `approve:${human.id}`, 30, 0.5);
       const { id } = req.params as { id: string };
       const res = await opts.service.approveProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_approved_total");
@@ -215,6 +226,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `reject:${human.id}`, 30, 0.5);
       const { id } = req.params as { id: string };
       const res = await opts.service.rejectProposal(human, id, req.body);
       telemetry.inc("handrail_proposals_rejected_total");
@@ -227,6 +239,7 @@ export function registerProposalRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const human = await requireHuman(req, { requireWriteAuthority: true });
+      await assertTenantMutationRateLimit(human.tenantId, `undo:${human.id}`, 20, 0.25);
       const { id } = req.params as { id: string };
       const res = await opts.service.requestUndo(human, id, req.body);
       telemetry.inc("handrail_undo_requested_total");

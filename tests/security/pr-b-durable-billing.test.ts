@@ -50,6 +50,7 @@ describe("PR-B durable billing, Razorpay lifecycle, atomic seat caps & quota res
       service: harness.service,
       cookieSecret: randomBytes(24).toString("hex"),
       csrfSecret: randomBytes(24).toString("hex"),
+      now: () => harness.clock.nowMs(),
       subscriptionManager: subMgr,
     });
     const login = async (username: string) => {

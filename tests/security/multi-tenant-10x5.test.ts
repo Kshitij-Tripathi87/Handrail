@@ -151,6 +151,7 @@ describe("Multi-Tenant 10×5 Security & RBAC Qualification Harness (50 Identitie
       "012_alerts_and_incidents.sql",
       "013_developer_role_and_session_revocation.sql",
       "014_alert_signals_worker_health_and_tenant_fks.sql",
+      "015_auth_rate_limits.sql",
     ];
     for (const mig of sqliteMigrations) {
       cpDb.exec(readFileSync(resolve(ROOT, "db/sqlite", mig), "utf8"));

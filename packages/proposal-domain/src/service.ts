@@ -254,6 +254,7 @@ export class ControlPlaneService {
       if (!agent.scopes.includes(requiredScope)) {
         throw new HandrailError("FORBIDDEN", `Agent token lacks required scope '${requiredScope}'`);
       }
+      await this.assertOrganizationActiveForOperations(agent.tenant_id, "authenticate agent credentials");
       return {
         id: agent.id,
         tenantId: agent.tenant_id,
@@ -290,6 +291,7 @@ export class ControlPlaneService {
     if (!del.scopes.includes(requiredScope) || !rootAgent.scopes.includes(requiredScope)) {
       throw new HandrailError("FORBIDDEN", `Delegation token lacks required scope '${requiredScope}'`);
     }
+    await this.assertOrganizationActiveForOperations(del.tenant_id, "authenticate delegated agent credentials");
     const callCheck = await this.store.incrementDelegationCall(del.tenant_id, del.id);
     if (!callCheck.ok) {
       throw new HandrailError("FORBIDDEN", `Delegation call budget exhausted (${callCheck.maxCalls} max calls)`);
@@ -745,13 +747,43 @@ export class ControlPlaneService {
     };
   }
 
+  private satisfiesRequiredApproverRole(roles: readonly string[], requiredRole: string): boolean {
+    const normalized = requiredRole.trim();
+    if (normalized === "reviewer") {
+      return hasHumanPermission(roles, "proposals.review");
+    }
+    if (normalized === "security_admin") {
+      return roles.includes("security_admin") || roles.includes("org_owner");
+    }
+    if (normalized === "org_owner") {
+      return roles.includes("org_owner");
+    }
+    if (normalized === "policy_admin") {
+      return roles.includes("policy_admin") || roles.includes("org_owner");
+    }
+    return false;
+  }
+
+  private async stampUserSessionRevocationWatermark(
+    tenantId: string,
+    userId: string,
+    reason: string,
+    nowIso: string
+  ): Promise<void> {
+    if (!this.store.revokeUserSessions) return;
+    const nowMs = Date.parse(nowIso);
+    const expiresAtIso = new Date((Number.isFinite(nowMs) ? nowMs : this.now().getTime()) + 30 * 60 * 1000).toISOString();
+    await this.store.revokeUserSessions({
+      tenantId,
+      userId,
+      reason,
+      revokedAtIso: nowIso,
+      expiresAtIso,
+    });
+  }
+
   async approveProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
-      throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege");
-    }
-    if (!human.mfaVerified) {
-      throw new HandrailError("FORBIDDEN", "MFA step-up verification required for approval");
-    }
+    this.assertHumanPermissionForAction(human, "proposals.review", "approve proposals", { requireFreshMfa: true });
 
     const parsed = ApproveProposalRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -769,6 +801,15 @@ export class ControlPlaneService {
       throw new HandrailError("FORBIDDEN", "Environment is locked to shadow-only mode; approvals are disabled");
     }
     const activePolicy = await this.store.getActivePolicyVersion(human.tenantId, proposal.environment_id);
+    const matchedRule = activePolicy?.rules.rules.find((r) => r.action === proposal.action_name);
+    const requiredApproverRole = matchedRule?.approver_role ?? "reviewer";
+    const humanRoles = human.roles && human.roles.length > 0 ? human.roles : [human.role];
+    if (!this.satisfiesRequiredApproverRole(humanRoles, requiredApproverRole)) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Policy requires '${requiredApproverRole}' role to approve '${proposal.action_name}'`
+      );
+    }
     const now = this.now();
 
     assertValidTransition({
@@ -829,6 +870,7 @@ export class ControlPlaneService {
           artifact_id: artifact.artifact_id,
           preview_digest: parsed.data.preview_digest,
           policy_version: parsed.data.policy_version,
+          required_approver_role: requiredApproverRole,
         },
         occurred_at: nowIso,
       },
@@ -840,9 +882,7 @@ export class ControlPlaneService {
   }
 
   async rejectProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
-      throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege");
-    }
+    this.assertHumanPermissionForAction(human, "proposals.review", "reject proposals");
     const parsed = RejectProposalRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", "Rejection reason is required", parsed.error.issues);
@@ -1057,6 +1097,64 @@ export class ControlPlaneService {
       });
     }
 
+    // Re-verify live reviewer status and policy-required approver_role before dispatching APPLY
+    // so a suspended/revoked or demoted reviewer's in-flight approvals cannot execute.
+    const requiredApproverRole =
+      activePolicy.rules.rules.find((r) => r.action === proposal.action_name)?.approver_role ?? "reviewer";
+    const liveMember = this.store.getMemberById
+      ? await this.store.getMemberById(agent.tenantId, approval.reviewer_id, nowIso)
+      : null;
+    if (liveMember) {
+      if (liveMember.membership_status !== "active" || liveMember.user_status !== "active") {
+        return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
+          approval_id: approval.id,
+          reviewer_id: approval.reviewer_id,
+        });
+      }
+      let liveRoles: string[] = liveMember.roles;
+      if (liveRoles.length === 0 && liveMember.membership_id === null) {
+        const legacyUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
+        if (legacyUser && legacyUser.status === "active") {
+          const historicalBindings = this.store.listMemberRoles
+            ? await this.store.listMemberRoles(agent.tenantId, approval.reviewer_id)
+            : [];
+          if (historicalBindings.length === 0) {
+            liveRoles = [legacyUser.role];
+          }
+        }
+      }
+      if (!this.satisfiesRequiredApproverRole(liveRoles, requiredApproverRole)) {
+        return rejectDispatch(
+          "FORBIDDEN",
+          `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
+          {
+            approval_id: approval.id,
+            reviewer_id: approval.reviewer_id,
+            required_approver_role: requiredApproverRole,
+          }
+        );
+      }
+    } else {
+      const liveUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
+      if (!liveUser || liveUser.status !== "active") {
+        return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
+          approval_id: approval.id,
+          reviewer_id: approval.reviewer_id,
+        });
+      }
+      if (!this.satisfiesRequiredApproverRole([liveUser.role], requiredApproverRole)) {
+        return rejectDispatch(
+          "FORBIDDEN",
+          `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
+          {
+            approval_id: approval.id,
+            reviewer_id: approval.reviewer_id,
+            required_approver_role: requiredApproverRole,
+          }
+        );
+      }
+    }
+
     const approvalExpiresAtMs = Date.parse(approval.expires_at);
     if (!Number.isFinite(approvalExpiresAtMs) || now.getTime() >= approvalExpiresAtMs) {
       return rejectDispatch("PROPOSAL_EXPIRED", "Approval decision has expired", {
@@ -1229,9 +1327,7 @@ export class ControlPlaneService {
   }
 
   async requestUndo(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (!hasAuthenticatedHumanRole(human, "reviewer", "org_owner", "security_admin")) {
-      throw new HandrailError("FORBIDDEN", "Human lacks reviewer privilege for undo");
-    }
+    this.assertHumanPermissionForAction(human, "proposals.review", "request undo");
     const parsed = UndoProposalRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", "Undo reason is required", parsed.error.issues);
@@ -1310,9 +1406,7 @@ export class ControlPlaneService {
   }
 
   async reconcileProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can resolve reconciliation");
-    }
+    this.assertHumanPermissionForAction(human, "proposals.reconcile", "resolve reconciliation");
     const parsed = ReconcileProposalRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", "Invalid reconciliation payload", parsed.error.issues);
@@ -1359,9 +1453,7 @@ export class ControlPlaneService {
   }
 
   async publishPolicy(human: AuthenticatedHuman, environmentId: string, rawRules: unknown) {
-    if (!hasAuthenticatedHumanRole(human, "policy_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Policy publication requires policy_admin or org_owner");
-    }
+    this.assertHumanPermissionForAction(human, "policies.publish", "publish policies");
     const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
     if (!env) throw new HandrailError("NOT_FOUND", "Environment not found");
 
@@ -1405,9 +1497,7 @@ export class ControlPlaneService {
   }
 
   async setKillSwitch(human: AuthenticatedHuman, environmentId: string, active: boolean, reason: string) {
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Kill switch requires security_admin or org_owner");
-    }
+    this.assertHumanPermissionForAction(human, "environments.manage", "toggle kill switch");
     const env = await this.store.getEnvironmentById(human.tenantId, environmentId);
     if (!env) throw new HandrailError("NOT_FOUND", "Environment not found");
 
@@ -1433,16 +1523,12 @@ export class ControlPlaneService {
   }
 
   async listDeadLetterOutbox(human: AuthenticatedHuman, limit = 100) {
-    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Dead-letter inspection requires auditor, security_admin, or org_owner");
-    }
+    this.assertHumanPermissionForAction(human, "outbox.read", "inspect dead-letter outbox tasks");
     return this.store.listDeadLetterOutbox(human.tenantId, limit);
   }
 
   async replayDeadLetterOutbox(human: AuthenticatedHuman, outboxId: string, reason: string) {
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Dead-letter replay requires security_admin or org_owner");
-    }
+    this.assertHumanPermissionForAction(human, "outbox.replay", "replay dead-letter outbox tasks");
     if (!reason || reason.trim().length < 3) {
       throw new HandrailError("INVALID_REQUEST", "Operator reason is required to replay a dead-letter outbox task");
     }
@@ -2131,7 +2217,12 @@ export class ControlPlaneService {
     return out;
   }
 
+  async assertEdgeOrganizationActive(tenantId: string, operationLabel = "stream Edge work"): Promise<void> {
+    await this.assertOrganizationActiveForOperations(tenantId, operationLabel);
+  }
+
   async edgeFetchBundle(tenantId: string, environmentId: string): Promise<SignedPolicyBundle> {
+    await this.assertOrganizationActiveForOperations(tenantId, "fetch Edge policy bundles");
     const env = await this.store.getEnvironmentById(tenantId, environmentId);
     if (!env) throw new HandrailError("NOT_FOUND", "Environment not found");
     const policy = await this.store.getActivePolicyVersion(tenantId, environmentId);
@@ -2194,6 +2285,7 @@ export class ControlPlaneService {
     shadowOnly = false
   ): Promise<EdgeTaskAssignment | null> {
     if (!edgeId) throw new HandrailError("INVALID_REQUEST", "Edge identity is required to claim work");
+    await this.assertOrganizationActiveForOperations(tenantId, "claim Edge work");
     const env = await this.store.getEnvironmentById(tenantId, environmentId);
     if (!env) {
       throw new HandrailError("NOT_FOUND", "Edge environment does not exist");
@@ -3276,12 +3368,7 @@ export class ControlPlaneService {
   }
 
   private assertOrgAdminWithFreshMfa(human: AuthenticatedHuman, actionLabel: string): void {
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin")) {
-      throw new HandrailError("FORBIDDEN", `Only org_owner or security_admin can ${actionLabel}`);
-    }
-    if (!human.mfaVerified) {
-      throw new HandrailError("FORBIDDEN", `Fresh MFA verification is required to ${actionLabel}`);
-    }
+    this.assertHumanPermissionForAction(human, "org.manage_members", actionLabel, { requireFreshMfa: true });
   }
 
   private assertHumanPermissionForAction(
@@ -3385,8 +3472,13 @@ export class ControlPlaneService {
     if (!parsed.success) {
       throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid invitation request");
     }
-    if (parsed.data.roles.includes("org_owner") && !hasAuthenticatedHumanRole(human, "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only an existing org_owner may invite another org_owner");
+    const ownerOnlyInviteRoles: HumanRbacRole[] = ["org_owner", "security_admin", "policy_admin"];
+    const restrictedInviteRole = parsed.data.roles.find((r) => ownerOnlyInviteRoles.includes(r));
+    if (restrictedInviteRole && !hasAuthenticatedHumanPermission(human, "org.manage_ownership")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Only an org_owner may invite members with the privileged '${restrictedInviteRole}' role`
+      );
     }
 
     // Rate-limit invitation issuance per tenant to prevent abuse/enumeration (Master Plan §5)
@@ -3435,9 +3527,7 @@ export class ControlPlaneService {
 
   async listInvitations(human: AuthenticatedHuman, orgOrTenantId: string, cursor?: string, limit?: number) {
     await this.assertTenantOrgMatch(human, orgOrTenantId);
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
-      throw new HandrailError("FORBIDDEN", "Insufficient role to list organization invitations");
-    }
+    this.assertHumanPermissionForAction(human, "audit.export", "list organization invitations");
     if (!this.store.listInvitations) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Invitation storage is unavailable");
     }
@@ -3511,13 +3601,19 @@ export class ControlPlaneService {
     if (!this.store.updateMemberStatusAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Member storage is unavailable");
     }
+    const ownerOnlyRoles: HumanRbacRole[] = ["org_owner", "security_admin", "policy_admin"];
     if (this.store.getMemberById) {
       const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
       if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
-      if (target.roles.includes("org_owner") && !hasAuthenticatedHumanRole(human, "org_owner")) {
-        throw new HandrailError("FORBIDDEN", "Only an org_owner can suspend, revoke, or reactivate an org_owner");
+      const protectedRole = target.roles.find((r) => ownerOnlyRoles.includes(r));
+      if (protectedRole && !hasAuthenticatedHumanPermission(human, "org.manage_ownership")) {
+        throw new HandrailError(
+          "FORBIDDEN",
+          `Only an org_owner can suspend, revoke, or reactivate a member holding '${protectedRole}'`
+        );
       }
     }
+    const nowIso = this.now().toISOString();
     const member = await this.store.updateMemberStatusAtomic({
       tenantId: human.tenantId,
       memberId,
@@ -3525,8 +3621,16 @@ export class ControlPlaneService {
       reason: parsed.data.reason,
       actorId: human.id,
       actorRole: human.role,
-      nowIso: this.now().toISOString(),
+      nowIso,
     });
+    if (parsed.data.status !== "active") {
+      await this.stampUserSessionRevocationWatermark(
+        human.tenantId,
+        member.user_id,
+        `member_${parsed.data.status}`,
+        nowIso
+      );
+    }
     return { member };
   }
 
@@ -3551,16 +3655,33 @@ export class ControlPlaneService {
     if (!this.store.getMemberById || !this.store.replaceMemberRolesAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Role storage is unavailable");
     }
-    const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+    const nowIso = this.now().toISOString();
+    const target = await this.store.getMemberById(human.tenantId, memberId, nowIso);
     if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
 
-    const touchesOwner =
-      parsed.data.roles.includes("org_owner") || target.roles.includes("org_owner");
-    if (touchesOwner && !hasAuthenticatedHumanRole(human, "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only an org_owner can grant or remove the org_owner role");
+    // Block self-privilege escalation: no administrator may unilaterally grant themselves new roles.
+    const selfAddedRole =
+      target.user_id === human.id ? parsed.data.roles.find((r) => !target.roles.includes(r)) : undefined;
+    if (selfAddedRole) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Self-privilege escalation is forbidden; another authorized administrator must grant '${selfAddedRole}'`
+      );
     }
 
-    return this.store.replaceMemberRolesAtomic({
+    // Separation-of-duties boundary: only org_owner can grant or remove org_owner, security_admin, or policy_admin.
+    const ownerOnlyRoles: HumanRbacRole[] = ["org_owner", "security_admin", "policy_admin"];
+    const restrictedRole =
+      parsed.data.roles.find((r) => ownerOnlyRoles.includes(r)) ??
+      target.roles.find((r) => ownerOnlyRoles.includes(r));
+    if (restrictedRole && !hasAuthenticatedHumanPermission(human, "org.manage_ownership")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Only an org_owner can grant or remove the privileged '${restrictedRole}' role`
+      );
+    }
+
+    const res = await this.store.replaceMemberRolesAtomic({
       tenantId: human.tenantId,
       userId: target.user_id,
       roles: parsed.data.roles,
@@ -3568,8 +3689,13 @@ export class ControlPlaneService {
       expiresAt: parsed.data.expires_at ?? null,
       actorId: human.id,
       actorRole: human.role,
-      nowIso: this.now().toISOString(),
+      nowIso,
     });
+    const removedAnyRole = target.roles.some((r) => !parsed.data.roles.includes(r));
+    if (removedAnyRole) {
+      await this.stampUserSessionRevocationWatermark(human.tenantId, target.user_id, "member_roles_reduced", nowIso);
+    }
+    return res;
   }
 
   async revokeMemberRole(
@@ -3585,8 +3711,12 @@ export class ControlPlaneService {
     if (!parsedRole.success) {
       throw new HandrailError("INVALID_REQUEST", `Role '${rawRoleKey}' is not a valid human role`);
     }
-    if (parsedRole.data === "org_owner" && !hasAuthenticatedHumanRole(human, "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only an org_owner can revoke the org_owner role");
+    const ownerOnlyRoles: HumanRbacRole[] = ["org_owner", "security_admin", "policy_admin"];
+    if (ownerOnlyRoles.includes(parsedRole.data) && !hasAuthenticatedHumanPermission(human, "org.manage_ownership")) {
+      throw new HandrailError(
+        "FORBIDDEN",
+        `Only an org_owner can revoke the privileged '${parsedRole.data}' role`
+      );
     }
     const parsedBody = RevokeMemberRoleRequestSchema.safeParse(rawBody ?? {});
     if (!parsedBody.success) {
@@ -3595,25 +3725,33 @@ export class ControlPlaneService {
     if (!this.store.getMemberById || !this.store.revokeMemberRoleAtomic) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Role storage is unavailable");
     }
-    const target = await this.store.getMemberById(human.tenantId, memberId, this.now().toISOString());
+    const nowIso = this.now().toISOString();
+    const target = await this.store.getMemberById(human.tenantId, memberId, nowIso);
     if (!target) throw new HandrailError("NOT_FOUND", "Organization member not found");
 
-    return this.store.revokeMemberRoleAtomic({
+    const res = await this.store.revokeMemberRoleAtomic({
       tenantId: human.tenantId,
       userId: target.user_id,
       roleKey: parsedRole.data,
       reason: parsedBody.data.reason,
       actorId: human.id,
       actorRole: human.role,
-      nowIso: this.now().toISOString(),
+      nowIso,
     });
+    if (res.revoked) {
+      await this.stampUserSessionRevocationWatermark(
+        human.tenantId,
+        target.user_id,
+        `role_revoked:${parsedRole.data}`,
+        nowIso
+      );
+    }
+    return res;
   }
 
   async listOrganizationAudit(human: AuthenticatedHuman, orgOrTenantId: string, cursor?: number, limit?: number) {
     await this.assertTenantOrgMatch(human, orgOrTenantId);
-    if (!hasAuthenticatedHumanRole(human, "auditor", "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Insufficient role to view organization audit trail");
-    }
+    this.assertHumanPermissionForAction(human, "audit.export", "view organization audit trail");
     if (!this.store.listOrganizationAuditPage) {
       throw new HandrailError("POLICY_UNAVAILABLE", "Audit storage is unavailable");
     }

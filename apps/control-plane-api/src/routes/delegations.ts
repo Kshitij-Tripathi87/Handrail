@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { HandrailError } from "@handrail/contracts";
-import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
+import { assertHumanPermission } from "@handrail/contracts";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export function registerDelegationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
@@ -37,9 +36,7 @@ export function registerDelegationRoutes(app: FastifyInstance, ctx: ControlPlane
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-    if (!hasAuthenticatedHumanRole(human, "security_admin", "org_owner")) {
-      throw new HandrailError("FORBIDDEN", "Only security_admin or org_owner can revoke delegations");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "delegations.manage", "revoke agent delegations");
     return opts.service.revokeDelegation(human.tenantId, id);
   });
 

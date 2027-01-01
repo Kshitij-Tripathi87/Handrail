@@ -4,7 +4,6 @@ import {
   BillingCheckoutRequestSchema,
 } from "@handrail/billing-contracts";
 import { assertHumanPermission, HandrailError } from "@handrail/contracts";
-import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): Promise<void> {
@@ -125,9 +124,7 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner")) {
-        throw new HandrailError("FORBIDDEN", "Only an organization owner can initiate subscription checkout");
-      }
+      assertHumanPermission(human.roles ?? [human.role], "billing.manage", "initiate subscription checkout");
       const { id } = req.params as { id: string };
       const org = await opts.service.getOrganization(human, id);
       const parsed = BillingCheckoutRequestSchema.safeParse(req.body);
@@ -184,9 +181,7 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin")) {
-        throw new HandrailError("FORBIDDEN", "Insufficient role to trigger billing reconciliation");
-      }
+      assertHumanPermission(human.roles ?? [human.role], "billing.reconcile", "trigger billing reconciliation");
       const { id } = req.params as { id: string };
       await opts.service.getOrganization(human, id);
       if (!opts.store.getOrCreateTenantSubscription || !opts.store.recordSubscriptionReconciliation) {
@@ -239,9 +234,7 @@ export async function registerBillingRoutes(app: FastifyInstance, ctx: ControlPl
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-      if (!hasAuthenticatedHumanRole(human, "org_owner")) {
-        throw new HandrailError("FORBIDDEN", "Only an organization owner can cancel the subscription");
-      }
+      assertHumanPermission(human.roles ?? [human.role], "billing.manage", "cancel organization subscription");
       const { id } = req.params as { id: string };
       await opts.service.getOrganization(human, id);
       const parsed = BillingCancelRequestSchema.safeParse(req.body ?? {});

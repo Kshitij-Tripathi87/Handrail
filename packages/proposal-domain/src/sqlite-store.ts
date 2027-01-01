@@ -251,6 +251,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasIntegrationsSchema: boolean;
   private readonly hasAlertsSchema: boolean;
   private readonly hasRevokedSessionsSchema: boolean;
+  private readonly hasAuthRateLimitsSchema: boolean;
   private readonly hasLocalDevCredentialsSchema: boolean;
   private readonly hasWorkerHeartbeatsSchema: boolean;
 
@@ -285,6 +286,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       hasTable("incidents") &&
       hasTable("incident_timeline_notes");
     this.hasRevokedSessionsSchema = hasTable("revoked_sessions");
+    this.hasAuthRateLimitsSchema = hasTable("auth_rate_limits");
     this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
     this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
   }
@@ -6987,6 +6989,79 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       .prepare(`SELECT session_id FROM revoked_sessions WHERE session_id = ? AND expires_at > ? LIMIT 1`)
       .get(sessionId, nowIso) as { session_id?: string } | undefined;
     return Boolean(row?.session_id);
+  }
+
+  async revokeUserSessions(params: {
+    tenantId: string;
+    userId: string;
+    reason: string;
+    revokedAtIso: string;
+    expiresAtIso: string;
+  }): Promise<void> {
+    if (!this.hasRevokedSessionsSchema) return;
+    const watermarkId = `user_watermark:${randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO revoked_sessions (session_id, tenant_id, user_id, reason, revoked_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(watermarkId, params.tenantId, params.userId, params.reason, params.revokedAtIso, params.expiresAtIso);
+  }
+
+  async getUserSessionsRevokedBefore(tenantId: string, userId: string, nowIso: string): Promise<number | null> {
+    if (!this.hasRevokedSessionsSchema) return null;
+    const row = this.db
+      .prepare(
+        `SELECT MAX(revoked_at) AS revoked_before
+         FROM revoked_sessions
+         WHERE tenant_id = ?
+           AND user_id = ?
+           AND session_id LIKE 'user_watermark:%'
+           AND expires_at > ?`
+      )
+      .get(tenantId, userId, nowIso) as { revoked_before?: string | null } | undefined;
+    if (!row?.revoked_before) return null;
+    const ms = Date.parse(String(row.revoked_before));
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  async consumeAuthRateLimit(params: {
+    bucketKey: string;
+    capacity: number;
+    refillPerSecond: number;
+    cost?: number;
+    nowMs: number;
+  }): Promise<RateLimitDecision | null> {
+    if (!this.hasAuthRateLimitsSchema) return null;
+    const cost = params.cost ?? 1;
+    const nowIso = new Date(params.nowMs).toISOString();
+    return this.runInTx(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO auth_rate_limits (bucket_key, tokens, last_refill_ms, updated_at)
+           VALUES (?, ?, ?, ?)`
+        )
+        .run(params.bucketKey, params.capacity, params.nowMs, nowIso);
+      const row = this.db
+        .prepare(`SELECT tokens, last_refill_ms FROM auth_rate_limits WHERE bucket_key = ?`)
+        .get(params.bucketKey) as { tokens: number; last_refill_ms: number };
+      const elapsedSec = Math.max(0, (params.nowMs - Number(row.last_refill_ms)) / 1000);
+      const refilled = Math.min(params.capacity, Number(row.tokens) + elapsedSec * params.refillPerSecond);
+      if (refilled >= cost) {
+        const remaining = refilled - cost;
+        this.db
+          .prepare(`UPDATE auth_rate_limits SET tokens = ?, last_refill_ms = ?, updated_at = ? WHERE bucket_key = ?`)
+          .run(remaining, params.nowMs, nowIso, params.bucketKey);
+        return { allowed: true, remaining, retryAfterMs: 0 };
+      }
+      const deficit = cost - refilled;
+      const retryAfterMs =
+        params.refillPerSecond > 0 ? Math.max(1000, Math.ceil((deficit / params.refillPerSecond) * 1000)) : 1000;
+      this.db
+        .prepare(`UPDATE auth_rate_limits SET tokens = ?, last_refill_ms = ?, updated_at = ? WHERE bucket_key = ?`)
+        .run(refilled, params.nowMs, nowIso, params.bucketKey);
+      return { allowed: false, remaining: refilled, retryAfterMs };
+    });
   }
 
   async purgeExpiredRevokedSessions(nowIso: string): Promise<number> {

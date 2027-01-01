@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import {
+  assertHumanPermission,
   HandrailError,
   HUMAN_ROLE_PRIORITY,
   SwitchActiveOrganizationRequestSchema,
 } from "@handrail/contracts";
 import { renderInvitationEmail } from "@handrail/notifications";
-import { hasAuthenticatedHumanRole, type AuthenticatedHuman } from "@handrail/proposal-domain";
+import type { AuthenticatedHuman } from "@handrail/proposal-domain";
 import { humanSessionCookieOptions, type ControlPlaneRouteContext, type HumanSession } from "./context.js";
 
 export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
@@ -16,7 +17,10 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     requireHuman,
     requireFederatedIdentity,
     revokeHumanSession,
+    revokeAllUserSessions,
+    resolveFreshSessionIssuedAtMs,
     assertAuthRateLimit,
+    assertTenantMutationRateLimit,
   } = ctx;
 
   // ---------------------------------------------------------------------------
@@ -40,7 +44,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const identity = await requireFederatedIdentity(req);
-      assertAuthRateLimit(`org_create:${identity.subject}`, 10, 60_000);
+      await assertAuthRateLimit(`org_create:${identity.subject}`, 10, 60_000);
       if (process.env.NODE_ENV === "production") {
         const maxMfaAgeMs = (opts.oidc?.maxMfaAgeSeconds ?? 900) * 1000;
         const nowMs = clockNow();
@@ -125,6 +129,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
 
       const previousTenantId = req.cpSession.tenantId;
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => membership.roles.includes(r)) ?? "auditor";
+      const issuedAtMs = await resolveFreshSessionIssuedAtMs(parsed.data.tenant_id, membership.user.id, nowMs);
       await revokeHumanSession(req.cpSession, "org_switched");
       const updatedSession: HumanSession = {
         ...req.cpSession,
@@ -135,8 +140,8 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: membership.roles,
-        issuedAtMs: nowMs,
-        expiresAtMs: nowMs + 30 * 60 * 1000,
+        issuedAtMs,
+        expiresAtMs: issuedAtMs + 30 * 60 * 1000,
       };
       reply.setCookie(
         "handrail_cp_session",
@@ -167,7 +172,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req, reply) => {
       const identity = await requireFederatedIdentity(req);
-      assertAuthRateLimit(`invite_accept:${identity.subject}`, 15, 60_000);
+      await assertAuthRateLimit(`invite_accept:${identity.subject}`, 15, 60_000);
       if (!identity.identityId) {
         throw new HandrailError("FORBIDDEN", "An authenticated federated identity is required to accept invitations");
       }
@@ -182,6 +187,11 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
 
       // Bind the newly accepted organization into a freshly rotated signed session immediately.
       const nowMs = clockNow();
+      const issuedAtMs = await resolveFreshSessionIssuedAtMs(
+        res.membership.tenant_id,
+        res.membership.user_id,
+        nowMs
+      );
       const primaryRole = HUMAN_ROLE_PRIORITY.find((r) => res.membership.roles.includes(r)) ?? "auditor";
       await revokeHumanSession(req.cpSession, "invitation_accepted");
       const updatedSession: HumanSession = {
@@ -193,8 +203,8 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
         issuer: identity.issuer ?? req.cpSession.issuer,
         role: primaryRole,
         roles: res.membership.roles,
-        issuedAtMs: nowMs,
-        expiresAtMs: nowMs + 30 * 60 * 1000,
+        issuedAtMs,
+        expiresAtMs: issuedAtMs + 30 * 60 * 1000,
       };
       reply.setCookie(
         "handrail_cp_session",
@@ -207,6 +217,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
 
   app.get("/v1/organizations/:id", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "org.read", "view organization profile");
     const { id } = req.params as { id: string };
     const organization = await opts.service.getOrganization(human, id);
     return { organization };
@@ -235,6 +246,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
 
   app.get("/v1/organizations/:id/members", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "org.read", "list organization members");
     const { id } = req.params as { id: string };
     const q = req.query as { cursor?: string; limit?: string };
     const limit = q.limit ? Number.parseInt(q.limit, 10) : undefined;
@@ -246,8 +258,13 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `rbac_admin:${human.id}`, 30, 0.5);
       const { id, memberId } = req.params as { id: string; memberId: string };
-      return opts.service.updateMemberStatus(human, id, memberId, req.body);
+      const res = await opts.service.updateMemberStatus(human, id, memberId, req.body);
+      if (res.member.membership_status !== "active") {
+        await revokeAllUserSessions(human.tenantId, res.member.user_id, `member_${res.member.membership_status}`);
+      }
+      return res;
     }
   );
 
@@ -256,17 +273,21 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `rbac_admin:${human.id}`, 30, 0.5);
       const { id, memberId } = req.params as { id: string; memberId: string };
       const body = (req.body ?? {}) as { reason?: string };
-      return opts.service.updateMemberStatus(human, id, memberId, {
+      const res = await opts.service.updateMemberStatus(human, id, memberId, {
         status: "revoked",
         reason: body.reason || "Membership revoked by administrator",
       });
+      await revokeAllUserSessions(human.tenantId, res.member.user_id, "member_revoked");
+      return res;
     }
   );
 
   app.get("/v1/organizations/:id/members/:memberId/roles", async (req) => {
     const human = await requireHuman(req);
+    assertHumanPermission(human.roles ?? [human.role], "org.read", "inspect member role bindings");
     const { id, memberId } = req.params as { id: string; memberId: string };
     return opts.service.listMemberRoles(human, id, memberId);
   });
@@ -276,8 +297,17 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `rbac_admin:${human.id}`, 30, 0.5);
       const { id, memberId } = req.params as { id: string; memberId: string };
-      return opts.service.setMemberRoles(human, id, memberId, req.body);
+      const before = opts.store.getMemberById
+        ? await opts.store.getMemberById(human.tenantId, memberId, new Date(clockNow()).toISOString())
+        : null;
+      const res = await opts.service.setMemberRoles(human, id, memberId, req.body);
+      const removedAnyRole = before ? before.roles.some((r) => !res.member.roles.includes(r)) : false;
+      if (removedAnyRole) {
+        await revokeAllUserSessions(human.tenantId, res.member.user_id, "member_roles_reduced");
+      }
+      return res;
     }
   );
 
@@ -286,8 +316,16 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     { preHandler: app.csrfProtection },
     async (req) => {
       const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `rbac_admin:${human.id}`, 30, 0.5);
       const { id, memberId, role } = req.params as { id: string; memberId: string; role: string };
-      return opts.service.revokeMemberRole(human, id, memberId, role, req.body);
+      const target = opts.store.getMemberById
+        ? await opts.store.getMemberById(human.tenantId, memberId, new Date(clockNow()).toISOString())
+        : null;
+      const res = await opts.service.revokeMemberRole(human, id, memberId, role, req.body);
+      if (res.revoked && target) {
+        await revokeAllUserSessions(human.tenantId, target.user_id, `role_revoked:${role}`);
+      }
+      return res;
     }
   );
 
@@ -333,9 +371,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     const human = await requireHuman(req);
     const { id } = req.params as { id: string };
     await opts.service.getOrganization(human, id);
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "auditor")) {
-      throw new HandrailError("FORBIDDEN", "Insufficient role to view notification delivery records");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "notifications.read", "view notification delivery records");
     const envelopes = opts.notificationQueue ? await opts.notificationQueue.listEnvelopes(human.tenantId) : [];
     return {
       notifications: envelopes.map((e) => ({

@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { HandrailError } from "@handrail/contracts";
-import { hasAuthenticatedHumanRole } from "@handrail/proposal-domain";
+import { assertHumanPermission } from "@handrail/contracts";
 import type { ControlPlaneRouteContext } from "./context.js";
 
 export function registerAgentRunRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
@@ -56,9 +55,7 @@ export function registerAgentRunRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "agent_runs.manage", "pause agent runs");
     const run = await opts.service.pauseAgentRun(human.tenantId, id);
     return { run };
   });
@@ -75,9 +72,7 @@ export function registerAgentRunRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "agent_runs.manage", "resume agent runs");
     const run = await opts.service.resumeAgentRun(human.tenantId, id);
     return { run };
   });
@@ -95,9 +90,7 @@ export function registerAgentRunRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     }
     await requireCsrf(req, reply);
     const human = await requireHuman(req, { requireControlPlaneAdmin: true });
-    if (!hasAuthenticatedHumanRole(human, "org_owner", "security_admin", "reviewer")) {
-      throw new HandrailError("FORBIDDEN", "Active reviewer or administrator role required to manage agent runs");
-    }
+    assertHumanPermission(human.roles ?? [human.role], "agent_runs.manage", "cancel agent runs");
     const run = await opts.service.cancelAgentRun(human.tenantId, id, body.reason);
     return { run };
   });
