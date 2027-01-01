@@ -15,6 +15,7 @@ import { ActionsPage } from "./pages/ActionsPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AlertsPage } from "./pages/AlertsPage";
 import { IncidentsPage } from "./pages/IncidentsPage";
+import { RecoveryPage } from "./pages/RecoveryPage";
 import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { PoliciesPage } from "./pages/PoliciesPage";
 import { SystemsPage } from "./pages/SystemsPage";
@@ -336,6 +337,10 @@ function ConsoleShell({
               <Route
                 path="/incidents"
                 element={<IncidentsPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
+              />
+              <Route
+                path="/recovery"
+                element={<RecoveryPage session={session} activeEnvironmentId={selectedEnvironmentId} />}
               />
               <Route
                 path="/activity"

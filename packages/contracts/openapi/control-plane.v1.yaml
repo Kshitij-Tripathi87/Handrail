@@ -609,6 +609,20 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Cancelled }
+  /v1/change-proposals/{id}/recovery:
+    get:
+      summary: Redacted per-proposal execution recovery timeline, attempt history, and checkpoint status (WP-R6)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Redacted proposal recovery timeline }
+        "401": { description: Unauthenticated }
+        "403": { description: Missing proposals.read permission }
+        "404": { description: Proposal not found in active tenant }
   /v1/change-proposals/{id}/reconcile:
     post:
       summary: Operator reconciliation from verified target evidence
@@ -1512,6 +1526,19 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Prioritized attention items }
+        "401": { description: Unauthenticated }
+        "404": { description: Environment not found in active tenant }
+  /v1/console/recovery:
+    get:
+      summary: Redacted tenant-scoped operator recovery summary across uncertain proposals, quarantined runs, degraded checkpoints, dead letters, notifications, and billing (WP-R6)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: environment_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Redacted operator recovery summary }
         "401": { description: Unauthenticated }
         "404": { description: Environment not found in active tenant }
   /v1/activity:

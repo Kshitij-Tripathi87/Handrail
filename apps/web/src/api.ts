@@ -13,6 +13,7 @@ import type {
   ConsoleAttentionResponse,
   ConsoleEvidenceFiveTruths,
   ConsoleOverviewResponse,
+  ConsoleRecoverySummaryResponse,
   ConsoleTimeRange,
   EvidenceBundleV2,
   IncidentNoteKind,
@@ -28,7 +29,10 @@ import type {
   IntegrationManifest,
   IntegrationRecord,
   ProposalEvidenceStatusSummary,
+  ProposalRecoveryDetailResponse,
   ProposalState,
+  RecoveryAgentRunItem,
+  RecoveryDeadLetterItem,
 } from "@handrail/contracts";
 
 export type {
@@ -45,6 +49,7 @@ export type {
   ConsoleAttentionItem,
   ConsoleAttentionResponse,
   ConsoleOverviewResponse,
+  ConsoleRecoverySummaryResponse,
   ConsoleTimeRange,
   IncidentNoteKind,
   IncidentRecord,
@@ -58,6 +63,9 @@ export type {
   IntegrationHealthStatus,
   IntegrationManifest,
   IntegrationRecord,
+  ProposalRecoveryDetailResponse,
+  RecoveryAgentRunItem,
+  RecoveryDeadLetterItem,
 };
 
 export interface PolicyVersionHistoryItem {
@@ -1129,6 +1137,28 @@ export const consoleApi = {
     requestJson<{ statuses: Record<string, ProposalEvidenceStatusSummary> }>(
       "GET",
       `/v1/evidence/status?proposal_ids=${encodeURIComponent(proposalIds.join(","))}`
+    ),
+  getConsoleRecovery: (environmentId?: string) =>
+    requestJson<ConsoleRecoverySummaryResponse>(
+      "GET",
+      environmentId
+        ? `/v1/console/recovery?environment_id=${encodeURIComponent(environmentId)}`
+        : "/v1/console/recovery"
+    ),
+  getProposalRecovery: (proposalId: string) =>
+    requestJson<ProposalRecoveryDetailResponse>(
+      "GET",
+      `/v1/change-proposals/${encodeURIComponent(proposalId)}/recovery`
+    ),
+  recoverAgentRun: (
+    runId: string,
+    body: { resolution: "requeue_from_checkpoint" | "abort_run"; reason: string; clear_attempt_ids?: string[] }
+  ) =>
+    requestJson<{ run: { id: string; status: string; recovery_state: string } }>(
+      "POST",
+      `/v1/agent-runs/${encodeURIComponent(runId)}/recover`,
+      body,
+      true
     ),
   triggerDemoScenario: (scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "dispatch_apply" | "stale_version" | "lost_ack", proposalId?: string) =>
     requestJson<{ proposal_id: string; status: string; summary: string }>(

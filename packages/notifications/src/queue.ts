@@ -1,5 +1,10 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import type { NotificationDeliveryReceipt, NotificationProvider, OutboundEmailMessage } from "./provider.js";
+import {
+  NotificationDeliveryAmbiguousError,
+  type NotificationDeliveryReceipt,
+  type NotificationProvider,
+  type OutboundEmailMessage,
+} from "./provider.js";
 
 /**
  * Durable encrypted one-time notification envelope queue (Master Plan §14, D-02).
@@ -15,7 +20,13 @@ import type { NotificationDeliveryReceipt, NotificationProvider, OutboundEmailMe
  *   at which point ciphertext is immediately wiped (`""`).
  * - Serialized records and sanitized error strings never expose plaintext tokens.
  */
-export type NotificationEnvelopeStatus = "pending" | "sending" | "delivered" | "expired" | "failed";
+export type NotificationEnvelopeStatus =
+  | "pending"
+  | "sending"
+  | "delivery_unknown"
+  | "delivered"
+  | "expired"
+  | "failed";
 
 export interface EncryptedNotificationEnvelope {
   id: string;
@@ -35,6 +46,7 @@ export interface EncryptedNotificationEnvelope {
   createdAt: string;
   expiresAt: string;
   deliveredAt: string | null;
+  providerMessageId?: string | null;
   lastError: string | null;
 }
 
@@ -55,11 +67,20 @@ export interface DurableNotificationStore {
     id: string;
     leaseId: string;
     deliveredAtIso: string;
+    providerMessageId?: string | null;
   }): Promise<boolean>;
   markNotificationExpired(params: {
     tenantId: string;
     id: string;
     leaseId: string;
+  }): Promise<boolean>;
+  markNotificationDeliveryUnknown?(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
   }): Promise<boolean>;
   markNotificationRetryOrFailed(params: {
     tenantId: string;
@@ -164,7 +185,8 @@ class InMemoryNotificationStore implements DurableNotificationStore {
 
     for (const env of rows) {
       const isLeaseExpired = env.status === "sending" && env.leaseExpiresAt !== null && env.leaseExpiresAt <= params.nowIso;
-      if ((env.status === "pending" || isLeaseExpired) && env.expiresAt <= params.nowIso) {
+      const isDeliveryUnknownDue = env.status === "delivery_unknown" && env.nextAttemptAt <= params.nowIso;
+      if ((env.status === "pending" || env.status === "delivery_unknown" || isLeaseExpired) && env.expiresAt <= params.nowIso) {
         env.status = "expired";
         env.ciphertextBase64 = "";
         env.leaseId = null;
@@ -183,7 +205,7 @@ class InMemoryNotificationStore implements DurableNotificationStore {
       }
       if (claimed.length >= params.limit) continue;
       const isDuePending = env.status === "pending" && env.nextAttemptAt <= params.nowIso;
-      if ((isDuePending || isLeaseExpired) && env.attempts < env.maxAttempts) {
+      if ((isDuePending || isLeaseExpired || isDeliveryUnknownDue) && env.attempts < env.maxAttempts) {
         env.status = "sending";
         env.leaseId = params.leaseId;
         env.leaseExpiresAt = params.leaseExpiresAtIso;
@@ -200,6 +222,7 @@ class InMemoryNotificationStore implements DurableNotificationStore {
     id: string;
     leaseId: string;
     deliveredAtIso: string;
+    providerMessageId?: string | null;
   }): Promise<boolean> {
     const env = this.byId.get(params.id);
     if (!env || env.tenantId !== params.tenantId || env.status !== "sending" || env.leaseId !== params.leaseId) {
@@ -207,10 +230,32 @@ class InMemoryNotificationStore implements DurableNotificationStore {
     }
     env.status = "delivered";
     env.deliveredAt = params.deliveredAtIso;
+    env.providerMessageId = params.providerMessageId ?? env.providerMessageId ?? null;
     env.ciphertextBase64 = "";
     env.leaseId = null;
     env.leaseExpiresAt = null;
     this.pruneCompletedIfNeeded();
+    return true;
+  }
+
+  async markNotificationDeliveryUnknown(params: {
+    tenantId: string;
+    id: string;
+    leaseId: string;
+    nowIso: string;
+    nextAttemptAtIso: string;
+    errorMessage: string;
+  }): Promise<boolean> {
+    const env = this.byId.get(params.id);
+    if (!env || env.tenantId !== params.tenantId || env.status !== "sending" || env.leaseId !== params.leaseId) {
+      return false;
+    }
+    env.status = "delivery_unknown";
+    env.leaseId = null;
+    env.leaseExpiresAt = null;
+    env.nextAttemptAt = params.nextAttemptAtIso;
+    env.lastError = params.errorMessage;
+    // Preserve ciphertext intentionally until delivery is confirmed, expired, or terminally failed!
     return true;
   }
 
@@ -358,6 +403,7 @@ export class EncryptedNotificationQueue {
       createdAt: nowIso,
       expiresAt,
       deliveredAt: null,
+      providerMessageId: null,
       lastError: null,
     };
     const { envelope: persisted } = await this.store.enqueueNotificationEnvelope(envelope);
@@ -402,6 +448,7 @@ export class EncryptedNotificationQueue {
     expiredCount: number;
     failedCount: number;
     retriedCount: number;
+    deliveryUnknownCount: number;
   }> {
     const nowDate = this.now();
     const nowIso = nowDate.toISOString();
@@ -410,6 +457,7 @@ export class EncryptedNotificationQueue {
     let expiredCount = 0;
     let failedCount = 0;
     let retriedCount = 0;
+    let deliveryUnknownCount = 0;
 
     const tenantIds = options?.tenantId ? [options.tenantId] : await this.store.listActiveTenantIds();
     const limit = Math.min(100, Math.max(1, options?.limit ?? this.batchSize));
@@ -433,6 +481,26 @@ export class EncryptedNotificationQueue {
           continue;
         }
         try {
+          // WP-R5 E1: on retry / lease-expiry / delivery_unknown recovery, check provider status
+          // by stable idempotencyKey BEFORE re-transmitting so already-accepted messages settle
+          // cleanly without duplicate sends.
+          if (env.attempts > 1 && provider.lookupDeliveryStatus) {
+            const existingReceipt = await provider.lookupDeliveryStatus(env.idempotencyKey).catch(() => null);
+            if (existingReceipt) {
+              const marked = await this.store.markNotificationDelivered({
+                tenantId,
+                id: env.id,
+                leaseId,
+                deliveredAtIso: existingReceipt.acceptedAt || this.now().toISOString(),
+                providerMessageId: existingReceipt.messageId,
+              });
+              if (marked) {
+                delivered.push(existingReceipt);
+              }
+              continue;
+            }
+          }
+
           const message = this.decryptMessage(env);
           const receipt = await provider.sendEmail(message);
           const marked = await this.store.markNotificationDelivered({
@@ -440,6 +508,7 @@ export class EncryptedNotificationQueue {
             id: env.id,
             leaseId,
             deliveredAtIso: this.now().toISOString(),
+            providerMessageId: receipt.messageId,
           });
           if (marked) {
             delivered.push(receipt);
@@ -447,6 +516,20 @@ export class EncryptedNotificationQueue {
         } catch (err) {
           const backoffMs = Math.min(5 * 60_000, this.retryBaseDelayMs * Math.pow(2, Math.max(0, env.attempts - 1)));
           const nextAttemptAtIso = new Date(nowDate.getTime() + backoffMs).toISOString();
+          if (err instanceof NotificationDeliveryAmbiguousError && this.store.markNotificationDeliveryUnknown) {
+            const markedUnknown = await this.store.markNotificationDeliveryUnknown({
+              tenantId,
+              id: env.id,
+              leaseId,
+              nowIso,
+              nextAttemptAtIso,
+              errorMessage: sanitizeNotificationError(err),
+            });
+            if (markedUnknown) {
+              deliveryUnknownCount += 1;
+              continue;
+            }
+          }
           const outcome = await this.store.markNotificationRetryOrFailed({
             tenantId,
             id: env.id,
@@ -464,6 +547,6 @@ export class EncryptedNotificationQueue {
       }
     }
 
-    return { delivered, expiredCount, failedCount, retriedCount };
+    return { delivered, expiredCount, failedCount, retriedCount, deliveryUnknownCount };
   }
 }

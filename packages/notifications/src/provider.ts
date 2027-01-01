@@ -22,9 +22,23 @@ export interface NotificationDeliveryReceipt {
   recipientDomain: string;
 }
 
+export class NotificationDeliveryAmbiguousError extends Error {
+  readonly ambiguous = true as const;
+  constructor(message: string, public readonly causeError?: unknown) {
+    super(message);
+    this.name = "NotificationDeliveryAmbiguousError";
+  }
+}
+
 export interface NotificationProvider {
   readonly name: string;
   sendEmail(message: OutboundEmailMessage): Promise<NotificationDeliveryReceipt>;
+  /**
+   * Optional idempotency-key status lookup used during restart / lease-expiry
+   * recovery to confirm whether a prior ambiguous attempt was already accepted
+   * by the mail provider before re-transmitting.
+   */
+  lookupDeliveryStatus?(idempotencyKey: string): Promise<NotificationDeliveryReceipt | null>;
 }
 
 function extractDomain(email: string): string {
@@ -154,14 +168,28 @@ export class HttpRelayNotificationProvider implements NotificationProvider {
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
     timer.unref?.();
     try {
-      const res = await this.fetchFn(this.endpointUrl, {
-        method: "POST",
-        headers,
-        body: payload,
-        redirect: "error",
-        signal: ac.signal,
-      });
+      let res: Response;
+      try {
+        res = await this.fetchFn(this.endpointUrl, {
+          method: "POST",
+          headers,
+          body: payload,
+          redirect: "error",
+          signal: ac.signal,
+        });
+      } catch (networkErr) {
+        const msg = networkErr instanceof Error ? networkErr.message : "Network/timeout failure during email relay send";
+        throw new NotificationDeliveryAmbiguousError(
+          `Ambiguous email relay outcome (timeout or transport drop after dispatch): ${msg}`,
+          networkErr
+        );
+      }
       if (!res.ok) {
+        if (res.status >= 500 || res.status === 408) {
+          throw new NotificationDeliveryAmbiguousError(
+            `Email relay returned ambiguous HTTP ${res.status}`
+          );
+        }
         throw new Error(`Email relay rejected delivery with HTTP ${res.status}`);
       }
       const parsed = (await res.json().catch(() => ({}))) as { id?: string; messageId?: string; MessageID?: string };
@@ -188,6 +216,10 @@ export class InMemoryNotificationProvider implements NotificationProvider {
   private readonly receiptsByKey = new Map<string, NotificationDeliveryReceipt>();
 
   constructor(private readonly now: () => Date = () => new Date()) {}
+
+  async lookupDeliveryStatus(idempotencyKey: string): Promise<NotificationDeliveryReceipt | null> {
+    return this.receiptsByKey.get(idempotencyKey) ?? null;
+  }
 
   async sendEmail(message: OutboundEmailMessage): Promise<NotificationDeliveryReceipt> {
     const existing = this.receiptsByKey.get(message.idempotencyKey);

@@ -36,6 +36,7 @@ services:
       - ../../db/migrations/017_auth_rate_limits.sql:/docker-entrypoint-initdb.d/017_auth_rate_limits.sql:ro
       - ../../db/migrations/018_org_oidc_providers_and_agent_sod.sql:/docker-entrypoint-initdb.d/018_org_oidc_providers_and_agent_sod.sql:ro
       - ../../db/migrations/019_agent_run_checkpoint_recovery.sql:/docker-entrypoint-initdb.d/019_agent_run_checkpoint_recovery.sql:ro
+      - ../../db/migrations/020_notification_and_recovery_reconcilers.sql:/docker-entrypoint-initdb.d/020_notification_and_recovery_reconcilers.sql:ro
       - ../pilot/sql/002_handrail_cp_runtime.sql:/docker-entrypoint-initdb.d/999_handrail_cp_runtime.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CP_POSTGRES_SUPERUSER:?Set CP_POSTGRES_SUPERUSER} -d ${CP_POSTGRES_DB:-handrail_control_plane}"]

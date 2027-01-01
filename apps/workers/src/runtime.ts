@@ -9,7 +9,27 @@ import {
 import type { CheckpointOutboxPublisher, CheckpointPublishReport } from "./checkpoint-publisher.js";
 
 export interface NotificationDrainerLike {
-  drainOnce(): Promise<{ processed?: number; delivered?: number; failed?: number } | unknown>;
+  drainOnce(): Promise<
+    | {
+        processed?: number;
+        delivered?: number | unknown[];
+        failed?: number;
+        deliveryUnknownCount?: number;
+      }
+    | unknown
+  >;
+}
+
+export interface BillingProviderReconcileLike {
+  readonly name: string;
+  fetchSubscriptionState?(providerSubscriptionId: string): Promise<{
+    state: "trialing" | "active" | "past_due" | "grace_period" | "suspended" | "cancelled";
+    plan_code?: string;
+    current_period_start?: string;
+    current_period_end?: string;
+    cancel_at_period_end?: boolean;
+    raw_status?: string;
+  }>;
 }
 
 export interface WorkersRuntimeOptions {
@@ -17,11 +37,15 @@ export interface WorkersRuntimeOptions {
   telemetry?: HandrailTelemetry;
   checkpointPublisher?: CheckpointOutboxPublisher;
   notificationDrainer?: NotificationDrainerLike;
+  billingProviders?:
+    | ReadonlyMap<string, BillingProviderReconcileLike>
+    | Record<string, BillingProviderReconcileLike>;
   instanceId?: string;
   now?: () => Date;
   sweepIntervalMs?: number;
   evidenceVerifyIntervalMs?: number;
   alertEvalIntervalMs?: number;
+  billingReconcileIntervalMs?: number;
   reconcileRetryDelayMs?: number;
   staleReservationTtlMs?: number;
   rateLimitRetentionMs?: number;
@@ -43,6 +67,16 @@ export interface WorkerAlertEvalReport {
 export interface WorkerNotificationReport {
   acquired: boolean;
   drained: number;
+  deliveryUnknown: number;
+}
+
+export interface WorkerBillingReconcileReport {
+  acquired: boolean;
+  checkedTenants: number;
+  graceSwept: number;
+  reconciled: number;
+  drifted: number;
+  providerErrors: number;
 }
 
 export interface WorkerTickReport {
@@ -59,6 +93,7 @@ export interface WorkerTickReport {
   alertEvaluator: WorkerAlertEvalReport;
   retention: { acquired: boolean; rateLimitBucketsDeleted: number };
   notifications?: WorkerNotificationReport;
+  billingReconciler?: WorkerBillingReconcileReport;
   checkpointPublisher?: CheckpointPublishReport;
 }
 
@@ -88,11 +123,13 @@ export class WorkersRuntime {
   private readonly telemetry?: HandrailTelemetry;
   private readonly checkpointPublisher?: CheckpointOutboxPublisher;
   private readonly notificationDrainer?: NotificationDrainerLike;
+  private readonly billingProviders: Map<string, BillingProviderReconcileLike>;
   private readonly instanceId: string;
   private readonly now: () => Date;
   private readonly sweepIntervalMs: number;
   private readonly evidenceVerifyIntervalMs: number;
   private readonly alertEvalIntervalMs: number;
+  private readonly billingReconcileIntervalMs: number;
   private readonly reconcileRetryDelayMs: number;
   private readonly staleReservationTtlMs: number;
   private readonly rateLimitRetentionMs: number;
@@ -105,6 +142,7 @@ export class WorkersRuntime {
   private running = false;
   private lastEvidenceCheckMs = 0;
   private lastAlertEvalMs = 0;
+  private lastBillingReconcileMs = 0;
   private lastBrokenByTenant = new Map<string, string[]>();
   private lastTickAt: string | null = null;
   private lastTickError: string | null = null;
@@ -117,11 +155,22 @@ export class WorkersRuntime {
     this.telemetry = opts.telemetry;
     this.checkpointPublisher = opts.checkpointPublisher;
     this.notificationDrainer = opts.notificationDrainer;
+    this.billingProviders = new Map<string, BillingProviderReconcileLike>();
+    if (opts.billingProviders instanceof Map) {
+      for (const [k, v] of opts.billingProviders.entries()) {
+        this.billingProviders.set(k, v);
+      }
+    } else if (opts.billingProviders) {
+      for (const [k, v] of Object.entries(opts.billingProviders)) {
+        this.billingProviders.set(k, v);
+      }
+    }
     this.instanceId = opts.instanceId ?? `${hostname()}:${process.pid}`;
     this.now = opts.now ?? (() => new Date());
     this.sweepIntervalMs = opts.sweepIntervalMs ?? 5_000;
     this.evidenceVerifyIntervalMs = opts.evidenceVerifyIntervalMs ?? 60_000;
     this.alertEvalIntervalMs = opts.alertEvalIntervalMs ?? 30_000;
+    this.billingReconcileIntervalMs = opts.billingReconcileIntervalMs ?? 5 * 60_000;
     this.reconcileRetryDelayMs = opts.reconcileRetryDelayMs ?? 5_000;
     this.staleReservationTtlMs = opts.staleReservationTtlMs ?? 120_000;
     this.rateLimitRetentionMs = opts.rateLimitRetentionMs ?? 3_600_000;
@@ -446,24 +495,170 @@ export class WorkersRuntime {
     try {
       const lockRes = await this.store.tryRunWithLeaderLock("handrail:worker:notifications", async () => {
         const res = (await this.notificationDrainer!.drainOnce()) as
-          | { processed?: number; delivered?: number }
+          | { processed?: number; delivered?: number | unknown[]; deliveryUnknownCount?: number }
           | undefined;
-        return Number(res?.delivered ?? res?.processed ?? 0);
+        const drained = Array.isArray(res?.delivered)
+          ? res.delivered.length
+          : Number(res?.delivered ?? res?.processed ?? 0);
+        const deliveryUnknown = Number(res?.deliveryUnknownCount ?? 0);
+        return { drained, deliveryUnknown };
       });
       const out: WorkerNotificationReport = {
         acquired: lockRes.acquired,
-        drained: lockRes.result ?? 0,
+        drained: lockRes.result?.drained ?? 0,
+        deliveryUnknown: lockRes.result?.deliveryUnknown ?? 0,
       };
       if (out.acquired) {
         if (out.drained > 0) {
           this.telemetry?.inc("handrail_notifications_drained_total", out.drained);
         }
-        await this.recordHeartbeatSafe("notifications", "ok", null);
+        if (out.deliveryUnknown > 0) {
+          this.telemetry?.inc("handrail_notifications_delivery_unknown_total", out.deliveryUnknown);
+        }
+        await this.recordHeartbeatSafe(
+          "notifications",
+          out.deliveryUnknown > 0 ? "degraded" : "ok",
+          out.deliveryUnknown > 0 ? `${out.deliveryUnknown} notification envelope(s) in delivery_unknown` : null
+        );
       }
       return out;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await this.recordHeartbeatSafe("notifications", "error", msg);
+      throw err;
+    }
+  }
+
+  /**
+   * Leader-locked scheduled billing reconciliation & grace-expiry worker (WP-R5 E2).
+   * Recovers missed webhooks or restart drift via authoritative provider lookup with
+   * bounded exponential backoff. Never downgrades active entitlements on transient
+   * provider outages and never authorizes Gate G7 customer writes.
+   */
+  async runBillingReconcilerOnce(): Promise<WorkerBillingReconcileReport> {
+    if (!this.store.sweepExpiredSubscriptionGrace || !this.store.recordSubscriptionReconciliation) {
+      return {
+        acquired: false,
+        checkedTenants: 0,
+        graceSwept: 0,
+        reconciled: 0,
+        drifted: 0,
+        providerErrors: 0,
+      };
+    }
+
+    try {
+      const lockRes = await this.store.tryRunWithLeaderLock("handrail:worker:billing_reconciler", async () => {
+        const tenants = await this.store.listActiveTenantIds();
+        const nowMs = this.now().getTime();
+        const nowIso = new Date(nowMs).toISOString();
+        let checkedTenants = 0;
+        let graceSwept = 0;
+        let reconciled = 0;
+        let drifted = 0;
+        let providerErrors = 0;
+
+        for (const tenantId of tenants) {
+          const beforeSub = this.store.getOrCreateTenantSubscription
+            ? await this.store.getOrCreateTenantSubscription(tenantId, "shadow_pilot_v1", nowIso)
+            : null;
+          const sub = await this.store.sweepExpiredSubscriptionGrace!(tenantId, nowIso);
+          checkedTenants += 1;
+          if (beforeSub && beforeSub.state === "grace_period" && sub.state === "suspended") {
+            graceSwept += 1;
+          }
+
+          if (!sub.provider_subscription_id || sub.provider === "none") {
+            continue;
+          }
+          const adapter = this.billingProviders.get(sub.provider);
+          if (!adapter?.fetchSubscriptionState) {
+            continue;
+          }
+          if (sub.reconcile_next_attempt_at && sub.reconcile_next_attempt_at > nowIso) {
+            continue;
+          }
+          const lastRecMs = sub.last_reconciled_at ? Date.parse(sub.last_reconciled_at) : 0;
+          const isStale = !Number.isFinite(lastRecMs) || lastRecMs === 0 || nowMs - lastRecMs >= this.billingReconcileIntervalMs;
+          const needsAttention =
+            sub.reconciliation_status !== "ok" ||
+            sub.state === "trialing" ||
+            sub.state === "past_due" ||
+            sub.state === "grace_period";
+          if (!isStale && !needsAttention) {
+            continue;
+          }
+
+          try {
+            const snap = await adapter.fetchSubscriptionState(sub.provider_subscription_id);
+            const isDrifted =
+              snap.state !== sub.state ||
+              (snap.plan_code !== undefined && snap.plan_code !== sub.plan_code);
+            await this.store.recordSubscriptionReconciliation!({
+              tenantId,
+              provider: sub.provider,
+              providerSubscriptionId: sub.provider_subscription_id,
+              providerState: snap.state,
+              planCode: snap.plan_code,
+              currentPeriodStart: snap.current_period_start,
+              currentPeriodEnd: snap.current_period_end,
+              cancelAtPeriodEnd: snap.cancel_at_period_end,
+              drifted: isDrifted,
+              status: isDrifted ? "drift_detected" : "ok",
+              details: {
+                raw_provider_status: snap.raw_status ?? snap.state,
+                trigger: "scheduled_worker",
+              },
+              actorId: "system:billing_reconciler",
+              actorRole: "system",
+              nowIso,
+            });
+            reconciled += 1;
+            if (isDrifted) drifted += 1;
+            this.telemetry?.inc("handrail_billing_reconciliations_total", 1);
+          } catch (err) {
+            providerErrors += 1;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const failures = sub.reconcile_failures ?? 0;
+            const backoffMs = Math.min(30 * 60_000, 30_000 * Math.pow(2, Math.min(6, failures)));
+            const nextAttemptAtIso = new Date(nowMs + backoffMs).toISOString();
+            await this.store.recordSubscriptionReconciliationFailure?.({
+              tenantId,
+              provider: sub.provider,
+              providerSubscriptionId: sub.provider_subscription_id,
+              errorMessage: errMsg,
+              nextAttemptAtIso,
+              nowIso,
+            });
+          }
+        }
+
+        return { checkedTenants, graceSwept, reconciled, drifted, providerErrors };
+      });
+
+      const out: WorkerBillingReconcileReport = {
+        acquired: lockRes.acquired,
+        checkedTenants: lockRes.result?.checkedTenants ?? 0,
+        graceSwept: lockRes.result?.graceSwept ?? 0,
+        reconciled: lockRes.result?.reconciled ?? 0,
+        drifted: lockRes.result?.drifted ?? 0,
+        providerErrors: lockRes.result?.providerErrors ?? 0,
+      };
+      if (out.acquired) {
+        await this.recordHeartbeatSafe(
+          "billing_reconciler",
+          out.providerErrors > 0 || out.drifted > 0 ? "degraded" : "ok",
+          out.providerErrors > 0
+            ? `${out.providerErrors} billing provider reconciliation error(s)`
+            : out.drifted > 0
+              ? `${out.drifted} subscription drift(s) reconciled`
+              : null
+        );
+      }
+      return out;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.recordHeartbeatSafe("billing_reconciler", "error", msg);
       throw err;
     }
   }
@@ -493,7 +688,7 @@ export class WorkersRuntime {
   }
 
   async runOnce(
-    options: { forceEvidenceVerify?: boolean; forceAlertEval?: boolean } = {}
+    options: { forceEvidenceVerify?: boolean; forceAlertEval?: boolean; forceBillingReconcile?: boolean } = {}
   ): Promise<WorkerTickReport> {
     const nowMs = this.now().getTime();
     const shouldVerifyEvidence =
@@ -508,12 +703,27 @@ export class WorkersRuntime {
     if (shouldEvalAlerts) {
       this.lastAlertEvalMs = nowMs;
     }
+    const shouldReconcileBilling =
+      options.forceBillingReconcile ??
+      (this.billingProviders.size > 0 &&
+        (this.lastBillingReconcileMs === 0 || nowMs - this.lastBillingReconcileMs >= this.billingReconcileIntervalMs));
+    if (shouldReconcileBilling) {
+      this.lastBillingReconcileMs = nowMs;
+    }
 
     try {
       // Evidence verification runs before alert evaluation when scheduled in the same tick
       // so newly detected chain tampering immediately trips `evidence_chain_invalid` alert rules.
-      const [sweeper, runCoordinator, budgetReconciler, evidenceVerifier, retention, notifications, checkpointPublisher] =
-        await Promise.all([
+      const [
+        sweeper,
+        runCoordinator,
+        budgetReconciler,
+        evidenceVerifier,
+        retention,
+        notifications,
+        billingReconciler,
+        checkpointPublisher,
+      ] = await Promise.all([
           this.runSweeperOnce(),
           this.runCoordinatorOnce(),
           this.runBudgetReconcilerOnce(),
@@ -522,6 +732,7 @@ export class WorkersRuntime {
             : Promise.resolve({ acquired: false, verifiedAggregates: 0, brokenAggregates: [] }),
           this.runRetentionOnce(),
           this.runNotificationDrainerOnce(),
+          shouldReconcileBilling ? this.runBillingReconcilerOnce() : Promise.resolve(undefined),
           this.checkpointPublisher
             ? this.checkpointPublisher.publishPendingOnce().then(async (r) => {
                 if (r.acquired) {
@@ -552,6 +763,7 @@ export class WorkersRuntime {
         alertEvaluator,
         retention,
         ...(notifications ? { notifications } : {}),
+        ...(billingReconciler ? { billingReconciler } : {}),
         ...(checkpointPublisher ? { checkpointPublisher } : {}),
       };
     } catch (err) {

@@ -30,6 +30,7 @@ services:
       - ../../db/migrations/017_auth_rate_limits.sql:/docker-entrypoint-initdb.d/017_auth_rate_limits.sql:ro
       - ../../db/migrations/018_org_oidc_providers_and_agent_sod.sql:/docker-entrypoint-initdb.d/018_org_oidc_providers_and_agent_sod.sql:ro
       - ../../db/migrations/019_agent_run_checkpoint_recovery.sql:/docker-entrypoint-initdb.d/019_agent_run_checkpoint_recovery.sql:ro
+      - ../../db/migrations/020_notification_and_recovery_reconcilers.sql:/docker-entrypoint-initdb.d/020_notification_and_recovery_reconcilers.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U handrail_cp -d handrail_control_plane"]
       interval: 5s

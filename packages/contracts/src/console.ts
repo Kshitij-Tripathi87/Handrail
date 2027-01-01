@@ -186,3 +186,160 @@ export const ConsoleActivityResponseSchema = z.object({
   next_cursor: z.number().int().nonnegative().nullable(),
 });
 export type ConsoleActivityResponse = z.infer<typeof ConsoleActivityResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Operator Recovery Summary & Per-Proposal Recovery Timeline (WP-R6)
+// Strictly redacted: NEVER exposes lease tokens, Edge credentials, notification
+// ciphertext, or raw customer target payloads.
+// ---------------------------------------------------------------------------
+
+export const RecoveryProposalItemSchema = z.object({
+  proposal_id: z.string().min(1),
+  action_name: z.string().min(1),
+  environment_id: z.string().min(1),
+  environment_name: z.string().nullable(),
+  status: z.string().min(1),
+  mode: z.enum(["shadow", "live"]),
+  reconciliation_required: z.boolean(),
+  operator_intervention_required: z.boolean(),
+  reconciliation_attempts: z.number().int().nonnegative(),
+  target_write_possible: z.boolean(),
+  receipt_status: z.enum(["none", "recorded", "uncertain"]),
+  readback_status: z.string().min(1),
+  updated_at: z.string().datetime(),
+  link_to: z.string().min(1),
+});
+export type RecoveryProposalItem = z.infer<typeof RecoveryProposalItemSchema>;
+
+export const RecoveryAgentRunItemSchema = z.object({
+  run_id: z.string().min(1),
+  agent_id: z.string().min(1),
+  environment_id: z.string().min(1),
+  environment_name: z.string().nullable(),
+  status: z.string().min(1),
+  recovery_state: z.string().min(1),
+  current_step: z.number().int().nonnegative(),
+  lease_epoch: z.number().int().nonnegative(),
+  recovery_count: z.number().int().nonnegative(),
+  ambiguous_attempts: z.number().int().nonnegative(),
+  last_error: z.string().nullable(),
+  updated_at: z.string().datetime(),
+});
+export type RecoveryAgentRunItem = z.infer<typeof RecoveryAgentRunItemSchema>;
+
+export const RecoveryCheckpointItemSchema = z.object({
+  aggregate_id: z.string().min(1),
+  checkpoint_id: z.string().min(1),
+  state: z.string().min(1),
+  anchored: z.boolean(),
+  failure_reason: z.string().nullable(),
+  updated_at: z.string().datetime(),
+  link_to: z.string().min(1),
+});
+export type RecoveryCheckpointItem = z.infer<typeof RecoveryCheckpointItemSchema>;
+
+export const RecoveryDeadLetterItemSchema = z.object({
+  id: z.string().min(1),
+  proposal_id: z.string().min(1),
+  task_type: z.string().min(1),
+  environment_id: z.string().min(1),
+  environment_name: z.string().nullable(),
+  attempts: z.number().int().nonnegative(),
+  dead_letter_reason: z.string().nullable(),
+  replay_safe: z.boolean(),
+  created_at: z.string().datetime(),
+});
+export type RecoveryDeadLetterItem = z.infer<typeof RecoveryDeadLetterItemSchema>;
+
+export const RecoveryNotificationItemSchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  status: z.enum(["pending", "sending", "delivery_unknown", "delivered", "expired", "failed"]),
+  attempts: z.number().int().nonnegative(),
+  max_attempts: z.number().int().positive(),
+  provider_message_id: z.string().nullable(),
+  last_error: z.string().nullable(),
+  expires_at: z.string().datetime(),
+  created_at: z.string().datetime(),
+});
+export type RecoveryNotificationItem = z.infer<typeof RecoveryNotificationItemSchema>;
+
+export const RecoveryBillingStatusSchema = z.object({
+  state: z.string().min(1),
+  plan_code: z.string().min(1),
+  reconciliation_status: z.enum(["ok", "drift_detected", "provider_error"]),
+  last_reconciled_at: z.string().datetime().nullable(),
+  reconcile_failures: z.number().int().nonnegative(),
+  read_only_enforced: z.boolean(),
+  target_writes_authorized: z.literal(false),
+});
+export type RecoveryBillingStatus = z.infer<typeof RecoveryBillingStatusSchema>;
+
+export const ConsoleRecoverySummaryResponseSchema = z.object({
+  schema_version: z.literal(1),
+  generated_at: z.string().datetime(),
+  environment_id: z.string().nullable(),
+  g7_customer_writes_enabled: z.boolean(),
+  counts: z.object({
+    proposals_needing_reconciliation: z.number().int().nonnegative(),
+    proposals_operator_intervention: z.number().int().nonnegative(),
+    agent_runs_quarantined: z.number().int().nonnegative(),
+    agent_runs_recovering: z.number().int().nonnegative(),
+    checkpoints_unanchored_or_degraded: z.number().int().nonnegative(),
+    checkpoints_fork_detected: z.number().int().nonnegative(),
+    dead_letter_tasks: z.number().int().nonnegative(),
+    notifications_delivery_unknown: z.number().int().nonnegative(),
+    billing_reconciliation_issues: z.number().int().nonnegative(),
+  }),
+  proposals: z.array(RecoveryProposalItemSchema),
+  agent_runs: z.array(RecoveryAgentRunItemSchema),
+  evidence_checkpoints: z.array(RecoveryCheckpointItemSchema),
+  dead_letters: z.array(RecoveryDeadLetterItemSchema),
+  notifications: z.array(RecoveryNotificationItemSchema),
+  billing: RecoveryBillingStatusSchema.nullable(),
+});
+export type ConsoleRecoverySummaryResponse = z.infer<typeof ConsoleRecoverySummaryResponseSchema>;
+
+export const ProposalRecoveryDetailResponseSchema = z.object({
+  schema_version: z.literal(1),
+  generated_at: z.string().datetime(),
+  proposal_id: z.string().min(1),
+  action_name: z.string().min(1),
+  environment_id: z.string().min(1),
+  environment_name: z.string().nullable(),
+  status: z.string().min(1),
+  mode: z.enum(["shadow", "live"]),
+  reconciliation_required: z.boolean(),
+  operator_intervention_required: z.boolean(),
+  reconciliation_attempts: z.number().int().nonnegative(),
+  target_write_possible: z.boolean(),
+  allowed_operator_actions: z.array(z.enum(["reconcile"])),
+  attempts: z.array(
+    z.object({
+      id: z.string().min(1),
+      attempt_number: z.number().int().nonnegative(),
+      execution_kind: z.string().min(1),
+      verification_status: z.string().min(1),
+      error_code: z.string().nullable(),
+      started_at: z.string().datetime(),
+      finished_at: z.string().datetime().nullable(),
+    })
+  ),
+  executions: z.array(
+    z.object({
+      id: z.string().min(1),
+      status: z.string().min(1),
+      receipt_id: z.string().nullable(),
+      affected_row_count: z.number().int().nonnegative(),
+      created_at: z.string().datetime(),
+    })
+  ),
+  dead_letter_tasks: z.array(RecoveryDeadLetterItemSchema),
+  checkpoint_status: z.object({
+    anchor_state: z.string().min(1),
+    anchored_through_sequence: z.number().int().nonnegative(),
+    unanchored_tail_events: z.number().int().nonnegative(),
+    witness_state: z.string().min(1),
+  }),
+});
+export type ProposalRecoveryDetailResponse = z.infer<typeof ProposalRecoveryDetailResponseSchema>;
