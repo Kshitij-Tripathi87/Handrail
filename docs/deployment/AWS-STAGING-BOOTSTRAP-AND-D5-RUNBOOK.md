@@ -8,6 +8,18 @@
 
 ---
 
+## Step 0 — Verify Two-Account Operator Preflight (Read-Only, Fail-Closed)
+
+Before creating any cloud resources, verify that both distinct AWS account profiles (`handrail-acct-a` != `handrail-acct-b`), the operator toolchain (`aws`, `terraform`, `docker`, `openssl`, `node`), and local D5 dry-run/proof tests pass:
+
+```bash
+node scripts/aws/check-two-account-preflight.mjs \
+  --account-a-profile=handrail-acct-a \
+  --account-b-profile=handrail-acct-b
+```
+
+Proceed only when `preflight_status` is `"READY_FOR_TERRAFORM_APPLY"` and `distinct_accounts_verified` is `true`.
+
 ## Step 1 — Bootstrap Remote State Buckets, Lock Tables, ECR & D5 Control Bucket
 
 ```bash
@@ -33,7 +45,7 @@ AWS_PROFILE=handrail-acct-a ./scripts/aws/seed-secrets-manager.sh --account=a --
 AWS_PROFILE=handrail-acct-b ./scripts/aws/seed-secrets-manager.sh --account=b --region=ap-south-1 --env=pilot
 ```
 
-Copy ONLY the printed Secret ARNs into:
+Copy ONLY the printed Secret ARNs (including Account A's `oidc_secret_encryption_key` for per-organization OIDC client secret encryption at rest) into:
 - `infra/aws/environments/account-a-pilot/terraform.tfvars` (from `terraform.tfvars.example`)
 - `infra/aws/environments/account-b-evidence/terraform.tfvars` (from `terraform.tfvars.example`)
 
@@ -69,12 +81,12 @@ Copy ONLY the printed Secret ARNs into:
 
 From a private VPC migration task / bastion with access to the RDS master secret:
 
-1. **Account A Control Plane (`002..016` + `handrail_cp_runtime`):**
+1. **Account A Control Plane (`002..020` + `handrail_cp_runtime`):**
    ```bash
    DATABASE_URL="postgres://<master>@<acct-a-rds-endpoint>:5432/handrail_control_plane?sslmode=require" \
      pnpm run db:migrate
    ```
-   Confirm log output: `verified handrail_cp_runtime (rolcanlogin=true, rolsuper=false, rolbypassrls=false)`.
+   Confirm log output: `verified handrail_cp_runtime (rolcanlogin=true, rolsuper=false, rolbypassrls=false)` and all migrations through `020_notification_and_recovery_reconcilers.sql` applied.
    Set a strong password on `handrail_cp_runtime` via `ALTER ROLE` and update `handrail/pilot/acct-a/database_url` in AWS Secrets Manager with the restricted `handrail_cp_runtime` DSN.
 
 2. **Account B Checkpoint Service (`db/checkpoint-service/postgres/001_checkpoint_log.sql`):**
@@ -106,4 +118,4 @@ From a private VPC migration task / bastion with access to the RDS master secret
    HANDRAIL_WITNESS_AUTH_TOKEN="<witness-token>" \
      node scripts/d5/qualify-aws-evidence.mjs --output="reports/d5-aws-$(date -u +%Y%m%dT%H%M%SZ).json"
    ```
-3. Confirm `live_probes: "PASS"` (exit code `2` is expected until an independent security reviewer signs off Account A separation and Witness ownership), archive the JSON report, and run one live **RDS PostgreSQL 16 PITR restore drill** per `docs/runbooks/postgres-backup-restore-and-dr.md`.
+3. Confirm `live_probes: "PASS"` (exit code `2` is expected until an independent security reviewer signs off Account A separation and Witness ownership), verify CloudWatch alarm wiring (`P0-CRITICAL-checkpoint-fork-detected` in Account B, `CRITICAL-evidence-tamper` and `worker-tick-errors` in Account A), verify the `/recovery` Operator Recovery Console renders clean zero-alert status with `g7_customer_writes_enabled: false`, archive the JSON report, and run one live **RDS PostgreSQL 16 PITR restore drill** per `docs/runbooks/postgres-backup-restore-and-dr.md`.
