@@ -496,7 +496,29 @@ export interface AgentClientRow {
   scopes: string[];
   expires_at: string;
   revoked_at: string | null;
+  created_by_user_id?: string | null;
   created_at: string;
+}
+
+export interface OrgOidcProviderRow {
+  id: string;
+  tenant_id: string;
+  org_slug: string;
+  issuer: string;
+  client_id: string;
+  client_secret_enc: string | null;
+  authorization_endpoint: string | null;
+  token_endpoint: string | null;
+  jwks_uri: string | null;
+  scopes: string;
+  role_claim: string;
+  allowed_mfa_acr_values: string[];
+  verified_email_domains: string[];
+  enabled: boolean;
+  created_by_user_id: string | null;
+  updated_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ActionDefinitionRow {
@@ -529,6 +551,7 @@ export interface ChangeProposalRow {
   tenant_id: string;
   environment_id: string;
   agent_id: string;
+  initiator_user_id?: string | null;
   action_name: string;
   action_version: number;
   policy_version_id: string;
@@ -918,6 +941,7 @@ export interface TransitionAtomicInput {
   approval?: ApprovalDecisionRow;
   consumeApprovalProposalId?: string;
   consumeApprovalId?: string;
+  consumeApprovalIds?: string[];
   execution?: ExecutionRecordRow;
   compensation?: CompensationRecordRow;
   outboxTask?: Omit<OutboxEventRow, "delivery_state" | "lease_id" | "lease_token" | "epoch" | "lease_expires_at" | "attempts">;
@@ -1335,6 +1359,7 @@ export interface ControlPlaneStore {
   listProposals(tenantId: string, statusFilter?: ProposalState): Promise<ChangeProposalRow[]>;
   getSnapshot(tenantId: string, proposalId: string): Promise<ProposalSnapshotRow | null>;
   getLatestApproval(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow | null>;
+  listApprovals?(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow[]>;
   listExecutionRecords?(tenantId: string, proposalId: string): Promise<ExecutionRecordRow[]>;
   listExecutionAttempts?(tenantId: string, proposalId: string): Promise<ExecutionAttemptRow[]>;
   listCompensationRecords?(tenantId: string, proposalId: string): Promise<CompensationRecordRow[]>;
@@ -1650,6 +1675,25 @@ export interface ControlPlaneStore {
     cost?: number;
     nowMs: number;
   }): Promise<RateLimitDecision | null>;
+  // Per-organization OIDC IdP bindings (Wave 2 — S7)
+  upsertOrgOidcProviderAtomic?(params: {
+    provider: Omit<OrgOidcProviderRow, "id" | "created_at" | "updated_at"> & { id?: string };
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrgOidcProviderRow>;
+  getOrgOidcProvider?(tenantId: string): Promise<OrgOidcProviderRow | null>;
+  deleteOrgOidcProviderAtomic?(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<boolean>;
+  lookupOrgOidcProviderBySlug?(orgSlug: string): Promise<OrgOidcProviderRow | null>;
+  lookupOrgOidcProviderByTenant?(tenantId: string): Promise<OrgOidcProviderRow | null>;
+  discoverOrgOidcProviderByEmailDomain?(
+    domain: string
+  ): Promise<{ tenant_id: string; org_slug: string; issuer: string } | null>;
   purgeExpiredRevokedSessions?(nowIso: string): Promise<number>;
   createLocalDevCredential?(params: {
     identityId: string;

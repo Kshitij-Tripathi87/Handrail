@@ -88,6 +88,41 @@ export const SwitchActiveOrganizationRequestSchema = z
   .strict();
 export type SwitchActiveOrganizationRequest = z.infer<typeof SwitchActiveOrganizationRequestSchema>;
 
+const DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const ORG_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+
+export const UpsertOrgOidcProviderRequestSchema = z
+  .object({
+    org_slug: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(ORG_SLUG_PATTERN, "org_slug must be 3-63 lowercase alphanumeric characters or hyphens"),
+    issuer: z.string().trim().url().max(2048),
+    client_id: z.string().trim().min(1).max(512),
+    client_secret: z.string().min(1).max(2048).nullable().optional(),
+    authorization_endpoint: z.string().trim().url().max(2048).nullable().optional(),
+    token_endpoint: z.string().trim().url().max(2048).nullable().optional(),
+    jwks_uri: z.string().trim().url().max(2048).nullable().optional(),
+    scopes: z.string().trim().min(1).max(512).optional().default("openid profile email"),
+    role_claim: z.string().trim().min(1).max(128).optional().default("groups"),
+    allowed_mfa_acr_values: z.array(z.string().trim().min(1).max(256)).max(32).optional().default([]),
+    verified_email_domains: z
+      .array(
+        z
+          .string()
+          .trim()
+          .toLowerCase()
+          .regex(DOMAIN_PATTERN, "Invalid email domain format")
+      )
+      .max(20)
+      .optional()
+      .default([]),
+    enabled: z.boolean().optional().default(true),
+  })
+  .strict();
+export type UpsertOrgOidcProviderRequest = z.infer<typeof UpsertOrgOidcProviderRequestSchema>;
+
 export const UpdateOrganizationRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(200).optional(),

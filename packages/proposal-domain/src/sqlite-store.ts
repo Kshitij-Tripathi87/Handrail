@@ -101,6 +101,7 @@ import {
   type SigningKeyRow,
   type TenantIntegrationRow,
   type TenantQuotaRow,
+  type OrgOidcProviderRow,
   type TrajectoryRecordRow,
   type TransitionAtomicInput,
   type UserRow,
@@ -136,6 +137,9 @@ function mapProposalRow(r: Record<string, unknown>): ChangeProposalRow {
     tenant_id: String(r.tenant_id),
     environment_id: String(r.environment_id),
     agent_id: String(r.agent_id),
+    ...(r.initiator_user_id !== undefined
+      ? { initiator_user_id: r.initiator_user_id ? String(r.initiator_user_id) : null }
+      : {}),
     action_name: String(r.action_name),
     action_version: Number(r.action_version),
     policy_version_id: String(r.policy_version_id),
@@ -252,6 +256,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasAlertsSchema: boolean;
   private readonly hasRevokedSessionsSchema: boolean;
   private readonly hasAuthRateLimitsSchema: boolean;
+  private readonly hasOrgOidcSchema: boolean;
+  private readonly hasAgentSodSchema: boolean;
   private readonly hasLocalDevCredentialsSchema: boolean;
   private readonly hasWorkerHeartbeatsSchema: boolean;
 
@@ -287,6 +293,9 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       hasTable("incident_timeline_notes");
     this.hasRevokedSessionsSchema = hasTable("revoked_sessions");
     this.hasAuthRateLimitsSchema = hasTable("auth_rate_limits");
+    this.hasOrgOidcSchema = hasTable("org_oidc_providers");
+    this.hasAgentSodSchema =
+      hasColumn("agent_clients", "created_by_user_id") && hasColumn("change_proposals", "initiator_user_id");
     this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
     this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
   }
@@ -734,6 +743,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       scopes: JSON.parse(String(r.scopes_json)) as string[],
       expires_at: String(r.expires_at),
       revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
       created_at: String(r.created_at),
     };
   }
@@ -753,6 +763,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       scopes: JSON.parse(String(r.scopes_json)) as string[],
       expires_at: String(r.expires_at),
       revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
       created_at: String(r.created_at),
     }));
   }
@@ -983,44 +994,86 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         };
       }
 
-      this.db
-        .prepare(
-          `INSERT INTO change_proposals (
-            id, tenant_id, environment_id, agent_id, action_name, action_version,
-            policy_version_id, policy_version, policy_digest, mode, status,
-            terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
-            parameters_json, request_digest, preview_digest, target_set_digest,
-            idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          pr.id,
-          pr.tenant_id,
-          pr.environment_id,
-          pr.agent_id,
-          pr.action_name,
-          pr.action_version,
-          pr.policy_version_id,
-          pr.policy_version,
-          pr.policy_digest,
-          pr.mode,
-          pr.status,
-          pr.terminal_reason,
-          pr.decision_source,
-          pr.reconciliation_required ? 1 : 0,
-          pr.reconciliation_attempts,
-          canonicalizeJson(pr.parameters),
-          pr.request_digest,
-          pr.preview_digest,
-          pr.target_set_digest,
-          pr.idempotency_key_hash,
-          pr.reason,
-          pr.revision,
-          pr.expires_at,
-          pr.undo_expires_at,
-          pr.created_at,
-          pr.updated_at
-        );
+      if (this.hasAgentSodSchema) {
+        this.db
+          .prepare(
+            `INSERT INTO change_proposals (
+              id, tenant_id, environment_id, agent_id, initiator_user_id, action_name, action_version,
+              policy_version_id, policy_version, policy_digest, mode, status,
+              terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
+              parameters_json, request_digest, preview_digest, target_set_digest,
+              idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            pr.id,
+            pr.tenant_id,
+            pr.environment_id,
+            pr.agent_id,
+            pr.initiator_user_id ?? null,
+            pr.action_name,
+            pr.action_version,
+            pr.policy_version_id,
+            pr.policy_version,
+            pr.policy_digest,
+            pr.mode,
+            pr.status,
+            pr.terminal_reason,
+            pr.decision_source,
+            pr.reconciliation_required ? 1 : 0,
+            pr.reconciliation_attempts,
+            canonicalizeJson(pr.parameters),
+            pr.request_digest,
+            pr.preview_digest,
+            pr.target_set_digest,
+            pr.idempotency_key_hash,
+            pr.reason,
+            pr.revision,
+            pr.expires_at,
+            pr.undo_expires_at,
+            pr.created_at,
+            pr.updated_at
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO change_proposals (
+              id, tenant_id, environment_id, agent_id, action_name, action_version,
+              policy_version_id, policy_version, policy_digest, mode, status,
+              terminal_reason, decision_source, reconciliation_required, reconciliation_attempts,
+              parameters_json, request_digest, preview_digest, target_set_digest,
+              idempotency_key_hash, reason, revision, expires_at, undo_expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            pr.id,
+            pr.tenant_id,
+            pr.environment_id,
+            pr.agent_id,
+            pr.action_name,
+            pr.action_version,
+            pr.policy_version_id,
+            pr.policy_version,
+            pr.policy_digest,
+            pr.mode,
+            pr.status,
+            pr.terminal_reason,
+            pr.decision_source,
+            pr.reconciliation_required ? 1 : 0,
+            pr.reconciliation_attempts,
+            canonicalizeJson(pr.parameters),
+            pr.request_digest,
+            pr.preview_digest,
+            pr.target_set_digest,
+            pr.idempotency_key_hash,
+            pr.reason,
+            pr.revision,
+            pr.expires_at,
+            pr.undo_expires_at,
+            pr.created_at,
+            pr.updated_at
+          );
+      }
 
       this.db
         .prepare(
@@ -1101,13 +1154,17 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getLatestApproval(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow | null> {
-    const r = this.db
+    const all = await this.listApprovals(tenantId, proposalId);
+    return all[0] ?? null;
+  }
+
+  async listApprovals(tenantId: string, proposalId: string): Promise<ApprovalDecisionRow[]> {
+    const rows = this.db
       .prepare(
-        `SELECT * FROM approval_decisions WHERE tenant_id = ? AND proposal_id = ? ORDER BY created_at DESC LIMIT 1`
+        `SELECT * FROM approval_decisions WHERE tenant_id = ? AND proposal_id = ? ORDER BY created_at DESC`
       )
-      .get(tenantId, proposalId) as Record<string, unknown> | undefined;
-    if (!r) return null;
-    return {
+      .all(tenantId, proposalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
       id: String(r.id),
       tenant_id: String(r.tenant_id),
       proposal_id: String(r.proposal_id),
@@ -1120,7 +1177,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       consumed_at: r.consumed_at ? String(r.consumed_at) : null,
       expires_at: String(r.expires_at),
       created_at: String(r.created_at),
-    };
+    }));
   }
 
   async transitionProposalAtomic(input: TransitionAtomicInput): Promise<boolean> {
@@ -1210,19 +1267,25 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       }
 
       if (input.consumeApprovalProposalId) {
-        const consumed = input.consumeApprovalId
+        const idsToConsume =
+          input.consumeApprovalIds && input.consumeApprovalIds.length > 0
+            ? input.consumeApprovalIds
+            : input.consumeApprovalId
+              ? [input.consumeApprovalId]
+              : null;
+        const consumed = idsToConsume
           ? this.db
               .prepare(
                 `UPDATE approval_decisions
                  SET consumed_at = ?
                  WHERE tenant_id = ?
                    AND proposal_id = ?
-                   AND id = ?
+                   AND id IN (${idsToConsume.map(() => "?").join(", ")})
                    AND decision = 'approved'
                    AND consumed_at IS NULL
                    AND expires_at > ?`
               )
-              .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.consumeApprovalId, input.updatedAt)
+              .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId, ...idsToConsume, input.updatedAt)
           : this.db
               .prepare(
                 `UPDATE approval_decisions
@@ -1234,7 +1297,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
                    AND expires_at > ?`
               )
               .run(input.updatedAt, input.tenantId, input.consumeApprovalProposalId, input.updatedAt);
-        if (Number(consumed.changes) !== 1) {
+        const expectedCount = idsToConsume ? idsToConsume.length : 1;
+        if (Number(consumed.changes) !== expectedCount) {
           throw SqliteControlPlaneStore.ROLLBACK_SENTINEL;
         }
       }
@@ -4115,6 +4179,28 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     return this.runInTx(() => {
       const a = params.agent;
       try {
+      if (this.hasAgentSodSchema) {
+        this.db
+          .prepare(
+            `INSERT INTO agent_clients
+             (id, tenant_id, environment_id, client_id, key_id, token_hash, audience, scopes_json, expires_at, revoked_at, created_by_user_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            a.id,
+            a.tenant_id,
+            a.environment_id,
+            a.client_id,
+            a.key_id,
+            a.token_hash,
+            a.audience,
+            canonicalizeJson(a.scopes),
+            a.expires_at,
+            a.revoked_at,
+            a.created_by_user_id ?? params.actorId,
+            a.created_at
+          );
+      } else {
         this.db
           .prepare(
             `INSERT INTO agent_clients
@@ -4134,6 +4220,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             a.revoked_at,
             a.created_at
           );
+      }
       } catch (err) {
         if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
           throw new HandrailError("STATE_CONFLICT", `Agent client '${a.client_id}' already exists`);
@@ -7068,6 +7155,209 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     if (!this.hasRevokedSessionsSchema) return 0;
     const res = this.db.prepare(`DELETE FROM revoked_sessions WHERE expires_at <= ?`).run(nowIso);
     return Number(res.changes);
+  }
+
+  private mapSqliteOrgOidcProvider(r: Record<string, unknown>): OrgOidcProviderRow {
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      org_slug: String(r.org_slug),
+      issuer: String(r.issuer),
+      client_id: String(r.client_id),
+      client_secret_enc: r.client_secret_enc ? String(r.client_secret_enc) : null,
+      authorization_endpoint: r.authorization_endpoint ? String(r.authorization_endpoint) : null,
+      token_endpoint: r.token_endpoint ? String(r.token_endpoint) : null,
+      jwks_uri: r.jwks_uri ? String(r.jwks_uri) : null,
+      scopes: String(r.scopes),
+      role_claim: String(r.role_claim),
+      allowed_mfa_acr_values: JSON.parse(String(r.allowed_mfa_acr_values_json)) as string[],
+      verified_email_domains: JSON.parse(String(r.verified_email_domains_json)) as string[],
+      enabled: Number(r.enabled) === 1,
+      created_by_user_id: r.created_by_user_id ? String(r.created_by_user_id) : null,
+      updated_by_user_id: r.updated_by_user_id ? String(r.updated_by_user_id) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  async upsertOrgOidcProviderAtomic(params: {
+    provider: Omit<OrgOidcProviderRow, "id" | "created_at" | "updated_at"> & { id?: string };
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<OrgOidcProviderRow> {
+    if (!this.hasOrgOidcSchema) {
+      throw new HandrailError(
+        "POLICY_UNAVAILABLE",
+        "Per-organization OIDC provider storage is unavailable; apply SQLite migration 016"
+      );
+    }
+    const p = params.provider;
+    return this.runInTx(() => {
+      try {
+        const existing = this.db
+          .prepare(`SELECT id, client_secret_enc, created_at, created_by_user_id FROM org_oidc_providers WHERE tenant_id = ?`)
+          .get(p.tenant_id) as
+          | { id: string; client_secret_enc: string | null; created_at: string; created_by_user_id: string | null }
+          | undefined;
+        const secretToPersist = p.client_secret_enc ?? existing?.client_secret_enc ?? null;
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE org_oidc_providers
+               SET org_slug = ?, issuer = ?, client_id = ?, client_secret_enc = ?,
+                   authorization_endpoint = ?, token_endpoint = ?, jwks_uri = ?,
+                   scopes = ?, role_claim = ?, allowed_mfa_acr_values_json = ?,
+                   verified_email_domains_json = ?, enabled = ?, updated_by_user_id = ?, updated_at = ?
+               WHERE tenant_id = ?`
+            )
+            .run(
+              p.org_slug,
+              p.issuer,
+              p.client_id,
+              secretToPersist,
+              p.authorization_endpoint,
+              p.token_endpoint,
+              p.jwks_uri,
+              p.scopes,
+              p.role_claim,
+              canonicalizeJson(p.allowed_mfa_acr_values),
+              canonicalizeJson(p.verified_email_domains),
+              p.enabled ? 1 : 0,
+              p.updated_by_user_id ?? params.actorId,
+              params.nowIso,
+              p.tenant_id
+            );
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO org_oidc_providers (
+                 id, tenant_id, org_slug, issuer, client_id, client_secret_enc,
+                 authorization_endpoint, token_endpoint, jwks_uri, scopes, role_claim,
+                 allowed_mfa_acr_values_json, verified_email_domains_json, enabled,
+                 created_by_user_id, updated_by_user_id, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              p.id ?? randomUUID(),
+              p.tenant_id,
+              p.org_slug,
+              p.issuer,
+              p.client_id,
+              secretToPersist,
+              p.authorization_endpoint,
+              p.token_endpoint,
+              p.jwks_uri,
+              p.scopes,
+              p.role_claim,
+              canonicalizeJson(p.allowed_mfa_acr_values),
+              canonicalizeJson(p.verified_email_domains),
+              p.enabled ? 1 : 0,
+              p.created_by_user_id ?? params.actorId,
+              p.updated_by_user_id ?? params.actorId,
+              params.nowIso,
+              params.nowIso
+            );
+        }
+        const row = this.db
+          .prepare(`SELECT * FROM org_oidc_providers WHERE tenant_id = ? LIMIT 1`)
+          .get(p.tenant_id) as Record<string, unknown>;
+        const saved = this.mapSqliteOrgOidcProvider(row);
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: p.tenant_id,
+          aggregate_id: p.tenant_id,
+          event_type: "organization.oidc_provider_configured",
+          actor_id: params.actorId,
+          actor_role: params.actorRole,
+          payload: {
+            org_slug: saved.org_slug,
+            issuer: saved.issuer,
+            client_id: saved.client_id,
+            enabled: saved.enabled,
+            verified_email_domains: saved.verified_email_domains,
+          },
+          occurred_at: params.nowIso,
+        });
+        return saved;
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "OIDC issuer URL or organization slug is already claimed by another organization"
+          );
+        }
+        throw err;
+      }
+    });
+  }
+
+  async getOrgOidcProvider(tenantId: string): Promise<OrgOidcProviderRow | null> {
+    if (!this.hasOrgOidcSchema) return null;
+    const r = this.db
+      .prepare(`SELECT * FROM org_oidc_providers WHERE tenant_id = ? LIMIT 1`)
+      .get(tenantId) as Record<string, unknown> | undefined;
+    return r ? this.mapSqliteOrgOidcProvider(r) : null;
+  }
+
+  async deleteOrgOidcProviderAtomic(params: {
+    tenantId: string;
+    actorId: string;
+    actorRole: string;
+    nowIso: string;
+  }): Promise<boolean> {
+    if (!this.hasOrgOidcSchema) return false;
+    return this.runInTx(() => {
+      const existing = this.db
+        .prepare(`SELECT org_slug, issuer FROM org_oidc_providers WHERE tenant_id = ? LIMIT 1`)
+        .get(params.tenantId) as { org_slug: string; issuer: string } | undefined;
+      if (!existing) return false;
+      this.db.prepare(`DELETE FROM org_oidc_providers WHERE tenant_id = ?`).run(params.tenantId);
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.tenantId,
+        event_type: "organization.oidc_provider_removed",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: { org_slug: existing.org_slug, issuer: existing.issuer },
+        occurred_at: params.nowIso,
+      });
+      return true;
+    });
+  }
+
+  async lookupOrgOidcProviderBySlug(orgSlug: string): Promise<OrgOidcProviderRow | null> {
+    if (!this.hasOrgOidcSchema) return null;
+    const r = this.db
+      .prepare(`SELECT * FROM org_oidc_providers WHERE org_slug = ? AND enabled = 1 LIMIT 1`)
+      .get(orgSlug.trim().toLowerCase()) as Record<string, unknown> | undefined;
+    return r ? this.mapSqliteOrgOidcProvider(r) : null;
+  }
+
+  async lookupOrgOidcProviderByTenant(tenantId: string): Promise<OrgOidcProviderRow | null> {
+    if (!this.hasOrgOidcSchema) return null;
+    const r = this.db
+      .prepare(`SELECT * FROM org_oidc_providers WHERE tenant_id = ? AND enabled = 1 LIMIT 1`)
+      .get(tenantId) as Record<string, unknown> | undefined;
+    return r ? this.mapSqliteOrgOidcProvider(r) : null;
+  }
+
+  async discoverOrgOidcProviderByEmailDomain(
+    domain: string
+  ): Promise<{ tenant_id: string; org_slug: string; issuer: string } | null> {
+    if (!this.hasOrgOidcSchema) return null;
+    const normalized = domain.trim().toLowerCase();
+    const rows = this.db
+      .prepare(`SELECT tenant_id, org_slug, issuer, verified_email_domains_json FROM org_oidc_providers WHERE enabled = 1`)
+      .all() as Array<{ tenant_id: string; org_slug: string; issuer: string; verified_email_domains_json: string }>;
+    for (const r of rows) {
+      const domains = JSON.parse(r.verified_email_domains_json) as string[];
+      if (domains.includes(normalized)) {
+        return { tenant_id: r.tenant_id, org_slug: r.org_slug, issuer: r.issuer };
+      }
+    }
+    return null;
   }
 
   async createLocalDevCredential(params: {

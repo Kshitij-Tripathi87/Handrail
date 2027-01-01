@@ -14,6 +14,7 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
   const {
     opts,
     clockNow,
+    oidcSecretEncryptionKey,
     requireHuman,
     requireFederatedIdentity,
     revokeHumanSession,
@@ -417,5 +418,39 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
     }
     return opts.service.listOrganizationAudit(human, id, cursor, limit);
   });
+
+  // ---------------------------------------------------------------------------
+  // Per-Organization OIDC Identity Provider Configuration (Wave 2 — S7)
+  // ---------------------------------------------------------------------------
+  app.get("/v1/organizations/:id/oidc-provider", async (req) => {
+    const human = await requireHuman(req);
+    const { id } = req.params as { id: string };
+    return opts.service.getOrgOidcProvider(human, id);
+  });
+
+  app.put(
+    "/v1/organizations/:id/oidc-provider",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `oidc_admin:${human.id}`, 15, 0.25);
+      const { id } = req.params as { id: string };
+      return opts.service.upsertOrgOidcProvider(human, id, req.body, {
+        encryptionKey: oidcSecretEncryptionKey,
+        allowHttpForTests: Boolean(opts.allowHttpOrgOidcForTests ?? opts.oidc?.allowHttpIssuer),
+      });
+    }
+  );
+
+  app.delete(
+    "/v1/organizations/:id/oidc-provider",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `oidc_admin:${human.id}`, 15, 0.25);
+      const { id } = req.params as { id: string };
+      return opts.service.deleteOrgOidcProvider(human, id);
+    }
+  );
 
 }

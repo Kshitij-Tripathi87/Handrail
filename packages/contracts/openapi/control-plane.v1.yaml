@@ -144,6 +144,7 @@ components:
           example: { customer_id: cus_101, support_tier: priority }
         reason: { type: string, maxLength: 2000 }
         mode: { type: string, enum: [shadow, live], default: shadow }
+        initiator_user_id: { type: string, format: uuid, description: Optional human initiator UUID enforced under Separation of Duties. }
     CreateChangeProposalResponse:
       type: object
       required: [proposal_id, status, request_digest, duplicate]
@@ -203,6 +204,29 @@ components:
               decision: { type: string, enum: [allow, deny, require_approval] }
               approver_role: { type: string, minLength: 1, default: reviewer }
               approval_ttl_seconds: { type: integer, minimum: 1, default: 900 }
+              enforce_creator_sod: { type: boolean, default: false }
+              min_approvals: { type: integer, minimum: 1, maximum: 3, default: 1 }
+    UpsertOrgOidcProviderRequest:
+      type: object
+      additionalProperties: false
+      required: [org_slug, issuer, client_id]
+      properties:
+        org_slug: { type: string, minLength: 3, maxLength: 63, pattern: "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" }
+        issuer: { type: string, format: uri, minLength: 8, maxLength: 2048 }
+        client_id: { type: string, minLength: 1, maxLength: 512 }
+        client_secret: { type: string, minLength: 1, maxLength: 2048, writeOnly: true }
+        authorization_endpoint: { type: [string, "null"], format: uri, maxLength: 2048 }
+        token_endpoint: { type: [string, "null"], format: uri, maxLength: 2048 }
+        jwks_uri: { type: [string, "null"], format: uri, maxLength: 2048 }
+        scopes: { type: string, default: "openid profile email" }
+        role_claim: { type: string, default: groups }
+        allowed_mfa_acr_values:
+          type: array
+          items: { type: string }
+        verified_email_domains:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean, default: true }
     KillSwitchRequest:
       type: object
       required: [active]
@@ -302,10 +326,34 @@ paths:
             production_approvals_enabled, and organization_membership_roles_enabled.
             Organization membership roles are opt-in for hosted Control Plane
             administration. This flag never enables customer target writes.
+  /auth/oidc/discover:
+    get:
+      summary: Discover whether a work email domain is bound to a per-organization SSO identity provider
+      parameters:
+        - name: email
+          in: query
+          required: true
+          schema: { type: string, format: email }
+      responses:
+        "200":
+          description: Returns sso_enabled and org_slug (never reveals tenant secrets or membership lists)
+        "400":
+          description: Invalid email query parameter
+        "429":
+          description: Authentication rate limit exceeded
   /auth/oidc/start:
     get:
-      summary: Initiate OIDC Authorization Code + PKCE (S256) login
+      summary: Initiate OIDC Authorization Code + PKCE (S256) login (global or per-organization SSO)
       parameters:
+        - name: org
+          in: query
+          required: false
+          schema: { type: string, maxLength: 63 }
+          description: Optional organization SSO slug bound to a per-organization OIDC provider.
+        - name: tenant_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
         - name: return_to
           in: query
           required: false
@@ -314,12 +362,22 @@ paths:
       responses:
         "302":
           description: Redirect to configured OIDC issuer authorization endpoint
+        "404":
+          description: Requested organization OIDC provider is not configured or disabled
         "429":
           description: Authentication rate limit exceeded
   /auth/oidc/step-up:
     get:
       summary: Initiate fresh IdP MFA step-up ceremony (prompt=login, max_age=0)
       parameters:
+        - name: org
+          in: query
+          required: false
+          schema: { type: string, maxLength: 63 }
+        - name: tenant_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
         - name: return_to
           in: query
           required: false
@@ -1238,6 +1296,52 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Policy dry-run outcome and redacted diff preview }
+  /v1/organizations/{id}/oidc-provider:
+    get:
+      summary: Inspect the organization's per-tenant OIDC SSO provider configuration (never returns client secret)
+      security: [{ HumanSessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Per-organization OIDC provider summary or null }
+        "403": { description: Insufficient permission or cross-tenant access }
+    put:
+      summary: Configure or update the organization's per-tenant OIDC SSO provider (strict 1:1 issuer isolation)
+      description: Requires org_owner role with fresh MFA and CSRF token. Client secret is encrypted with AES-256-GCM at rest.
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpsertOrgOidcProviderRequest" }
+      responses:
+        "200": { description: Organization OIDC provider configured and audited }
+        "400": { description: Invalid URL, SSRF violation, or invalid schema }
+        "403": { description: Organization owner role with fresh MFA required }
+        "409": { description: Issuer URL or org_slug is already claimed by another organization }
+    delete:
+      summary: Remove the organization's per-tenant OIDC SSO provider and immediately invalidate sessions issued by it
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Organization OIDC provider removed and audited }
+        "403": { description: Organization owner role with fresh MFA required }
   /v1/organizations/{id}/notifications:
     get:
       summary: List redacted encrypted notification delivery envelopes for an organization

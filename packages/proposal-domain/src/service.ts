@@ -42,6 +42,7 @@ import {
   UpdateIncidentRequestSchema,
   UpdateMemberStatusRequestSchema,
   UpdateOrganizationRequestSchema,
+  UpsertOrgOidcProviderRequestSchema,
   type AgentRunState,
   type AgentRunTrigger,
   type AgentRunUsage,
@@ -80,18 +81,22 @@ import type { EdgeWorkCompletionPayload } from "@handrail/edge-gateway-core";
 import {
   computeEdgeCompletionDigest,
   type AgentRunRow,
+  type ApprovalDecisionRow,
   type ChangeProposalRow,
   type ControlPlaneStore,
   type DelegationChainRow,
   type EdgeCompletionIdempotencyRow,
+  type OrgOidcProviderRow,
   type OutboxEventRow,
   type PolicyVersionRow,
 } from "./store.js";
 import {
+  encryptSecretEnvelope,
   generateAgentToken,
   generateDelegationToken,
   generateEdgeToken,
   hashToken,
+  isBlockedSsrfHost,
   parseAgentToken,
   parseDelegationToken,
   parseEdgeToken,
@@ -489,6 +494,7 @@ export class ControlPlaneService {
       tenant_id: agent.tenantId,
       environment_id: env.id,
       agent_id: agent.id,
+      initiator_user_id: req.initiator_user_id ?? null,
       action_name: actionDef.action,
       action_version: actionDef.version,
       policy_version_id: policy.id,
@@ -803,6 +809,8 @@ export class ControlPlaneService {
     const activePolicy = await this.store.getActivePolicyVersion(human.tenantId, proposal.environment_id);
     const matchedRule = activePolicy?.rules.rules.find((r) => r.action === proposal.action_name);
     const requiredApproverRole = matchedRule?.approver_role ?? "reviewer";
+    const enforceCreatorSod = matchedRule?.enforce_creator_sod ?? false;
+    const minApprovals = matchedRule?.min_approvals ?? 1;
     const humanRoles = human.roles && human.roles.length > 0 ? human.roles : [human.role];
     if (!this.satisfiesRequiredApproverRole(humanRoles, requiredApproverRole)) {
       throw new HandrailError(
@@ -810,12 +818,53 @@ export class ControlPlaneService {
         `Policy requires '${requiredApproverRole}' role to approve '${proposal.action_name}'`
       );
     }
+
+    // Human-to-Agent Separation of Duties (Wave 2 — S7):
+    // 1. A human who initiated a proposal (e.g. via MCP/OAuth delegation) can NEVER approve it.
+    if (proposal.initiator_user_id && proposal.initiator_user_id === human.id) {
+      throw new HandrailError(
+        "SEPARATION_OF_DUTIES",
+        "Initiator cannot approve their own proposed action (separation of duties)"
+      );
+    }
+    // 2. When policy enables enforce_creator_sod, the human who provisioned the agent token cannot approve its mutations.
+    if (enforceCreatorSod) {
+      const agentRow = await this.store.getAgentById(human.tenantId, proposal.agent_id);
+      if (agentRow?.created_by_user_id && agentRow.created_by_user_id === human.id) {
+        throw new HandrailError(
+          "SEPARATION_OF_DUTIES",
+          "Policy enforces creator separation of duties; agent creator cannot approve this agent's proposal"
+        );
+      }
+    }
+
     const now = this.now();
+    const priorApprovals = this.store.listApprovals
+      ? await this.store.listApprovals(human.tenantId, proposalId)
+      : [];
+    const validPriorApprovals = priorApprovals.filter(
+      (a) =>
+        a.decision === "approved" &&
+        a.consumed_at === null &&
+        a.exact_preview_digest === parsed.data.preview_digest &&
+        a.policy_version === parsed.data.policy_version &&
+        Date.parse(a.expires_at) > now.getTime()
+    );
+    if (validPriorApprovals.some((a) => a.reviewer_id === human.id)) {
+      throw new HandrailError(
+        "SEPARATION_OF_DUTIES",
+        "Reviewer has already approved this proposal; a distinct additional approver is required"
+      );
+    }
+    const distinctPriorReviewers = new Set(validPriorApprovals.map((a) => a.reviewer_id));
+    const approvalsCollected = distinctPriorReviewers.size + 1;
+    const nextStatus: "APPROVED" | "PENDING_REVIEW" =
+      approvalsCollected >= minApprovals ? "APPROVED" : "PENDING_REVIEW";
 
     assertValidTransition({
       from: proposal.status,
       trigger: "APPROVE",
-      to: "APPROVED",
+      to: nextStatus,
       actorRole: "reviewer",
       actorId: human.id,
       requesterId: proposal.agent_id,
@@ -842,7 +891,7 @@ export class ControlPlaneService {
       tenantId: human.tenantId,
       proposalId,
       expectedRevision: proposal.revision,
-      nextStatus: "APPROVED",
+      nextStatus,
       decisionSource: "human",
       updatedAt: nowIso,
       approval: {
@@ -863,7 +912,7 @@ export class ControlPlaneService {
         id: randomUUID(),
         tenant_id: human.tenantId,
         aggregate_id: proposalId,
-        event_type: "proposal.approved",
+        event_type: nextStatus === "APPROVED" ? "proposal.approved" : "proposal.approval_recorded",
         actor_id: human.id,
         actor_role: human.role,
         payload: {
@@ -871,6 +920,8 @@ export class ControlPlaneService {
           preview_digest: parsed.data.preview_digest,
           policy_version: parsed.data.policy_version,
           required_approver_role: requiredApproverRole,
+          approvals_collected: approvalsCollected,
+          approvals_required: minApprovals,
         },
         occurred_at: nowIso,
       },
@@ -878,7 +929,13 @@ export class ControlPlaneService {
     if (!ok) {
       throw new HandrailError("STATE_CONFLICT", "Proposal revision changed concurrently");
     }
-    return { proposal_id: proposalId, status: "APPROVED" as const, artifact_id: artifact.artifact_id };
+    return {
+      proposal_id: proposalId,
+      status: nextStatus,
+      artifact_id: artifact.artifact_id,
+      approvals_collected: approvalsCollected,
+      approvals_required: minApprovals,
+    };
   }
 
   async rejectProposal(human: AuthenticatedHuman, proposalId: string, rawBody: unknown) {
@@ -1078,220 +1135,281 @@ export class ControlPlaneService {
       throw new HandrailError(code, reason);
     };
 
-    const approval = await this.store.getLatestApproval(agent.tenantId, proposalId);
-    if (
-      !approval ||
-      approval.tenant_id !== agent.tenantId ||
-      approval.proposal_id !== proposalId ||
-      approval.decision !== "approved" ||
-      approval.consumed_at !== null
-    ) {
+    const allApprovals = this.store.listApprovals
+      ? await this.store.listApprovals(agent.tenantId, proposalId)
+      : [];
+    const latestApproval = allApprovals[0] ?? (await this.store.getLatestApproval(agent.tenantId, proposalId));
+    const candidateApprovals: ApprovalDecisionRow[] =
+      allApprovals.length > 0
+        ? allApprovals.filter(
+            (a) =>
+              a.tenant_id === agent.tenantId &&
+              a.proposal_id === proposalId &&
+              a.decision === "approved" &&
+              a.consumed_at === null
+          )
+        : latestApproval &&
+            latestApproval.tenant_id === agent.tenantId &&
+            latestApproval.proposal_id === proposalId &&
+            latestApproval.decision === "approved" &&
+            latestApproval.consumed_at === null
+          ? [latestApproval]
+          : [];
+
+    if (candidateApprovals.length === 0) {
       return rejectDispatch("FORBIDDEN", "No unconsumed approval artifact for proposal", {
-        approval_id: approval?.id ?? null,
+        approval_id: latestApproval?.id ?? null,
       });
     }
 
-    if (!approval.reviewer_id || approval.reviewer_id === proposal.agent_id) {
-      return rejectDispatch("SEPARATION_OF_DUTIES", "Approval violates separation of duties", {
-        approval_id: approval.id,
-      });
-    }
-
-    // Re-verify live reviewer status and policy-required approver_role before dispatching APPLY
-    // so a suspended/revoked or demoted reviewer's in-flight approvals cannot execute.
-    const requiredApproverRole =
-      activePolicy.rules.rules.find((r) => r.action === proposal.action_name)?.approver_role ?? "reviewer";
-    const liveMember = this.store.getMemberById
-      ? await this.store.getMemberById(agent.tenantId, approval.reviewer_id, nowIso)
+    const matchedRule = activePolicy.rules.rules.find((r) => r.action === proposal.action_name);
+    const requiredApproverRole = matchedRule?.approver_role ?? "reviewer";
+    const enforceCreatorSod = matchedRule?.enforce_creator_sod ?? false;
+    const minApprovals = matchedRule?.min_approvals ?? 1;
+    const agentRow = enforceCreatorSod
+      ? await this.store.getAgentById(agent.tenantId, proposal.agent_id)
       : null;
-    if (liveMember) {
-      if (liveMember.membership_status !== "active" || liveMember.user_status !== "active") {
-        return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
-          approval_id: approval.id,
-          reviewer_id: approval.reviewer_id,
-        });
-      }
-      let liveRoles: string[] = liveMember.roles;
-      if (liveRoles.length === 0 && liveMember.membership_id === null) {
-        const legacyUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
-        if (legacyUser && legacyUser.status === "active") {
-          const historicalBindings = this.store.listMemberRoles
-            ? await this.store.listMemberRoles(agent.tenantId, approval.reviewer_id)
-            : [];
-          if (historicalBindings.length === 0) {
-            liveRoles = [legacyUser.role];
-          }
-        }
-      }
-      if (!this.satisfiesRequiredApproverRole(liveRoles, requiredApproverRole)) {
-        return rejectDispatch(
-          "FORBIDDEN",
-          `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
-          {
-            approval_id: approval.id,
-            reviewer_id: approval.reviewer_id,
-            required_approver_role: requiredApproverRole,
-          }
-        );
-      }
-    } else {
-      const liveUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
-      if (!liveUser || liveUser.status !== "active") {
-        return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
-          approval_id: approval.id,
-          reviewer_id: approval.reviewer_id,
-        });
-      }
-      if (!this.satisfiesRequiredApproverRole([liveUser.role], requiredApproverRole)) {
-        return rejectDispatch(
-          "FORBIDDEN",
-          `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
-          {
-            approval_id: approval.id,
-            reviewer_id: approval.reviewer_id,
-            required_approver_role: requiredApproverRole,
-          }
-        );
-      }
-    }
-
-    const approvalExpiresAtMs = Date.parse(approval.expires_at);
-    if (!Number.isFinite(approvalExpiresAtMs) || now.getTime() >= approvalExpiresAtMs) {
-      return rejectDispatch("PROPOSAL_EXPIRED", "Approval decision has expired", {
-        approval_id: approval.id,
-        expires_at: approval.expires_at,
-      });
-    }
 
     if (!proposal.preview_digest || !proposal.target_set_digest) {
       return rejectDispatch("DIGEST_MISMATCH", "Proposal is missing preview or target-set digest", {
-        approval_id: approval.id,
+        approval_id: candidateApprovals[0]!.id,
       });
     }
 
     const snapshot = await this.store.getSnapshot(agent.tenantId, proposalId);
     if (!snapshot || snapshot.tenant_id !== agent.tenantId || snapshot.proposal_id !== proposalId) {
       return rejectDispatch("DIGEST_MISMATCH", "Proposal snapshot is missing before dispatch", {
-        approval_id: approval.id,
+        approval_id: candidateApprovals[0]!.id,
       });
     }
     if (snapshot.pk_set_digest !== proposal.target_set_digest) {
       return rejectDispatch("DIGEST_MISMATCH", "Proposal snapshot digest mismatch before dispatch", {
-        approval_id: approval.id,
+        approval_id: candidateApprovals[0]!.id,
       });
     }
 
-    if (approval.exact_preview_digest !== proposal.preview_digest) {
-      return rejectDispatch("DIGEST_MISMATCH", "Approval preview digest does not match proposal", {
-        approval_id: approval.id,
-      });
-    }
-    if (approval.policy_version !== proposal.policy_version) {
-      return rejectDispatch("DIGEST_MISMATCH", "Approval policy version does not match proposal", {
-        approval_id: approval.id,
-      });
-    }
-
-    const parsedArtifact = ApprovalArtifactSchema.safeParse(approval.artifact_json);
-    if (!parsedArtifact.success) {
-      return rejectDispatch("FORBIDDEN", "Approval artifact is missing or malformed", {
-        approval_id: approval.id,
-      });
-    }
-    const artifact = parsedArtifact.data;
-
-    const artifactExpiresAtMs = Date.parse(artifact.expires_at);
-    const artifactApprovedAtMs = Date.parse(artifact.approved_at);
-    if (!Number.isFinite(artifactExpiresAtMs) || now.getTime() >= artifactExpiresAtMs) {
-      return rejectDispatch("PROPOSAL_EXPIRED", "Approval artifact has expired", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-        expires_at: artifact.expires_at,
-      });
-    }
-    if (
-      !Number.isFinite(artifactApprovedAtMs) ||
-      artifactApprovedAtMs >= artifactExpiresAtMs ||
-      artifactApprovedAtMs > now.getTime() + 60_000
-    ) {
-      return rejectDispatch("FORBIDDEN", "Approval artifact timestamps are invalid", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-      });
-    }
-    if (artifact.reviewer_subject_id === proposal.agent_id) {
-      return rejectDispatch("SEPARATION_OF_DUTIES", "Approval artifact violates separation of duties", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-      });
-    }
-    if (
-      artifact.artifact_id !== approval.id ||
-      artifact.proposal_id !== proposal.id ||
-      artifact.tenant_id !== agent.tenantId ||
-      artifact.environment_id !== proposal.environment_id ||
-      artifact.action_name !== proposal.action_name ||
-      artifact.action_version !== proposal.action_version ||
-      artifact.policy_version !== proposal.policy_version ||
-      artifact.proposal_digest !== proposal.request_digest ||
-      artifact.preview_digest !== proposal.preview_digest ||
-      artifact.target_set_digest !== proposal.target_set_digest ||
-      artifact.reviewer_subject_id !== approval.reviewer_id ||
-      artifactExpiresAtMs !== approvalExpiresAtMs
-    ) {
-      return rejectDispatch("DIGEST_MISMATCH", "Approval artifact binding mismatch", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-      });
-    }
-
-    // Verify Ed25519 signature against trusted signing key history (never trust retired/revoked/expired/wrong-purpose keys).
     const keyRows = await this.store.getSigningKeys(true);
-    const signingKey = keyRows.find((k) => k.kid === artifact.kid);
-    if (!signingKey) {
-      return rejectDispatch("FORBIDDEN", "Approval artifact references unknown signing key", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-      });
-    }
-    if (signingKey.purpose && signingKey.purpose !== "approval") {
-      return rejectDispatch("FORBIDDEN", "Approval artifact signing key has wrong purpose", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-        key_purpose: signingKey.purpose,
-      });
-    }
-    if (signingKey.status !== "active" && signingKey.status !== "grace") {
-      return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not active for dispatch", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-        key_status: signingKey.status,
-      });
-    }
-    if (signingKey.not_before) {
-      const notBeforeMs = Date.parse(signingKey.not_before);
-      if (!Number.isFinite(notBeforeMs) || artifactApprovedAtMs < notBeforeMs) {
-        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not yet valid (before not_before)", {
+    const verifiedReviewerIds = new Set<string>();
+    const verifiedApprovalIds: string[] = [];
+    let primaryApproval: ApprovalDecisionRow | null = null;
+    let primaryArtifactKid: string | null = null;
+
+    for (const approval of candidateApprovals) {
+      if (!approval.reviewer_id || approval.reviewer_id === proposal.agent_id) {
+        return rejectDispatch("SEPARATION_OF_DUTIES", "Approval violates separation of duties", {
+          approval_id: approval.id,
+        });
+      }
+      if (proposal.initiator_user_id && approval.reviewer_id === proposal.initiator_user_id) {
+        return rejectDispatch("SEPARATION_OF_DUTIES", "Initiator cannot approve their own proposed action", {
+          approval_id: approval.id,
+          reviewer_id: approval.reviewer_id,
+        });
+      }
+      if (enforceCreatorSod && agentRow?.created_by_user_id && approval.reviewer_id === agentRow.created_by_user_id) {
+        return rejectDispatch(
+          "SEPARATION_OF_DUTIES",
+          "Policy enforces creator separation of duties; agent creator cannot approve this agent's proposal",
+          {
+            approval_id: approval.id,
+            reviewer_id: approval.reviewer_id,
+          }
+        );
+      }
+
+      // Re-verify live reviewer status and policy-required approver_role before dispatching APPLY
+      // so a suspended/revoked or demoted reviewer's in-flight approvals cannot execute.
+      const liveMember = this.store.getMemberById
+        ? await this.store.getMemberById(agent.tenantId, approval.reviewer_id, nowIso)
+        : null;
+      if (liveMember) {
+        if (liveMember.membership_status !== "active" || liveMember.user_status !== "active") {
+          return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
+            approval_id: approval.id,
+            reviewer_id: approval.reviewer_id,
+          });
+        }
+        let liveRoles: string[] = liveMember.roles;
+        if (liveRoles.length === 0 && liveMember.membership_id === null) {
+          const legacyUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
+          if (legacyUser && legacyUser.status === "active") {
+            const historicalBindings = this.store.listMemberRoles
+              ? await this.store.listMemberRoles(agent.tenantId, approval.reviewer_id)
+              : [];
+            if (historicalBindings.length === 0) {
+              liveRoles = [legacyUser.role];
+            }
+          }
+        }
+        if (!this.satisfiesRequiredApproverRole(liveRoles, requiredApproverRole)) {
+          return rejectDispatch(
+            "FORBIDDEN",
+            `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
+            {
+              approval_id: approval.id,
+              reviewer_id: approval.reviewer_id,
+              required_approver_role: requiredApproverRole,
+            }
+          );
+        }
+      } else {
+        const liveUser = await this.store.getUserById(agent.tenantId, approval.reviewer_id);
+        if (!liveUser || liveUser.status !== "active") {
+          return rejectDispatch("FORBIDDEN", "Approving reviewer account is inactive or revoked", {
+            approval_id: approval.id,
+            reviewer_id: approval.reviewer_id,
+          });
+        }
+        if (!this.satisfiesRequiredApproverRole([liveUser.role], requiredApproverRole)) {
+          return rejectDispatch(
+            "FORBIDDEN",
+            `Approving reviewer no longer holds required '${requiredApproverRole}' role`,
+            {
+              approval_id: approval.id,
+              reviewer_id: approval.reviewer_id,
+              required_approver_role: requiredApproverRole,
+            }
+          );
+        }
+      }
+
+      const approvalExpiresAtMs = Date.parse(approval.expires_at);
+      if (!Number.isFinite(approvalExpiresAtMs) || now.getTime() >= approvalExpiresAtMs) {
+        return rejectDispatch("PROPOSAL_EXPIRED", "Approval decision has expired", {
+          approval_id: approval.id,
+          expires_at: approval.expires_at,
+        });
+      }
+
+      if (approval.exact_preview_digest !== proposal.preview_digest) {
+        return rejectDispatch("DIGEST_MISMATCH", "Approval preview digest does not match proposal", {
+          approval_id: approval.id,
+        });
+      }
+      if (approval.policy_version !== proposal.policy_version) {
+        return rejectDispatch("DIGEST_MISMATCH", "Approval policy version does not match proposal", {
+          approval_id: approval.id,
+        });
+      }
+
+      const parsedArtifact = ApprovalArtifactSchema.safeParse(approval.artifact_json);
+      if (!parsedArtifact.success) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact is missing or malformed", {
+          approval_id: approval.id,
+        });
+      }
+      const artifact = parsedArtifact.data;
+
+      const artifactExpiresAtMs = Date.parse(artifact.expires_at);
+      const artifactApprovedAtMs = Date.parse(artifact.approved_at);
+      if (!Number.isFinite(artifactExpiresAtMs) || now.getTime() >= artifactExpiresAtMs) {
+        return rejectDispatch("PROPOSAL_EXPIRED", "Approval artifact has expired", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+          expires_at: artifact.expires_at,
+        });
+      }
+      if (
+        !Number.isFinite(artifactApprovedAtMs) ||
+        artifactApprovedAtMs >= artifactExpiresAtMs ||
+        artifactApprovedAtMs > now.getTime() + 60_000
+      ) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact timestamps are invalid", {
           approval_id: approval.id,
           kid: artifact.kid,
         });
       }
-    }
-    if (signingKey.not_after !== null) {
-      const notAfterMs = Date.parse(signingKey.not_after);
-      if (!Number.isFinite(notAfterMs) || now.getTime() > notAfterMs || artifactApprovedAtMs > notAfterMs) {
-        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is past not_after", {
+      if (artifact.reviewer_subject_id === proposal.agent_id) {
+        return rejectDispatch("SEPARATION_OF_DUTIES", "Approval artifact violates separation of duties", {
           approval_id: approval.id,
           kid: artifact.kid,
         });
       }
+      if (
+        artifact.artifact_id !== approval.id ||
+        artifact.proposal_id !== proposal.id ||
+        artifact.tenant_id !== agent.tenantId ||
+        artifact.environment_id !== proposal.environment_id ||
+        artifact.action_name !== proposal.action_name ||
+        artifact.action_version !== proposal.action_version ||
+        artifact.policy_version !== proposal.policy_version ||
+        artifact.proposal_digest !== proposal.request_digest ||
+        artifact.preview_digest !== proposal.preview_digest ||
+        artifact.target_set_digest !== proposal.target_set_digest ||
+        artifact.reviewer_subject_id !== approval.reviewer_id ||
+        artifactExpiresAtMs !== approvalExpiresAtMs
+      ) {
+        return rejectDispatch("DIGEST_MISMATCH", "Approval artifact binding mismatch", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
+
+      const signingKey = keyRows.find((k) => k.kid === artifact.kid);
+      if (!signingKey) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact references unknown signing key", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
+      if (signingKey.purpose && signingKey.purpose !== "approval") {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signing key has wrong purpose", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+          key_purpose: signingKey.purpose,
+        });
+      }
+      if (signingKey.status !== "active" && signingKey.status !== "grace") {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not active for dispatch", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+          key_status: signingKey.status,
+        });
+      }
+      if (signingKey.not_before) {
+        const notBeforeMs = Date.parse(signingKey.not_before);
+        if (!Number.isFinite(notBeforeMs) || artifactApprovedAtMs < notBeforeMs) {
+          return rejectDispatch("FORBIDDEN", "Approval artifact signing key is not yet valid (before not_before)", {
+            approval_id: approval.id,
+            kid: artifact.kid,
+          });
+        }
+      }
+      if (signingKey.not_after !== null) {
+        const notAfterMs = Date.parse(signingKey.not_after);
+        if (!Number.isFinite(notAfterMs) || now.getTime() > notAfterMs || artifactApprovedAtMs > notAfterMs) {
+          return rejectDispatch("FORBIDDEN", "Approval artifact signing key is past not_after", {
+            approval_id: approval.id,
+            kid: artifact.kid,
+          });
+        }
+      }
+      if (!verifyEnvelope(artifact, { [signingKey.kid]: signingKey.public_key_pem })) {
+        return rejectDispatch("FORBIDDEN", "Approval artifact signature verification failed", {
+          approval_id: approval.id,
+          kid: artifact.kid,
+        });
+      }
+
+      verifiedReviewerIds.add(approval.reviewer_id);
+      verifiedApprovalIds.push(approval.id);
+      if (!primaryApproval) {
+        primaryApproval = approval;
+        primaryArtifactKid = artifact.kid;
+      }
     }
-    if (!verifyEnvelope(artifact, { [signingKey.kid]: signingKey.public_key_pem })) {
-      return rejectDispatch("FORBIDDEN", "Approval artifact signature verification failed", {
-        approval_id: approval.id,
-        kid: artifact.kid,
-      });
+
+    if (verifiedReviewerIds.size < minApprovals || !primaryApproval) {
+      return rejectDispatch(
+        "FORBIDDEN",
+        `Policy requires ${minApprovals} distinct active approvers; only ${verifiedReviewerIds.size} valid approval(s) present`,
+        {
+          approvals_verified: verifiedReviewerIds.size,
+          approvals_required: minApprovals,
+        }
+      );
     }
+    const approval = primaryApproval;
 
     const ok = await this.store.transitionProposalAtomic({
       tenantId: agent.tenantId,
@@ -1301,6 +1419,7 @@ export class ControlPlaneService {
       updatedAt: nowIso,
       consumeApprovalProposalId: proposalId,
       consumeApprovalId: approval.id,
+      consumeApprovalIds: verifiedApprovalIds,
       outboxTask: {
         id: randomUUID(),
         tenant_id: agent.tenantId,
@@ -1317,7 +1436,12 @@ export class ControlPlaneService {
         event_type: "proposal.apply_queued",
         actor_id: agent.id,
         actor_role: "agent",
-        payload: { approval_id: approval.id, kid: artifact.kid },
+        payload: {
+          approval_id: approval.id,
+          approval_ids: verifiedApprovalIds,
+          kid: primaryArtifactKid,
+          approvals_verified: verifiedReviewerIds.size,
+        },
         occurred_at: nowIso,
       },
     });
@@ -3758,6 +3882,139 @@ export class ControlPlaneService {
     return this.store.listOrganizationAuditPage(human.tenantId, cursor, limit);
   }
 
+  private assertSafeOidcEndpointUrl(rawUrl: string, label: string, allowHttpForTests: boolean): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new HandrailError("INVALID_REQUEST", `Invalid OIDC ${label} URL`);
+    }
+    const isProd = process.env.NODE_ENV === "production";
+    const allowHttp = !isProd && allowHttpForTests;
+    if ((parsed.protocol !== "https:" && !allowHttp) || parsed.username || parsed.password || parsed.hash) {
+      throw new HandrailError("INVALID_REQUEST", `OIDC ${label} must be a clean HTTPS URL without credentials`);
+    }
+    if (label === "issuer" && parsed.search) {
+      throw new HandrailError("INVALID_REQUEST", "OIDC issuer URL must not contain query parameters");
+    }
+    if (!allowHttp && isBlockedSsrfHost(parsed.hostname)) {
+      throw new HandrailError("FORBIDDEN", `OIDC ${label} host is blocked by SSRF policy`);
+    }
+    return rawUrl.trim();
+  }
+
+  private formatOrgOidcProviderPublic(row: OrgOidcProviderRow) {
+    return {
+      id: row.id,
+      tenant_id: row.tenant_id,
+      org_slug: row.org_slug,
+      issuer: row.issuer,
+      client_id: row.client_id,
+      client_secret_configured: Boolean(row.client_secret_enc),
+      authorization_endpoint: row.authorization_endpoint,
+      token_endpoint: row.token_endpoint,
+      jwks_uri: row.jwks_uri,
+      scopes: row.scopes,
+      role_claim: row.role_claim,
+      allowed_mfa_acr_values: row.allowed_mfa_acr_values,
+      verified_email_domains: row.verified_email_domains,
+      enabled: row.enabled,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  async getOrgOidcProvider(human: AuthenticatedHuman, orgOrTenantId: string) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertHumanPermissionForAction(human, "org.read", "inspect organization OIDC provider");
+    if (!this.store.getOrgOidcProvider) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Per-organization OIDC provider storage is unavailable");
+    }
+    const row = await this.store.getOrgOidcProvider(human.tenantId);
+    return { provider: row ? this.formatOrgOidcProviderPublic(row) : null };
+  }
+
+  async upsertOrgOidcProvider(
+    human: AuthenticatedHuman,
+    orgOrTenantId: string,
+    rawBody: unknown,
+    options: { encryptionKey?: string; allowHttpForTests?: boolean } = {}
+  ) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertHumanPermissionForAction(human, "org.manage_ownership", "configure organization OIDC identity provider", {
+      requireFreshMfa: true,
+    });
+    await this.assertOrganizationActiveForOperations(human.tenantId, "configure organization OIDC identity provider");
+    const parsed = UpsertOrgOidcProviderRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid OIDC provider configuration");
+    }
+    if (!this.store.upsertOrgOidcProviderAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Per-organization OIDC provider storage is unavailable");
+    }
+    const allowHttp = Boolean(options.allowHttpForTests);
+    const d = parsed.data;
+    const issuer = this.assertSafeOidcEndpointUrl(d.issuer, "issuer", allowHttp);
+    const authorizationEndpoint = d.authorization_endpoint
+      ? this.assertSafeOidcEndpointUrl(d.authorization_endpoint, "authorization_endpoint", allowHttp)
+      : null;
+    const tokenEndpoint = d.token_endpoint
+      ? this.assertSafeOidcEndpointUrl(d.token_endpoint, "token_endpoint", allowHttp)
+      : null;
+    const jwksUri = d.jwks_uri
+      ? this.assertSafeOidcEndpointUrl(d.jwks_uri, "jwks_uri", allowHttp)
+      : null;
+
+    const clientSecretEnc =
+      typeof d.client_secret === "string" && d.client_secret.length > 0
+        ? encryptSecretEnvelope(d.client_secret, options.encryptionKey)
+        : null;
+
+    const saved = await this.store.upsertOrgOidcProviderAtomic({
+      provider: {
+        tenant_id: human.tenantId,
+        org_slug: d.org_slug,
+        issuer,
+        client_id: d.client_id,
+        client_secret_enc: clientSecretEnc,
+        authorization_endpoint: authorizationEndpoint,
+        token_endpoint: tokenEndpoint,
+        jwks_uri: jwksUri,
+        scopes: d.scopes,
+        role_claim: d.role_claim,
+        allowed_mfa_acr_values: d.allowed_mfa_acr_values,
+        verified_email_domains: [...new Set(d.verified_email_domains)],
+        enabled: d.enabled,
+        created_by_user_id: human.id,
+        updated_by_user_id: human.id,
+      },
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    return { provider: this.formatOrgOidcProviderPublic(saved) };
+  }
+
+  async deleteOrgOidcProvider(human: AuthenticatedHuman, orgOrTenantId: string) {
+    await this.assertTenantOrgMatch(human, orgOrTenantId);
+    this.assertHumanPermissionForAction(human, "org.manage_ownership", "remove organization OIDC identity provider", {
+      requireFreshMfa: true,
+    });
+    if (!this.store.deleteOrgOidcProviderAtomic) {
+      throw new HandrailError("POLICY_UNAVAILABLE", "Per-organization OIDC provider storage is unavailable");
+    }
+    const removed = await this.store.deleteOrgOidcProviderAtomic({
+      tenantId: human.tenantId,
+      actorId: human.id,
+      actorRole: human.role,
+      nowIso: this.now().toISOString(),
+    });
+    if (!removed) {
+      throw new HandrailError("NOT_FOUND", "Organization OIDC provider not configured");
+    }
+    return { removed: true };
+  }
+
   // ---------------------------------------------------------------------------
   // Hosted Organization Provisioning, Environments, Edges, Agents & Policy Sim
   // ---------------------------------------------------------------------------
@@ -4040,6 +4297,7 @@ export class ControlPlaneService {
         scopes,
         expires_at: expiresAt,
         revoked_at: null,
+        created_by_user_id: human.id,
         created_at: nowIso,
       },
       actorId: human.id,
