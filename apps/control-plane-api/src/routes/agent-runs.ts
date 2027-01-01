@@ -95,4 +95,51 @@ export function registerAgentRunRoutes(app: FastifyInstance, ctx: ControlPlaneRo
     return { run };
   });
 
+  // ---------------------------------------------------------------------------
+  // WP-R3: Fenced Agent-Run Leasing, Step Attempts & Atomic Checkpoint Resume
+  // ---------------------------------------------------------------------------
+  app.post("/v1/agent-runs/:id/lease/claim", async (req) => {
+    const agent = await requireAgent(req, "propose");
+    const { id } = req.params as { id: string };
+    return opts.service.claimAgentRunLease(agent, id, req.body);
+  });
+
+  app.post("/v1/agent-runs/:id/lease/heartbeat", async (req) => {
+    const agent = await requireAgent(req, "propose");
+    const { id } = req.params as { id: string };
+    return opts.service.heartbeatAgentRunLease(agent, id, req.body);
+  });
+
+  app.post("/v1/agent-runs/:id/lease/release", async (req) => {
+    const agent = await requireAgent(req, "propose");
+    const { id } = req.params as { id: string };
+    return opts.service.releaseAgentRunLease(agent, id, req.body);
+  });
+
+  app.post("/v1/agent-runs/:id/attempts", async (req, reply) => {
+    const agent = await requireAgent(req, "propose");
+    const { id } = req.params as { id: string };
+    const result = await opts.service.startAgentStepAttempt(agent, id, req.body);
+    return reply.code(result.idempotent ? 200 : 201).send(result);
+  });
+
+  app.patch("/v1/agent-runs/:id/attempts/:attemptId", async (req) => {
+    const agent = await requireAgent(req, "propose");
+    const { id, attemptId } = req.params as { id: string; attemptId: string };
+    return opts.service.recordAgentStepAttemptOutcome(agent, id, attemptId, req.body);
+  });
+
+  app.post("/v1/agent-runs/:id/checkpoints/commit", async (req) => {
+    const agent = await requireAgent(req, "propose");
+    const { id } = req.params as { id: string };
+    return opts.service.commitAgentStepCheckpoint(agent, id, req.body);
+  });
+
+  app.post("/v1/agent-runs/:id/recovery/resolve", async (req, reply) => {
+    await requireCsrf(req, reply);
+    const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+    const { id } = req.params as { id: string };
+    return opts.service.resolveAgentRunRecovery(human, id, req.body);
+  });
+
 }

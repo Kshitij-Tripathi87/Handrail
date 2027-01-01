@@ -755,6 +755,101 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "200": { description: Agent run cancelling or cancelled }
+  /v1/agent-runs/{id}/lease/claim:
+    post:
+      summary: Atomically claim or recover a fenced worker lease for an agent run after verifying checkpoint integrity and schema compatibility (WP-R3)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Lease claimed with monotonic lease_epoch, one-time lease_token, and verified checkpoint }
+        "409": { description: Run leased by another active worker, terminal, waiting_approval, paused, quarantined, or checkpoint digest mismatch }
+  /v1/agent-runs/{id}/lease/heartbeat:
+    post:
+      summary: Renew an active agent-run worker lease fenced by worker_id, lease_epoch, and lease_token
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Lease extended }
+        "409": { description: Stale or expired lease epoch/token }
+  /v1/agent-runs/{id}/lease/release:
+    post:
+      summary: Gracefully release a fenced worker lease (optionally transitioning run state)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Lease released and audited }
+        "409": { description: Stale or unauthorized lease epoch/token }
+  /v1/agent-runs/{id}/attempts:
+    post:
+      summary: Start an idempotent step execution attempt (records provider_call_started / started before external calls)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Idempotent replay of existing attempt with matching input_digest }
+        "201": { description: New step attempt recorded }
+        "409": { description: Stale lease or idempotency conflict (different payload for same key) }
+        "429": { description: Step max_retries_per_step exceeded }
+  /v1/agent-runs/{id}/attempts/{attemptId}:
+    patch:
+      summary: Record outcome or ambiguity (response_received, failed, provider_call_unknown, unknown) for an active step attempt
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: attemptId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Attempt outcome recorded }
+        "404": { description: Uncommitted step attempt not found }
+        "409": { description: Stale lease epoch/token }
+  /v1/agent-runs/{id}/checkpoints/commit:
+    post:
+      summary: Atomically commit logical step, attempt completion, trajectory record, immutable checkpoint, usage update, and run status (WP-R3)
+      security: [{ AgentBearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Step and checkpoint durably committed (or idempotent replay on identical digest) }
+        "400": { description: Secret detected in checkpoint payload or invalid schema }
+        "409": { description: Stale lease, out-of-order step, conflicting checkpoint digest, or previous checkpoint digest mismatch }
+        "429": { description: Hard agent-run usage or budget limit exceeded }
+  /v1/agent-runs/{id}/recovery/resolve:
+    post:
+      summary: Operator-authorized recovery resolution (requeue_from_checkpoint or abort_run) for quarantined agent runs
+      security:
+        - HumanSessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Recovery state resolved and audited }
+        "403": { description: Requires agent_runs.manage permission and fresh MFA }
   /v1/agents/delegations:
     post:
       summary: Issue an attenuated child delegation token (hr_del_*) strictly narrowing parent rights

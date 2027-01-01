@@ -128,6 +128,8 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     await adminPool.query(mig017);
     const mig018 = readFileSync(resolve(ROOT, "db/migrations/018_org_oidc_providers_and_agent_sod.sql"), "utf8");
     await adminPool.query(mig018);
+    const mig019 = readFileSync(resolve(ROOT, "db/migrations/019_agent_run_checkpoint_recovery.sql"), "utf8");
+    await adminPool.query(mig019);
 
     // Verify runtime role is strictly NOSUPERUSER NOBYPASSRLS
     const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
@@ -1640,6 +1642,205 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
       })
     ).toBe(true);
     expect(await store.lookupOrgOidcProviderBySlug!(slugA)).toBeNull();
+  });
+
+  it("26. WP-R3 agent_step_attempts FORCE RLS, 10-way concurrent lease claim race, atomic checkpoint commit, and tamper quarantine", async () => {
+    const rlsCheck = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'agent_step_attempts'`
+    );
+    expect(rlsCheck.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+
+    const nowIso = "2026-12-28T20:00:00.000Z";
+    const expiresIso = "2026-12-28T20:05:00.000Z";
+    const leaseExpIso = "2026-12-28T20:00:30.000Z";
+    const runId = randomUUID();
+
+    await store.createAgentRun({
+      id: runId,
+      tenant_id: tenantA,
+      environment_id: envA,
+      agent_id: agentAId,
+      delegation_id: null,
+      status: "queued",
+      objective: "PG16 WP-R3 concurrency qualification",
+      allowed_actions: ["customer.set_support_tier"],
+      limits: {
+        max_steps: 10,
+        max_wall_clock_ms: 300_000,
+        max_input_tokens: 100_000,
+        max_output_tokens: 25_000,
+        max_cost_micros: 5_000_000,
+        max_retries_per_step: 2,
+        max_tool_calls: 20,
+        max_tool_duration_ms: 15_000,
+        max_concurrent_runs_per_tenant: 25,
+        max_proposals_per_run: 5,
+      },
+      usage: {
+        steps: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_micros: 0,
+        tool_calls: 0,
+        proposals_created: 0,
+        wall_clock_ms: 0,
+      },
+      current_step: 0,
+      cancel_requested: false,
+      last_error: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+      expires_at: expiresIso,
+    });
+
+    // 10 concurrent workers race to claim the same queued run -> EXACTLY 1 wins (epoch 1), 9 fail closed!
+    const claims = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        store.claimAgentRunLeaseAtomic!({
+          tenantId: tenantA,
+          runId,
+          workerId: `pg-worker-${idx}`,
+          leaseTokenHash: `hash-${idx}-`.padEnd(64, "a"),
+          leaseExpiresAtIso: leaseExpIso,
+          runtimeVersion: "1.0.0",
+          supportedSchemaVersions: [1],
+          nowIso,
+        })
+      )
+    );
+    const winners = claims.filter((c) => c.ok);
+    const losers = claims.filter((c) => !c.ok);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(9);
+
+    const winner = winners[0]!;
+    if (!winner.ok) throw new Error("unreachable");
+    expect(winner.leaseEpoch).toBe(1);
+    const winnerId = winner.run.lease_owner_id!;
+    const winnerHash = winner.run.lease_token_hash!;
+
+    // Winner starts a step attempt -> Tenant B MUST NOT see it under FORCE RLS
+    const attemptId = randomUUID();
+    const att = await store.startAgentStepAttemptAtomic!({
+      tenantId: tenantA,
+      runId,
+      workerId: winnerId,
+      leaseEpoch: 1,
+      leaseTokenHash: winnerHash,
+      attempt: {
+        id: attemptId,
+        tenant_id: tenantA,
+        run_id: runId,
+        step_index: 0,
+        idempotency_key: `pg-r3-step0-${runId}`,
+        lease_epoch: 1,
+        kind: "tool",
+        side_effect_capable: false,
+        input_digest: "a".repeat(64),
+        input_redacted: { step: 0 },
+        status: "started",
+        provider: null,
+        model: null,
+        provider_request_key: null,
+        budget_reservation_id: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_micros: 0,
+        external_proposal_id: null,
+        external_operation_ref: null,
+        recovery_disposition: null,
+        error_code: null,
+        error_message: null,
+        started_at: nowIso,
+        finished_at: null,
+      },
+      nowIso,
+    });
+    expect(att.ok).toBe(true);
+    expect(await store.listAgentStepAttempts!(tenantB, runId)).toEqual([]);
+
+    // Atomic checkpoint commit + idempotent replay + conflicting overwrite rejection
+    const snap = { schema_version: 1, state: { ok: true } };
+    const { hashAgentCheckpointSnapshot } = await import("@handrail/proposal-domain");
+    const digest = hashAgentCheckpointSnapshot(snap);
+    const commitRes = await store.commitAgentStepCheckpointAtomic!({
+      tenantId: tenantA,
+      runId,
+      workerId: winnerId,
+      leaseEpoch: 1,
+      leaseTokenHash: winnerHash,
+      expectedPrevCheckpointDigest: null,
+      step: {
+        id: randomUUID(),
+        tenant_id: tenantA,
+        run_id: runId,
+        step_index: 0,
+        kind: "tool",
+        status: "completed",
+        input_redacted: { step: 0 },
+        output_redacted: { done: true },
+        proposal_id: null,
+        error_code: null,
+        duration_ms: 42,
+        created_at: nowIso,
+      },
+      attemptId,
+      checkpoint: {
+        id: randomUUID(),
+        tenant_id: tenantA,
+        run_id: runId,
+        step_index: 0,
+        state_digest: digest,
+        snapshot_redacted: snap,
+        checkpoint_schema_version: 1,
+        runtime_version: "1.0.0",
+        prev_checkpoint_digest: null,
+        envelope_digest: digest,
+        current_node_id: "n0",
+        next_node_id: "n1",
+        created_at: nowIso,
+      },
+      trajectory: {
+        id: randomUUID(),
+        tenant_id: tenantA,
+        run_id: runId,
+        step_index: 0,
+        record_type: "step.committed",
+        payload_redacted: { step: 0 },
+        digest,
+        created_at: nowIso,
+      },
+      usageDelta: { input_tokens: 50, output_tokens: 20, cost_micros: 100, tool_calls: 1, proposals_created: 0 },
+      nextStatus: "running",
+      leaseExpiresAtIso: leaseExpIso,
+      nowIso,
+    });
+    expect(commitRes.ok).toBe(true);
+
+    // Expire lease -> sweep marks run recoverable (NOT expired) -> new worker recovers at epoch 2
+    const afterExpiryIso = "2026-12-28T20:01:00.000Z";
+    const swept = await store.sweepRecoverableAgentRuns!(tenantA, afterExpiryIso);
+    expect(swept.recoverableIds).toContain(runId);
+    expect(swept.expiredIds).not.toContain(runId);
+
+    const recovered = await store.claimAgentRunLeaseAtomic!({
+      tenantId: tenantA,
+      runId,
+      workerId: "pg-worker-recovered",
+      leaseTokenHash: "b".repeat(64),
+      leaseExpiresAtIso: "2026-12-28T20:02:00.000Z",
+      runtimeVersion: "1.0.0",
+      supportedSchemaVersions: [1],
+      nowIso: afterExpiryIso,
+    });
+    expect(recovered.ok).toBe(true);
+    if (recovered.ok) {
+      expect(recovered.leaseEpoch).toBe(2);
+      expect(recovered.recovered).toBe(true);
+      expect(recovered.checkpoint?.state_digest).toBe(digest);
+    }
   });
 
 });

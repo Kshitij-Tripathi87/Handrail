@@ -43,6 +43,7 @@ export const HANDRAIL_CORE_METRICS = [
   "handrail_alert_eval_failures_total",
   "handrail_notifications_drained_total",
   "handrail_worker_tick_errors_total",
+  "handrail_agent_run_recovery_total",
 ] as const;
 
 export type HandrailCounterName = (typeof HANDRAIL_CORE_METRICS)[number];
@@ -57,7 +58,7 @@ export type HandrailHistogramName =
 export const DEFAULT_HISTOGRAM_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
 
 const FORBIDDEN_ATTR_PATTERN = /(email|phone|payment|secret|token|password|authorization|cookie|preimage|nonce)/i;
-const SENSITIVE_VALUE_PATTERN = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|edg|del|inv)_[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,})\b/i;
+const SENSITIVE_VALUE_PATTERN = /\b(Bearer\s+[A-Za-z0-9._-]+|hr_(?:ag|edg|del|inv|rl)_[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,})\b/i;
 
 const HIGH_CARDINALITY_LABEL_KEYS = new Set([
   "proposal_id",

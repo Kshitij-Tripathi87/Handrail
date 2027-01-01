@@ -11,12 +11,17 @@ import {
   MIN_CONTRACTUAL_RETENTION_DAYS,
   normalizeAuditTimestamp,
   type AgentRunLimits,
+  type AgentRunRecoveryState,
   type AgentRunState,
   type AgentRunUsage,
+  type AgentStepAttemptKind,
+  type AgentStepAttemptStatus,
+  type AgentStepRecoveryDisposition,
   type AlertInstanceStatus,
   type AlertRuleType,
   type AlertSeverity,
   type AuditEventHashVersion,
+  type CanonicalErrorCode,
   type CheckpointAnchorResultV1,
   type CheckpointArchiveRecordV1,
   type CheckpointLeafOpeningV1,
@@ -49,12 +54,15 @@ import type { PolicyRuleSetV2 } from "@handrail/policy";
 import {
   computeNextSubscriptionFromWebhook,
   FALLBACK_BILLING_PLANS,
+  hashAgentCheckpointSnapshot,
   hashAuditEvent,
   hashAuditEventV2,
   type ActionDefinitionRow,
   type AgentCheckpointRow,
   type AgentClientRow,
+  type AgentRunRecoverySweepResult,
   type AgentRunRow,
+  type AgentStepAttemptRow,
   type AgentStepRow,
   type AlertInstanceRow,
   type AlertRuleRow,
@@ -214,10 +222,86 @@ function mapAgentRunRow(r: Record<string, unknown>): AgentRunRow {
     current_step: Number(r.current_step),
     cancel_requested: Number(r.cancel_requested) === 1,
     last_error: r.last_error ? String(r.last_error) : null,
+    lease_owner_id: r.lease_owner_id ? String(r.lease_owner_id) : null,
+    lease_token_hash: r.lease_token_hash ? String(r.lease_token_hash) : null,
+    lease_epoch: r.lease_epoch !== undefined && r.lease_epoch !== null ? Number(r.lease_epoch) : 0,
+    lease_expires_at: r.lease_expires_at ? String(r.lease_expires_at) : null,
+    last_heartbeat_at: r.last_heartbeat_at ? String(r.last_heartbeat_at) : null,
+    recovery_state: (r.recovery_state ? String(r.recovery_state) : "none") as AgentRunRecoveryState,
+    runtime_version: r.runtime_version ? String(r.runtime_version) : "1.0.0",
+    checkpoint_schema_version:
+      r.checkpoint_schema_version !== undefined && r.checkpoint_schema_version !== null
+        ? Number(r.checkpoint_schema_version)
+        : 1,
+    last_checkpoint_id: r.last_checkpoint_id ? String(r.last_checkpoint_id) : null,
+    last_checkpoint_digest: r.last_checkpoint_digest ? String(r.last_checkpoint_digest) : null,
+    recovery_attempts:
+      r.recovery_attempts !== undefined && r.recovery_attempts !== null ? Number(r.recovery_attempts) : 0,
+    next_recovery_at: r.next_recovery_at ? String(r.next_recovery_at) : null,
+    last_recovery_error: r.last_recovery_error ? String(r.last_recovery_error) : null,
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
     expires_at: String(r.expires_at),
   };
+}
+
+function mapSqliteAgentCheckpoint(r: Record<string, unknown>): AgentCheckpointRow {
+  return {
+    id: String(r.id),
+    tenant_id: String(r.tenant_id),
+    run_id: String(r.run_id),
+    step_index: Number(r.step_index),
+    state_digest: String(r.state_digest),
+    snapshot_redacted: JSON.parse(String(r.snapshot_redacted_json)) as Record<string, unknown>,
+    checkpoint_schema_version:
+      r.checkpoint_schema_version !== undefined && r.checkpoint_schema_version !== null
+        ? Number(r.checkpoint_schema_version)
+        : 1,
+    runtime_version: r.runtime_version ? String(r.runtime_version) : "1.0.0",
+    prev_checkpoint_digest: r.prev_checkpoint_digest ? String(r.prev_checkpoint_digest) : null,
+    envelope_digest: r.envelope_digest ? String(r.envelope_digest) : null,
+    current_node_id: r.current_node_id ? String(r.current_node_id) : null,
+    next_node_id: r.next_node_id ? String(r.next_node_id) : null,
+    created_at: String(r.created_at),
+  };
+}
+
+function mapSqliteAgentStepAttempt(r: Record<string, unknown>): AgentStepAttemptRow {
+  return {
+    id: String(r.id),
+    tenant_id: String(r.tenant_id),
+    run_id: String(r.run_id),
+    step_index: Number(r.step_index),
+    attempt_number: Number(r.attempt_number),
+    idempotency_key: String(r.idempotency_key),
+    lease_epoch: Number(r.lease_epoch),
+    kind: String(r.kind) as AgentStepAttemptKind,
+    side_effect_capable: Number(r.side_effect_capable) === 1,
+    input_digest: String(r.input_digest),
+    input_redacted: JSON.parse(String(r.input_redacted_json)) as Record<string, unknown>,
+    status: String(r.status) as AgentStepAttemptStatus,
+    provider: r.provider ? String(r.provider) : null,
+    model: r.model ? String(r.model) : null,
+    provider_request_key: r.provider_request_key ? String(r.provider_request_key) : null,
+    budget_reservation_id: r.budget_reservation_id ? String(r.budget_reservation_id) : null,
+    input_tokens: Number(r.input_tokens ?? 0),
+    output_tokens: Number(r.output_tokens ?? 0),
+    cost_micros: Number(r.cost_micros ?? 0),
+    external_proposal_id: r.external_proposal_id ? String(r.external_proposal_id) : null,
+    external_operation_ref: r.external_operation_ref ? String(r.external_operation_ref) : null,
+    recovery_disposition: r.recovery_disposition
+      ? (String(r.recovery_disposition) as AgentStepRecoveryDisposition)
+      : null,
+    error_code: r.error_code ? String(r.error_code) : null,
+    error_message: r.error_message ? String(r.error_message) : null,
+    started_at: String(r.started_at),
+    finished_at: r.finished_at ? String(r.finished_at) : null,
+  };
+}
+
+function sqliteLeaseHashMatches(stored: string | null | undefined, supplied: string): boolean {
+  if (!stored || stored.length !== supplied.length) return false;
+  return timingSafeEqual(Buffer.from(stored, "utf8"), Buffer.from(supplied, "utf8"));
 }
 
 function mapDelegationRow(r: Record<string, unknown>): DelegationChainRow {
@@ -260,6 +344,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly hasAgentSodSchema: boolean;
   private readonly hasLocalDevCredentialsSchema: boolean;
   private readonly hasWorkerHeartbeatsSchema: boolean;
+  private readonly hasAgentRunRecoverySchema: boolean;
 
   constructor(private readonly db: SqliteDb) {
     const hasTable = (name: string) =>
@@ -298,6 +383,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       hasColumn("agent_clients", "created_by_user_id") && hasColumn("change_proposals", "initiator_user_id");
     this.hasLocalDevCredentialsSchema = hasTable("local_dev_credentials");
     this.hasWorkerHeartbeatsSchema = hasTable("worker_heartbeats");
+    this.hasAgentRunRecoverySchema = hasTable("agent_step_attempts");
   }
 
   private runInTx<T>(fn: () => T): T {
@@ -2513,16 +2599,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     const r = this.db
       .prepare(`SELECT * FROM agent_checkpoints WHERE tenant_id = ? AND run_id = ? ORDER BY step_index DESC LIMIT 1`)
       .get(tenantId, runId) as Record<string, unknown> | undefined;
-    if (!r) return null;
-    return {
-      id: String(r.id),
-      tenant_id: String(r.tenant_id),
-      run_id: String(r.run_id),
-      step_index: Number(r.step_index),
-      state_digest: String(r.state_digest),
-      snapshot_redacted: JSON.parse(String(r.snapshot_redacted_json)) as Record<string, unknown>,
-      created_at: String(r.created_at),
-    };
+    return r ? mapSqliteAgentCheckpoint(r) : null;
   }
 
   async insertTrajectoryRecord(row: TrajectoryRecordRow): Promise<void> {
@@ -7490,5 +7567,1223 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       consecutive_failures: Number(r.consecutive_failures ?? 0),
       updated_at: String(r.updated_at),
     }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // WP-R3: Durable Agent-Run Leasing, Step Attempts & Checkpoint Recovery
+  // ---------------------------------------------------------------------------
+
+  async claimAgentRunLeaseAtomic(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseTokenHash: string;
+    leaseExpiresAtIso: string;
+    runtimeVersion: string;
+    supportedSchemaVersions: readonly number[];
+    nowIso: string;
+  }): Promise<
+    | {
+        ok: true;
+        run: AgentRunRow;
+        leaseEpoch: number;
+        recovered: boolean;
+        checkpoint: AgentCheckpointRow | null;
+      }
+    | {
+        ok: false;
+        errorCode: CanonicalErrorCode;
+        errorMessage: string;
+        run?: AgentRunRow;
+      }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return {
+        ok: false,
+        errorCode: "POLICY_UNAVAILABLE",
+        errorMessage: "Agent-run checkpoint recovery storage is unavailable; apply SQLite migration 017",
+      };
+    }
+    return this.runInTx(() => {
+      const raw = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!raw) {
+        return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      }
+      const run = mapAgentRunRow(raw);
+      const nowMs = Date.parse(params.nowIso);
+
+      if (run.status === "completed" || run.status === "failed" || run.status === "expired") {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: `Terminal agent run '${run.status}' cannot be claimed or resumed`,
+          run,
+        };
+      }
+      if (Date.parse(run.expires_at) <= nowMs) {
+        this.db
+          .prepare(
+            `UPDATE agent_runs
+             SET status = 'expired', lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                 last_error = COALESCE(last_error, 'Wall-clock deadline expired'), updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.nowIso, params.tenantId, params.runId);
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.runId,
+          event_type: "agent_run.expired",
+          actor_id: params.workerId,
+          actor_role: "worker",
+          payload: { expired_at: params.nowIso, reason: "wall_clock_deadline_exceeded" },
+          occurred_at: params.nowIso,
+        });
+        const expRow = this.db
+          .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, params.runId) as Record<string, unknown>;
+        return {
+          ok: false,
+          errorCode: "PROPOSAL_EXPIRED",
+          errorMessage: "Agent run wall-clock deadline has expired",
+          run: mapAgentRunRow(expRow),
+        };
+      }
+      if (run.status === "waiting_approval") {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Agent run is waiting on human approval and cannot auto-resume past the gate",
+          run,
+        };
+      }
+      if (run.status === "paused") {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Agent run is paused; explicit authorized resume is required",
+          run,
+        };
+      }
+      if (run.status === "cancelling") {
+        this.db
+          .prepare(
+            `UPDATE agent_runs
+             SET status = 'failed', cancel_requested = 1, recovery_state = 'none',
+                 lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                 last_error = COALESCE(last_error, 'Recovered cancellation'), updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(params.nowIso, params.tenantId, params.runId);
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.runId,
+          event_type: "agent_run.cancel_recovered",
+          actor_id: params.workerId,
+          actor_role: "worker",
+          payload: { recovered_at: params.nowIso },
+          occurred_at: params.nowIso,
+        });
+        const cancelRow = this.db
+          .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, params.runId) as Record<string, unknown>;
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Agent run was cancelling and has been safely finalized without executing further steps",
+          run: mapAgentRunRow(cancelRow),
+        };
+      }
+      if (run.recovery_state === "operator_required" || run.recovery_state === "incompatible_checkpoint") {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: `Agent run requires operator recovery resolution (${run.recovery_state})`,
+          run,
+        };
+      }
+      if (
+        run.status === "running" &&
+        run.lease_owner_id &&
+        run.lease_expires_at &&
+        Date.parse(run.lease_expires_at) > nowMs
+      ) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Agent run is currently leased by another active worker",
+          run,
+        };
+      }
+
+      const rawCp = this.db
+        .prepare(`SELECT * FROM agent_checkpoints WHERE tenant_id = ? AND run_id = ? ORDER BY step_index DESC LIMIT 1`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      const latestCp = rawCp ? mapSqliteAgentCheckpoint(rawCp) : null;
+      const isRecovery = run.status === "running" || (run.lease_epoch ?? 0) > 0 || latestCp !== null;
+
+      if (latestCp) {
+        const cpSchemaVersion = latestCp.checkpoint_schema_version ?? 1;
+        if (!params.supportedSchemaVersions.includes(cpSchemaVersion)) {
+          this.db
+            .prepare(
+              `UPDATE agent_runs
+               SET recovery_state = 'incompatible_checkpoint',
+                   lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                   last_recovery_error = ?, updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(
+              `Worker does not support checkpoint_schema_version=${cpSchemaVersion}`,
+              params.nowIso,
+              params.tenantId,
+              params.runId
+            );
+          this.appendAuditSync({
+            id: randomUUID(),
+            tenant_id: params.tenantId,
+            aggregate_id: params.runId,
+            event_type: "agent_run.incompatible_checkpoint",
+            actor_id: params.workerId,
+            actor_role: "worker",
+            payload: {
+              checkpoint_id: latestCp.id,
+              checkpoint_schema_version: cpSchemaVersion,
+              worker_supported: [...params.supportedSchemaVersions],
+            },
+            occurred_at: params.nowIso,
+          });
+          const incRow = this.db
+            .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+            .get(params.tenantId, params.runId) as Record<string, unknown>;
+          return {
+            ok: false,
+            errorCode: "STATE_CONFLICT",
+            errorMessage: `Incompatible checkpoint schema version (${cpSchemaVersion}); moved to incompatible_checkpoint`,
+            run: mapAgentRunRow(incRow),
+          };
+        }
+
+        const recomputedDigest = hashAgentCheckpointSnapshot(latestCp.snapshot_redacted);
+        const pointerMismatch = Boolean(run.last_checkpoint_digest && run.last_checkpoint_digest !== latestCp.state_digest);
+        if (recomputedDigest !== latestCp.state_digest || pointerMismatch) {
+          this.db
+            .prepare(
+              `UPDATE agent_runs
+               SET recovery_state = 'operator_required',
+                   lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                   last_recovery_error = ?, updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run("Checkpoint digest integrity verification failed", params.nowIso, params.tenantId, params.runId);
+          this.appendAuditSync({
+            id: randomUUID(),
+            tenant_id: params.tenantId,
+            aggregate_id: params.runId,
+            event_type: "agent_run.checkpoint_integrity_failed",
+            actor_id: params.workerId,
+            actor_role: "worker",
+            payload: {
+              checkpoint_id: latestCp.id,
+              stored_digest: latestCp.state_digest,
+              recomputed_digest: recomputedDigest,
+              run_pointer_digest: run.last_checkpoint_digest ?? null,
+            },
+            occurred_at: params.nowIso,
+          });
+          const qRow = this.db
+            .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+            .get(params.tenantId, params.runId) as Record<string, unknown>;
+          return {
+            ok: false,
+            errorCode: "DIGEST_MISMATCH",
+            errorMessage: "Checkpoint digest integrity verification failed; run quarantined for operator review",
+            run: mapAgentRunRow(qRow),
+          };
+        }
+      }
+
+      const ambiguous = this.db
+        .prepare(
+          `SELECT id FROM agent_step_attempts
+           WHERE tenant_id = ? AND run_id = ? AND step_index >= ?
+             AND (
+               (side_effect_capable = 1 AND status IN ('started', 'provider_call_started', 'unknown'))
+               OR status = 'provider_call_unknown'
+             )
+           LIMIT 5`
+        )
+        .all(params.tenantId, params.runId, run.current_step) as Array<{ id: string }>;
+      if (ambiguous.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE agent_runs
+             SET recovery_state = 'operator_required',
+                 lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                 last_recovery_error = ?, updated_at = ?
+             WHERE tenant_id = ? AND id = ?`
+          )
+          .run(
+            `Incomplete side-effect or ambiguous provider step attempt (${ambiguous[0]!.id}) requires reconciliation`,
+            params.nowIso,
+            params.tenantId,
+            params.runId
+          );
+        this.appendAuditSync({
+          id: randomUUID(),
+          tenant_id: params.tenantId,
+          aggregate_id: params.runId,
+          event_type: "agent_run.recovery_operator_required",
+          actor_id: params.workerId,
+          actor_role: "worker",
+          payload: {
+            blocking_attempt_ids: ambiguous.map((r) => String(r.id)),
+            current_step: run.current_step,
+          },
+          occurred_at: params.nowIso,
+        });
+        const qRow = this.db
+          .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, params.runId) as Record<string, unknown>;
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Incomplete side-effect or ambiguous provider step attempt requires operator reconciliation",
+          run: mapAgentRunRow(qRow),
+        };
+      }
+
+      const nextEpoch = (run.lease_epoch ?? 0) + 1;
+      const nextRecoveryAttempts = isRecovery ? (run.recovery_attempts ?? 0) + 1 : run.recovery_attempts ?? 0;
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = 'running',
+               lease_owner_id = ?,
+               lease_token_hash = ?,
+               lease_epoch = ?,
+               lease_expires_at = ?,
+               last_heartbeat_at = ?,
+               recovery_state = 'none',
+               runtime_version = ?,
+               recovery_attempts = ?,
+               next_recovery_at = NULL,
+               last_recovery_error = NULL,
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.workerId,
+          params.leaseTokenHash,
+          nextEpoch,
+          params.leaseExpiresAtIso,
+          params.nowIso,
+          params.runtimeVersion,
+          nextRecoveryAttempts,
+          params.nowIso,
+          params.tenantId,
+          params.runId
+        );
+      const claimedRow = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown>;
+      const claimedRun = mapAgentRunRow(claimedRow);
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.runId,
+        event_type: isRecovery ? "agent_run.lease_recovered" : "agent_run.lease_claimed",
+        actor_id: params.workerId,
+        actor_role: "worker",
+        payload: {
+          lease_epoch: nextEpoch,
+          lease_expires_at: params.leaseExpiresAtIso,
+          checkpoint_id: latestCp?.id ?? null,
+          current_step: claimedRun.current_step,
+          recovery_attempts: nextRecoveryAttempts,
+        },
+        occurred_at: params.nowIso,
+      });
+      return {
+        ok: true,
+        run: claimedRun,
+        leaseEpoch: nextEpoch,
+        recovered: isRecovery,
+        checkpoint: latestCp,
+      };
+    });
+  }
+
+  async heartbeatAgentRunLeaseAtomic(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const raw = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!raw) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(raw);
+      const nowMs = Date.parse(params.nowIso);
+
+      if (Date.parse(run.expires_at) <= nowMs) {
+        return { ok: false, errorCode: "PROPOSAL_EXPIRED", errorMessage: "Agent run wall-clock deadline expired" };
+      }
+      if (
+        run.status !== "running" ||
+        run.lease_owner_id !== params.workerId ||
+        (run.lease_epoch ?? 0) !== params.leaseEpoch ||
+        !sqliteLeaseHashMatches(run.lease_token_hash, params.leaseTokenHash) ||
+        !run.lease_expires_at ||
+        Date.parse(run.lease_expires_at) <= nowMs
+      ) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Stale or unauthorized agent-run lease epoch/token",
+        };
+      }
+      this.db
+        .prepare(
+          `UPDATE agent_runs SET lease_expires_at = ?, last_heartbeat_at = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(params.leaseExpiresAtIso, params.nowIso, params.nowIso, params.tenantId, params.runId);
+      const upd = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown>;
+      return { ok: true, run: mapAgentRunRow(upd) };
+    });
+  }
+
+  async releaseAgentRunLeaseAtomic(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    nextStatus?: AgentRunState;
+    reason?: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const raw = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!raw) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(raw);
+
+      if (
+        run.lease_owner_id !== params.workerId ||
+        (run.lease_epoch ?? 0) !== params.leaseEpoch ||
+        !sqliteLeaseHashMatches(run.lease_token_hash, params.leaseTokenHash)
+      ) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Stale or unauthorized agent-run lease epoch/token",
+        };
+      }
+      const nextStatus: AgentRunState = params.nextStatus ?? run.status;
+      const nextRecoveryState: AgentRunRecoveryState = nextStatus === "running" ? "recovering" : "none";
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = ?,
+               lease_owner_id = NULL,
+               lease_token_hash = NULL,
+               lease_expires_at = NULL,
+               recovery_state = ?,
+               last_error = COALESCE(?, last_error),
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          nextStatus,
+          nextRecoveryState,
+          nextStatus === "failed" ? (params.reason ?? "Worker marked run failed") : null,
+          params.nowIso,
+          params.tenantId,
+          params.runId
+        );
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.runId,
+        event_type: "agent_run.lease_released",
+        actor_id: params.workerId,
+        actor_role: "worker",
+        payload: {
+          lease_epoch: params.leaseEpoch,
+          next_status: nextStatus,
+          reason: params.reason ?? null,
+        },
+        occurred_at: params.nowIso,
+      });
+      const upd = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown>;
+      return { ok: true, run: mapAgentRunRow(upd) };
+    });
+  }
+
+  async startAgentStepAttemptAtomic(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    attempt: Omit<AgentStepAttemptRow, "attempt_number">;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; attempt: AgentStepAttemptRow; idempotent: boolean }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const rawRun = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!rawRun) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(rawRun);
+      const nowMs = Date.parse(params.nowIso);
+
+      if (Date.parse(run.expires_at) <= nowMs) {
+        return { ok: false, errorCode: "PROPOSAL_EXPIRED", errorMessage: "Agent run wall-clock deadline expired" };
+      }
+      if (
+        run.status !== "running" ||
+        run.lease_owner_id !== params.workerId ||
+        (run.lease_epoch ?? 0) !== params.leaseEpoch ||
+        !sqliteLeaseHashMatches(run.lease_token_hash, params.leaseTokenHash) ||
+        !run.lease_expires_at ||
+        Date.parse(run.lease_expires_at) <= nowMs
+      ) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Stale or expired agent-run lease; cannot start step attempt",
+        };
+      }
+
+      const existingRow = this.db
+        .prepare(`SELECT * FROM agent_step_attempts WHERE tenant_id = ? AND run_id = ? AND idempotency_key = ? LIMIT 1`)
+        .get(params.tenantId, params.runId, params.attempt.idempotency_key) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const existing = mapSqliteAgentStepAttempt(existingRow);
+        if (existing.input_digest !== params.attempt.input_digest || existing.step_index !== params.attempt.step_index) {
+          return {
+            ok: false,
+            errorCode: "IDEMPOTENCY_CONFLICT",
+            errorMessage: "Idempotency key already used with different step_index or input payload",
+          };
+        }
+        return { ok: true, attempt: existing, idempotent: true };
+      }
+
+      const countRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(attempt_number), 0) AS max_num
+           FROM agent_step_attempts WHERE tenant_id = ? AND run_id = ? AND step_index = ?`
+        )
+        .get(params.tenantId, params.runId, params.attempt.step_index) as { max_num: number };
+      const nextNum = Number(countRow?.max_num ?? 0) + 1;
+      if (nextNum > run.limits.max_retries_per_step + 1) {
+        return {
+          ok: false,
+          errorCode: "RATE_LIMITED",
+          errorMessage: `Step ${params.attempt.step_index} exceeded max_retries_per_step (${run.limits.max_retries_per_step})`,
+        };
+      }
+
+      const a = params.attempt;
+      this.db
+        .prepare(
+          `INSERT INTO agent_step_attempts (
+             id, tenant_id, run_id, step_index, attempt_number, idempotency_key, lease_epoch,
+             kind, side_effect_capable, input_digest, input_redacted_json, status,
+             provider, model, provider_request_key, budget_reservation_id,
+             input_tokens, output_tokens, cost_micros, external_proposal_id, external_operation_ref,
+             recovery_disposition, error_code, error_message, started_at, finished_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          a.id,
+          a.tenant_id,
+          a.run_id,
+          a.step_index,
+          nextNum,
+          a.idempotency_key,
+          params.leaseEpoch,
+          a.kind,
+          a.side_effect_capable ? 1 : 0,
+          a.input_digest,
+          canonicalizeJson(a.input_redacted),
+          a.status,
+          a.provider,
+          a.model,
+          a.provider_request_key,
+          a.budget_reservation_id,
+          a.input_tokens,
+          a.output_tokens,
+          a.cost_micros,
+          a.external_proposal_id,
+          a.external_operation_ref,
+          a.recovery_disposition,
+          a.error_code,
+          a.error_message,
+          a.started_at,
+          a.finished_at
+        );
+      const created = this.db
+        .prepare(`SELECT * FROM agent_step_attempts WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, a.id) as Record<string, unknown>;
+      return { ok: true, attempt: mapSqliteAgentStepAttempt(created), idempotent: false };
+    });
+  }
+
+  async updateAgentStepAttemptAtomic(params: {
+    tenantId: string;
+    runId: string;
+    attemptId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    status: Exclude<AgentStepAttemptStatus, "started" | "provider_call_started" | "committed">;
+    inputTokens?: number;
+    outputTokens?: number;
+    costMicros?: number;
+    externalProposalId?: string | null;
+    externalOperationRef?: string | null;
+    recoveryDisposition?: AgentStepRecoveryDisposition | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; attempt: AgentStepAttemptRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const rawRun = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!rawRun) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(rawRun);
+      if (
+        run.status !== "running" ||
+        run.lease_owner_id !== params.workerId ||
+        (run.lease_epoch ?? 0) !== params.leaseEpoch ||
+        !sqliteLeaseHashMatches(run.lease_token_hash, params.leaseTokenHash)
+      ) {
+        return { ok: false, errorCode: "STATE_CONFLICT", errorMessage: "Stale or unauthorized lease epoch/token" };
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE agent_step_attempts
+           SET status = ?,
+               input_tokens = COALESCE(?, input_tokens),
+               output_tokens = COALESCE(?, output_tokens),
+               cost_micros = COALESCE(?, cost_micros),
+               external_proposal_id = COALESCE(?, external_proposal_id),
+               external_operation_ref = COALESCE(?, external_operation_ref),
+               recovery_disposition = COALESCE(?, recovery_disposition),
+               error_code = COALESCE(?, error_code),
+               error_message = COALESCE(?, error_message),
+               finished_at = ?
+           WHERE tenant_id = ? AND run_id = ? AND id = ? AND status <> 'committed'`
+        )
+        .run(
+          params.status,
+          params.inputTokens ?? null,
+          params.outputTokens ?? null,
+          params.costMicros ?? null,
+          params.externalProposalId ?? null,
+          params.externalOperationRef ?? null,
+          params.recoveryDisposition ?? null,
+          params.errorCode ?? null,
+          params.errorMessage ?? null,
+          params.nowIso,
+          params.tenantId,
+          params.runId,
+          params.attemptId
+        );
+      if (Number(res.changes) !== 1) {
+        return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Uncommitted step attempt not found" };
+      }
+      const updated = this.db
+        .prepare(`SELECT * FROM agent_step_attempts WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.attemptId) as Record<string, unknown>;
+      return { ok: true, attempt: mapSqliteAgentStepAttempt(updated) };
+    });
+  }
+
+  async listAgentStepAttempts(tenantId: string, runId: string): Promise<AgentStepAttemptRow[]> {
+    if (!this.hasAgentRunRecoverySchema) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_step_attempts WHERE tenant_id = ? AND run_id = ?
+         ORDER BY step_index ASC, attempt_number ASC`
+      )
+      .all(tenantId, runId) as Array<Record<string, unknown>>;
+    return rows.map(mapSqliteAgentStepAttempt);
+  }
+
+  async commitAgentStepCheckpointAtomic(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    expectedPrevCheckpointDigest: string | null;
+    step: AgentStepRow;
+    attemptId?: string | null;
+    checkpoint: AgentCheckpointRow;
+    trajectory: TrajectoryRecordRow;
+    usageDelta: {
+      input_tokens: number;
+      output_tokens: number;
+      cost_micros: number;
+      tool_calls: number;
+      proposals_created: number;
+    };
+    nextStatus: "running" | "waiting_approval" | "completed" | "failed";
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<
+    | {
+        ok: true;
+        idempotent: boolean;
+        run: AgentRunRow;
+        step: AgentStepRow;
+        checkpoint: AgentCheckpointRow;
+      }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const rawRun = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!rawRun) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(rawRun);
+      const nowMs = Date.parse(params.nowIso);
+
+      if (Date.parse(run.expires_at) <= nowMs) {
+        return { ok: false, errorCode: "PROPOSAL_EXPIRED", errorMessage: "Agent run wall-clock deadline expired" };
+      }
+      if (
+        run.status !== "running" ||
+        run.recovery_state !== "none" ||
+        run.lease_owner_id !== params.workerId ||
+        (run.lease_epoch ?? 0) !== params.leaseEpoch ||
+        !sqliteLeaseHashMatches(run.lease_token_hash, params.leaseTokenHash) ||
+        !run.lease_expires_at ||
+        Date.parse(run.lease_expires_at) <= nowMs
+      ) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: "Stale, expired, or unauthorized agent-run lease; checkpoint commit rejected",
+        };
+      }
+
+      const existingCpRaw = this.db
+        .prepare(`SELECT * FROM agent_checkpoints WHERE tenant_id = ? AND run_id = ? AND step_index = ? LIMIT 1`)
+        .get(params.tenantId, params.runId, params.step.step_index) as Record<string, unknown> | undefined;
+      if (existingCpRaw) {
+        const existingCp = mapSqliteAgentCheckpoint(existingCpRaw);
+        if (existingCp.state_digest === params.checkpoint.state_digest) {
+          const sr = this.db
+            .prepare(`SELECT * FROM agent_steps WHERE tenant_id = ? AND run_id = ? AND step_index = ? LIMIT 1`)
+            .get(params.tenantId, params.runId, params.step.step_index) as Record<string, unknown> | undefined;
+          const existingStep: AgentStepRow = sr
+            ? {
+                id: String(sr.id),
+                tenant_id: String(sr.tenant_id),
+                run_id: String(sr.run_id),
+                step_index: Number(sr.step_index),
+                kind: String(sr.kind),
+                status: String(sr.status),
+                input_redacted: JSON.parse(String(sr.input_redacted_json)) as Record<string, unknown>,
+                output_redacted: JSON.parse(String(sr.output_redacted_json)) as Record<string, unknown>,
+                proposal_id: sr.proposal_id ? String(sr.proposal_id) : null,
+                error_code: sr.error_code ? String(sr.error_code) : null,
+                duration_ms: Number(sr.duration_ms),
+                created_at: String(sr.created_at),
+              }
+            : params.step;
+          return { ok: true, idempotent: true, run, step: existingStep, checkpoint: existingCp };
+        }
+        return {
+          ok: false,
+          errorCode: "DIGEST_MISMATCH",
+          errorMessage: `Checkpoint already exists at step ${params.step.step_index} with a different digest; overwriting is forbidden`,
+        };
+      }
+
+      if (params.step.step_index !== run.current_step) {
+        return {
+          ok: false,
+          errorCode: "STATE_CONFLICT",
+          errorMessage: `Expected step_index ${run.current_step}, got ${params.step.step_index}`,
+        };
+      }
+      if ((params.expectedPrevCheckpointDigest ?? null) !== (run.last_checkpoint_digest ?? null)) {
+        return {
+          ok: false,
+          errorCode: "DIGEST_MISMATCH",
+          errorMessage: "Previous checkpoint digest mismatch; reload latest checkpoint before committing",
+        };
+      }
+
+      const nextUsage: AgentRunUsage = {
+        steps: run.usage.steps + 1,
+        input_tokens: run.usage.input_tokens + params.usageDelta.input_tokens,
+        output_tokens: run.usage.output_tokens + params.usageDelta.output_tokens,
+        cost_micros: run.usage.cost_micros + params.usageDelta.cost_micros,
+        tool_calls: run.usage.tool_calls + params.usageDelta.tool_calls,
+        proposals_created: run.usage.proposals_created + params.usageDelta.proposals_created,
+        wall_clock_ms: Math.max(0, nowMs - Date.parse(run.created_at)),
+      };
+      if (
+        nextUsage.steps > run.limits.max_steps ||
+        nextUsage.input_tokens > run.limits.max_input_tokens ||
+        nextUsage.output_tokens > run.limits.max_output_tokens ||
+        nextUsage.cost_micros > run.limits.max_cost_micros ||
+        nextUsage.tool_calls > run.limits.max_tool_calls ||
+        nextUsage.proposals_created > run.limits.max_proposals_per_run
+      ) {
+        return {
+          ok: false,
+          errorCode: "RATE_LIMITED",
+          errorMessage: "Agent run hard usage/budget limit exceeded; step checkpoint rejected",
+        };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO agent_steps (
+             id, tenant_id, run_id, step_index, kind, status, input_redacted_json, output_redacted_json,
+             proposal_id, error_code, duration_ms, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.step.id,
+          params.step.tenant_id,
+          params.step.run_id,
+          params.step.step_index,
+          params.step.kind,
+          params.step.status,
+          canonicalizeJson(params.step.input_redacted),
+          canonicalizeJson(params.step.output_redacted),
+          params.step.proposal_id,
+          params.step.error_code,
+          params.step.duration_ms,
+          params.step.created_at
+        );
+
+      if (params.attemptId) {
+        this.db
+          .prepare(
+            `UPDATE agent_step_attempts
+             SET status = 'committed',
+                 input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
+                 output_tokens = CASE WHEN ? > 0 THEN ? ELSE output_tokens END,
+                 cost_micros = CASE WHEN ? > 0 THEN ? ELSE cost_micros END,
+                 external_proposal_id = COALESCE(?, external_proposal_id),
+                 finished_at = ?
+             WHERE tenant_id = ? AND run_id = ? AND id = ?`
+          )
+          .run(
+            params.usageDelta.input_tokens,
+            params.usageDelta.input_tokens,
+            params.usageDelta.output_tokens,
+            params.usageDelta.output_tokens,
+            params.usageDelta.cost_micros,
+            params.usageDelta.cost_micros,
+            params.step.proposal_id,
+            params.nowIso,
+            params.tenantId,
+            params.runId,
+            params.attemptId
+          );
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO trajectory_records (
+             id, tenant_id, run_id, step_index, record_type, payload_redacted_json, digest, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.trajectory.id,
+          params.trajectory.tenant_id,
+          params.trajectory.run_id,
+          params.trajectory.step_index,
+          params.trajectory.record_type,
+          canonicalizeJson(params.trajectory.payload_redacted),
+          params.trajectory.digest,
+          params.trajectory.created_at
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO agent_checkpoints (
+             id, tenant_id, run_id, step_index, state_digest, snapshot_redacted_json,
+             checkpoint_schema_version, runtime_version, prev_checkpoint_digest, envelope_digest,
+             current_node_id, next_node_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.checkpoint.id,
+          params.checkpoint.tenant_id,
+          params.checkpoint.run_id,
+          params.checkpoint.step_index,
+          params.checkpoint.state_digest,
+          canonicalizeJson(params.checkpoint.snapshot_redacted),
+          params.checkpoint.checkpoint_schema_version ?? 1,
+          params.checkpoint.runtime_version ?? "1.0.0",
+          params.checkpoint.prev_checkpoint_digest ?? null,
+          params.checkpoint.envelope_digest ?? null,
+          params.checkpoint.current_node_id ?? null,
+          params.checkpoint.next_node_id ?? null,
+          params.checkpoint.created_at
+        );
+      const savedCp = mapSqliteAgentCheckpoint(
+        this.db
+          .prepare(`SELECT * FROM agent_checkpoints WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, params.checkpoint.id) as Record<string, unknown>
+      );
+
+      const keepLease = params.nextStatus === "running";
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET current_step = ?,
+               usage_json = ?,
+               status = ?,
+               last_checkpoint_id = ?,
+               last_checkpoint_digest = ?,
+               checkpoint_schema_version = ?,
+               runtime_version = ?,
+               last_heartbeat_at = ?,
+               lease_owner_id = CASE WHEN ? = 1 THEN lease_owner_id ELSE NULL END,
+               lease_token_hash = CASE WHEN ? = 1 THEN lease_token_hash ELSE NULL END,
+               lease_expires_at = CASE WHEN ? = 1 THEN ? ELSE NULL END,
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(
+          params.step.step_index + 1,
+          canonicalizeJson(nextUsage),
+          params.nextStatus,
+          savedCp.id,
+          savedCp.state_digest,
+          savedCp.checkpoint_schema_version ?? 1,
+          savedCp.runtime_version ?? "1.0.0",
+          params.nowIso,
+          keepLease ? 1 : 0,
+          keepLease ? 1 : 0,
+          keepLease ? 1 : 0,
+          params.leaseExpiresAtIso,
+          params.nowIso,
+          params.tenantId,
+          params.runId
+        );
+      const updatedRun = mapAgentRunRow(
+        this.db
+          .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+          .get(params.tenantId, params.runId) as Record<string, unknown>
+      );
+
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.runId,
+        event_type: "agent_run.step_checkpoint_committed",
+        actor_id: params.workerId,
+        actor_role: "worker",
+        payload: {
+          step_index: params.step.step_index,
+          step_id: params.step.id,
+          checkpoint_id: savedCp.id,
+          state_digest: savedCp.state_digest,
+          lease_epoch: params.leaseEpoch,
+          next_status: params.nextStatus,
+          proposal_id: params.step.proposal_id,
+        },
+        occurred_at: params.nowIso,
+      });
+
+      return { ok: true, idempotent: false, run: updatedRun, step: params.step, checkpoint: savedCp };
+    });
+  }
+
+  async sweepRecoverableAgentRuns(tenantId: string, nowIso: string): Promise<AgentRunRecoverySweepResult> {
+    if (!this.hasAgentRunRecoverySchema) {
+      const expiredIds = await this.expireStaleAgentRuns(tenantId, nowIso);
+      return { expiredIds, recoverableIds: [], cancelledRecoveredIds: [], operatorRequiredIds: [] };
+    }
+    return this.runInTx(() => {
+      const nowMs = Date.parse(nowIso);
+      const allActive = this.db
+        .prepare(
+          `SELECT * FROM agent_runs
+           WHERE tenant_id = ? AND status IN ('queued', 'running', 'waiting_approval', 'paused', 'cancelling')`
+        )
+        .all(tenantId) as Array<Record<string, unknown>>;
+
+      const expiredIds: string[] = [];
+      const cancelledRecoveredIds: string[] = [];
+      const recoverableIds: string[] = [];
+      const operatorRequiredIds: string[] = [];
+
+      for (const raw of allActive) {
+        const run = mapAgentRunRow(raw);
+
+        if (run.status !== "cancelling" && Date.parse(run.expires_at) <= nowMs) {
+          this.db
+            .prepare(
+              `UPDATE agent_runs
+               SET status = 'expired', lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                   updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(nowIso, tenantId, run.id);
+          this.appendAuditSync({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: run.id,
+            event_type: "agent_run.expired",
+            actor_id: "run_coordinator",
+            actor_role: "reaper",
+            payload: { expired_at: nowIso },
+            occurred_at: nowIso,
+          });
+          expiredIds.push(run.id);
+          continue;
+        }
+
+        if (
+          run.status === "cancelling" &&
+          (!run.lease_expires_at || Date.parse(run.lease_expires_at) <= nowMs)
+        ) {
+          this.db
+            .prepare(
+              `UPDATE agent_runs
+               SET status = 'failed', cancel_requested = 1, recovery_state = 'none',
+                   lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                   last_error = COALESCE(last_error, 'Recovered cancellation after worker stop'),
+                   updated_at = ?
+               WHERE tenant_id = ? AND id = ?`
+            )
+            .run(nowIso, tenantId, run.id);
+          this.appendAuditSync({
+            id: randomUUID(),
+            tenant_id: tenantId,
+            aggregate_id: run.id,
+            event_type: "agent_run.cancel_recovered",
+            actor_id: "run_coordinator",
+            actor_role: "reaper",
+            payload: { recovered_at: nowIso },
+            occurred_at: nowIso,
+          });
+          cancelledRecoveredIds.push(run.id);
+          continue;
+        }
+
+        if (
+          run.status === "running" &&
+          run.recovery_state === "none" &&
+          run.lease_owner_id &&
+          run.lease_expires_at &&
+          Date.parse(run.lease_expires_at) <= nowMs
+        ) {
+          const rawCp = this.db
+            .prepare(`SELECT * FROM agent_checkpoints WHERE tenant_id = ? AND run_id = ? ORDER BY step_index DESC LIMIT 1`)
+            .get(tenantId, run.id) as Record<string, unknown> | undefined;
+          const latestCp = rawCp ? mapSqliteAgentCheckpoint(rawCp) : null;
+          let quarantineReason: string | null = null;
+
+          if (latestCp) {
+            const recomputed = hashAgentCheckpointSnapshot(latestCp.snapshot_redacted);
+            if (
+              recomputed !== latestCp.state_digest ||
+              (run.last_checkpoint_digest && run.last_checkpoint_digest !== latestCp.state_digest)
+            ) {
+              quarantineReason = "Checkpoint digest integrity verification failed during lease recovery";
+            }
+          }
+          if (!quarantineReason) {
+            const amb = this.db
+              .prepare(
+                `SELECT id FROM agent_step_attempts
+                 WHERE tenant_id = ? AND run_id = ? AND step_index >= ?
+                   AND (
+                     (side_effect_capable = 1 AND status IN ('started', 'provider_call_started', 'unknown'))
+                     OR status = 'provider_call_unknown'
+                   )
+                 LIMIT 1`
+              )
+              .get(tenantId, run.id, run.current_step) as { id: string } | undefined;
+            if (amb) {
+              quarantineReason = `Ambiguous or side-effect-capable step attempt ${amb.id} requires operator reconciliation`;
+            }
+          }
+
+          if (quarantineReason) {
+            this.db
+              .prepare(
+                `UPDATE agent_runs
+                 SET lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                     recovery_state = 'operator_required', last_recovery_error = ?, updated_at = ?
+                 WHERE tenant_id = ? AND id = ?`
+              )
+              .run(quarantineReason, nowIso, tenantId, run.id);
+            this.appendAuditSync({
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: run.id,
+              event_type: "agent_run.recovery_operator_required",
+              actor_id: "run_coordinator",
+              actor_role: "reaper",
+              payload: { reason: quarantineReason, expired_lease_owner: run.lease_owner_id },
+              occurred_at: nowIso,
+            });
+            operatorRequiredIds.push(run.id);
+          } else {
+            this.db
+              .prepare(
+                `UPDATE agent_runs
+                 SET lease_owner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                     recovery_state = 'recovering', next_recovery_at = ?, updated_at = ?
+                 WHERE tenant_id = ? AND id = ?`
+              )
+              .run(nowIso, nowIso, tenantId, run.id);
+            this.appendAuditSync({
+              id: randomUUID(),
+              tenant_id: tenantId,
+              aggregate_id: run.id,
+              event_type: "agent_run.lease_expired_recoverable",
+              actor_id: "run_coordinator",
+              actor_role: "reaper",
+              payload: {
+                expired_lease_owner: run.lease_owner_id,
+                lease_epoch: run.lease_epoch ?? 0,
+                checkpoint_id: latestCp?.id ?? null,
+              },
+              occurred_at: nowIso,
+            });
+            recoverableIds.push(run.id);
+          }
+        }
+      }
+
+      return { expiredIds, recoverableIds, cancelledRecoveredIds, operatorRequiredIds };
+    });
+  }
+
+  async resolveAgentRunRecoveryAtomic(params: {
+    tenantId: string;
+    runId: string;
+    actorId: string;
+    actorRole: string;
+    resolution: "requeue_from_checkpoint" | "abort_run";
+    reason: string;
+    clearAttemptIds: string[];
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  > {
+    if (!this.hasAgentRunRecoverySchema) {
+      return { ok: false, errorCode: "POLICY_UNAVAILABLE", errorMessage: "Apply SQLite migration 017" };
+    }
+    return this.runInTx(() => {
+      const raw = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown> | undefined;
+      if (!raw) return { ok: false, errorCode: "NOT_FOUND", errorMessage: "Agent run not found" };
+      const run = mapAgentRunRow(raw);
+      if (run.status === "completed" || run.status === "failed" || run.status === "expired") {
+        return { ok: false, errorCode: "STATE_CONFLICT", errorMessage: "Terminal agent run cannot be resolved" };
+      }
+
+      if (params.clearAttemptIds.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE agent_step_attempts
+             SET status = 'failed', recovery_disposition = 'aborted', error_message = ?, finished_at = ?
+             WHERE tenant_id = ? AND run_id = ?
+               AND id IN (${params.clearAttemptIds.map(() => "?").join(", ")})
+               AND status <> 'committed'`
+          )
+          .run(params.reason, params.nowIso, params.tenantId, params.runId, ...params.clearAttemptIds);
+      }
+
+      const nextStatus: AgentRunState = params.resolution === "abort_run" ? "failed" : "queued";
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = ?,
+               recovery_state = 'none',
+               lease_owner_id = NULL,
+               lease_token_hash = NULL,
+               lease_expires_at = NULL,
+               next_recovery_at = NULL,
+               last_recovery_error = NULL,
+               last_error = CASE WHEN ? = 'failed' THEN ? ELSE last_error END,
+               updated_at = ?
+           WHERE tenant_id = ? AND id = ?`
+        )
+        .run(nextStatus, nextStatus, params.reason, params.nowIso, params.tenantId, params.runId);
+      this.appendAuditSync({
+        id: randomUUID(),
+        tenant_id: params.tenantId,
+        aggregate_id: params.runId,
+        event_type: "agent_run.recovery_resolved",
+        actor_id: params.actorId,
+        actor_role: params.actorRole,
+        payload: {
+          resolution: params.resolution,
+          reason: params.reason,
+          cleared_attempt_ids: params.clearAttemptIds,
+          next_status: nextStatus,
+        },
+        occurred_at: params.nowIso,
+      });
+      const upd = this.db
+        .prepare(`SELECT * FROM agent_runs WHERE tenant_id = ? AND id = ?`)
+        .get(params.tenantId, params.runId) as Record<string, unknown>;
+      return { ok: true, run: mapAgentRunRow(upd) };
+    });
   }
 }

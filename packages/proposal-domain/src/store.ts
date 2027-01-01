@@ -5,12 +5,17 @@ import {
   canonicalizeJson,
   normalizeAuditTimestamp,
   type AgentRunLimits,
+  type AgentRunRecoveryState,
   type AgentRunState,
   type AgentRunUsage,
+  type AgentStepAttemptKind,
+  type AgentStepAttemptStatus,
+  type AgentStepRecoveryDisposition,
   type AlertInstanceStatus,
   type AlertRuleType,
   type AlertSeverity,
   type AuditEventHashVersion,
+  type CanonicalErrorCode,
   type CheckpointAnchorResultV1,
   type CheckpointArchiveRecordV1,
   type CheckpointLeafOpeningV1,
@@ -809,6 +814,19 @@ export interface AgentRunRow {
   current_step: number;
   cancel_requested: boolean;
   last_error: string | null;
+  lease_owner_id?: string | null;
+  lease_token_hash?: string | null;
+  lease_epoch?: number;
+  lease_expires_at?: string | null;
+  last_heartbeat_at?: string | null;
+  recovery_state?: AgentRunRecoveryState;
+  runtime_version?: string;
+  checkpoint_schema_version?: number;
+  last_checkpoint_id?: string | null;
+  last_checkpoint_digest?: string | null;
+  recovery_attempts?: number;
+  next_recovery_at?: string | null;
+  last_recovery_error?: string | null;
   created_at: string;
   updated_at: string;
   expires_at: string;
@@ -829,6 +847,35 @@ export interface AgentStepRow {
   created_at: string;
 }
 
+export interface AgentStepAttemptRow {
+  id: string;
+  tenant_id: string;
+  run_id: string;
+  step_index: number;
+  attempt_number: number;
+  idempotency_key: string;
+  lease_epoch: number;
+  kind: AgentStepAttemptKind;
+  side_effect_capable: boolean;
+  input_digest: string;
+  input_redacted: Record<string, unknown>;
+  status: AgentStepAttemptStatus;
+  provider: string | null;
+  model: string | null;
+  provider_request_key: string | null;
+  budget_reservation_id: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+  external_proposal_id: string | null;
+  external_operation_ref: string | null;
+  recovery_disposition: AgentStepRecoveryDisposition | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
 export interface AgentCheckpointRow {
   id: string;
   tenant_id: string;
@@ -836,7 +883,20 @@ export interface AgentCheckpointRow {
   step_index: number;
   state_digest: string;
   snapshot_redacted: Record<string, unknown>;
+  checkpoint_schema_version?: number;
+  runtime_version?: string;
+  prev_checkpoint_digest?: string | null;
+  envelope_digest?: string | null;
+  current_node_id?: string | null;
+  next_node_id?: string | null;
   created_at: string;
+}
+
+export interface AgentRunRecoverySweepResult {
+  expiredIds: string[];
+  recoverableIds: string[];
+  cancelledRecoveredIds: string[];
+  operatorRequiredIds: string[];
 }
 
 export interface TrajectoryRecordRow {
@@ -984,6 +1044,43 @@ export function hashAuditEvent(
   return createHash("sha256")
     .update(canonicalizeJson({ seq, eventType, payload, prevDigest, createdAt }), "utf8")
     .digest("hex");
+}
+
+/** Deterministic SHA-256 hash for an agent-run worker lease token (never stored plaintext). */
+export function hashAgentLeaseToken(rawToken: string): string {
+  return createHash("sha256").update(rawToken, "utf8").digest("hex");
+}
+
+/** Deterministic canonical SHA-256 digest over an agent checkpoint snapshot or input payload. */
+export function hashAgentCheckpointSnapshot(snapshot: Record<string, unknown>): string {
+  return createHash("sha256").update(canonicalizeJson(snapshot), "utf8").digest("hex");
+}
+
+/**
+ * WP-R3 §C6: Stable idempotency key for external step actions derived from
+ * (tenant_id, run_id, step_index, logical_action_name, input_digest).
+ */
+export function deriveAgentStepIdempotencyKey(params: {
+  tenantId: string;
+  runId: string;
+  stepIndex: number;
+  logicalActionName: string;
+  inputDigest: string;
+}): string {
+  const digest = createHash("sha256")
+    .update(
+      canonicalizeJson({
+        protocol: "handrail.agent-step-idempotency.v1",
+        tenantId: params.tenantId,
+        runId: params.runId,
+        stepIndex: params.stepIndex,
+        logicalActionName: params.logicalActionName,
+        inputDigest: params.inputDigest,
+      }),
+      "utf8"
+    )
+    .digest("hex");
+  return `agstep_v1_${digest}`;
 }
 
 /**
@@ -1483,6 +1580,136 @@ export interface ControlPlaneStore {
   insertTrajectoryRecord(row: TrajectoryRecordRow): Promise<void>;
   listTrajectoryRecords(tenantId: string, runId: string): Promise<TrajectoryRecordRow[]>;
   expireStaleAgentRuns(tenantId: string, nowIso: string): Promise<string[]>;
+
+  // WP-R3: Durable agent-run leasing, step attempts, atomic checkpoint commits & coordinator recovery
+  claimAgentRunLeaseAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseTokenHash: string;
+    leaseExpiresAtIso: string;
+    runtimeVersion: string;
+    supportedSchemaVersions: readonly number[];
+    nowIso: string;
+  }): Promise<
+    | {
+        ok: true;
+        run: AgentRunRow;
+        leaseEpoch: number;
+        recovered: boolean;
+        checkpoint: AgentCheckpointRow | null;
+      }
+    | {
+        ok: false;
+        errorCode: CanonicalErrorCode;
+        errorMessage: string;
+        run?: AgentRunRow;
+      }
+  >;
+  heartbeatAgentRunLeaseAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
+  releaseAgentRunLeaseAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    nextStatus?: AgentRunState;
+    reason?: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
+  startAgentStepAttemptAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    attempt: Omit<AgentStepAttemptRow, "attempt_number">;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; attempt: AgentStepAttemptRow; idempotent: boolean }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
+  updateAgentStepAttemptAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    attemptId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    status: Exclude<AgentStepAttemptStatus, "started" | "provider_call_started" | "committed">;
+    inputTokens?: number;
+    outputTokens?: number;
+    costMicros?: number;
+    externalProposalId?: string | null;
+    externalOperationRef?: string | null;
+    recoveryDisposition?: AgentStepRecoveryDisposition | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; attempt: AgentStepAttemptRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
+  listAgentStepAttempts?(tenantId: string, runId: string): Promise<AgentStepAttemptRow[]>;
+  commitAgentStepCheckpointAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    workerId: string;
+    leaseEpoch: number;
+    leaseTokenHash: string;
+    expectedPrevCheckpointDigest: string | null;
+    step: AgentStepRow;
+    attemptId?: string | null;
+    checkpoint: AgentCheckpointRow;
+    trajectory: TrajectoryRecordRow;
+    usageDelta: {
+      input_tokens: number;
+      output_tokens: number;
+      cost_micros: number;
+      tool_calls: number;
+      proposals_created: number;
+    };
+    nextStatus: "running" | "waiting_approval" | "completed" | "failed";
+    leaseExpiresAtIso: string;
+    nowIso: string;
+  }): Promise<
+    | {
+        ok: true;
+        idempotent: boolean;
+        run: AgentRunRow;
+        step: AgentStepRow;
+        checkpoint: AgentCheckpointRow;
+      }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
+  sweepRecoverableAgentRuns?(tenantId: string, nowIso: string): Promise<AgentRunRecoverySweepResult>;
+  resolveAgentRunRecoveryAtomic?(params: {
+    tenantId: string;
+    runId: string;
+    actorId: string;
+    actorRole: string;
+    resolution: "requeue_from_checkpoint" | "abort_run";
+    reason: string;
+    clearAttemptIds: string[];
+    nowIso: string;
+  }): Promise<
+    | { ok: true; run: AgentRunRow }
+    | { ok: false; errorCode: CanonicalErrorCode; errorMessage: string }
+  >;
 
   // Attenuated sub-agent delegations (Phase 3)
   createDelegation(row: DelegationChainRow): Promise<void>;

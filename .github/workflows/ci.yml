@@ -649,6 +649,7 @@ jobs:
               psql "$SOURCE_DB_URL" -f /work/db/migrations/016_alert_signals_worker_health_and_tenant_fks.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/017_auth_rate_limits.sql >/dev/null
               psql "$SOURCE_DB_URL" -f /work/db/migrations/018_org_oidc_providers_and_agent_sod.sql >/dev/null
+              psql "$SOURCE_DB_URL" -f /work/db/migrations/019_agent_run_checkpoint_recovery.sql >/dev/null
               psql "$SOURCE_DB_URL" -c "CREATE DATABASE handrail_cp_restore;"
               sh /work/scripts/pilot/backup-restore-rehearsal.sh
             '
