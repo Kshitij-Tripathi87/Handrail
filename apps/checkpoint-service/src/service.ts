@@ -20,6 +20,7 @@ import {
 } from "@handrail/evidence";
 import type { HandrailTelemetry } from "@handrail/observability";
 import { WitnessRejectionError } from "./adapters/witness.js";
+import { CheckpointBatchConflictError } from "./state-store.js";
 import type {
   CheckpointArchive,
   CheckpointBatchRecord,
@@ -54,8 +55,24 @@ export interface CheckpointServiceOptions {
   crashHooks?: CheckpointServiceCrashHooks;
 }
 
+export class CheckpointLogFrozenError extends Error {
+  readonly code = "FORK_FROZEN" as const;
+
+  constructor(
+    public readonly logId: string,
+    public readonly forkBatchId: string,
+    public readonly forkReason: string | null
+  ) {
+    super(
+      `FORK_FROZEN: checkpoint log '${logId}' is frozen due to FORK_DETECTED on batch '${forkBatchId}' (${forkReason ?? "equivocation detected"}); manual security incident resolution required`
+    );
+    this.name = "CheckpointLogFrozenError";
+  }
+}
+
 export interface CheckpointHealthStatus {
   status: "ok" | "degraded";
+  frozen: boolean;
   logId: string;
   treeSize: number;
   rootHash: string;
@@ -76,6 +93,7 @@ const INCOMPLETE_STATES: readonly CheckpointLifecycleState[] = [
   "ARCHIVE_FAILED",
   "ARCHIVED",
   "WITNESS_PENDING",
+  "WITNESSED",
 ];
 
 /**
@@ -155,6 +173,74 @@ export class CheckpointService {
   }
 
   /**
+   * Fail-closed guard (WP-R4, Workstream D2): if ANY batch in this log entered
+   * `FORK_DETECTED`, freeze all further appends and finalizations — never auto-heal.
+   */
+  private async assertLogNotFrozen(): Promise<void> {
+    const forks = await this.stateStore.listBatchesByStates(this.logId, ["FORK_DETECTED"]);
+    if (forks.length > 0) {
+      throw new CheckpointLogFrozenError(this.logId, forks[0].batchId, forks[0].failureReason);
+    }
+  }
+
+  private async updateBatchCas(
+    params: Parameters<CheckpointStateStore["updateBatchProgress"]>[0]
+  ): Promise<{ batch: CheckpointBatchRecord; conflicted: boolean }> {
+    try {
+      const updated = await this.stateStore.updateBatchProgress(params);
+      return { batch: updated, conflicted: false };
+    } catch (err) {
+      if (err instanceof CheckpointBatchConflictError) {
+        const latest = await this.stateStore.getBatchById(params.batchId);
+        if (latest) {
+          return { batch: latest, conflicted: true };
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Re-verifies a persisted `SignedTreeHeadV1` against batch metadata and stored public signing
+   * keys before advancing from `SIGNED` / `ARCHIVE_FAILED` into archive or witness stages (WP-R4).
+   */
+  private async verifyPersistedSignedTreeHead(
+    batch: CheckpointBatchRecord
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const sth = batch.signedTreeHead;
+    if (!sth) {
+      return { ok: false, reason: "Missing signedTreeHead" };
+    }
+    if (sth.logId !== batch.logId || sth.treeSize !== batch.treeSize || sth.rootHash !== batch.rootHash) {
+      return {
+        ok: false,
+        reason: `Persisted SignedTreeHeadV1 mismatch against batch ${batch.batchId} (${sth.logId}/${sth.treeSize}/${sth.rootHash} != ${batch.logId}/${batch.treeSize}/${batch.rootHash})`,
+      };
+    }
+    let keys = await this.stateStore.listSigningKeys();
+    let key = keys.find((k) => k.kid === sth.keyId);
+    if (!key) {
+      const refreshed = await this.signer.getPublicKeyHistory();
+      for (const k of refreshed) {
+        await this.stateStore.upsertSigningKey(k);
+      }
+      keys = await this.stateStore.listSigningKeys();
+      key = keys.find((k) => k.kid === sth.keyId);
+    }
+    if (!key) {
+      return { ok: false, reason: `Persisted SignedTreeHeadV1 references unknown signing key '${sth.keyId}'` };
+    }
+    if (key.purpose !== "evidence_checkpoint") {
+      return { ok: false, reason: `Signing key '${sth.keyId}' has invalid purpose '${key.purpose}'` };
+    }
+    const sigCheck = verifySignedTreeHeadSignature(sth, key.publicKeyPem);
+    if (!sigCheck.ok) {
+      return { ok: false, reason: `Persisted SignedTreeHeadV1 signature invalid: ${sigCheck.reason ?? "bad signature"}` };
+    }
+    return { ok: true };
+  }
+
+  /**
    * Builds a deterministic CheckpointArchivePayloadV1 anchored to `signedTreeHead.issuedAt`
    * so retries after lost S3 responses resolve the exact same content-addressed object key.
    */
@@ -183,14 +269,17 @@ export class CheckpointService {
    */
   async advanceBatch(initialBatch: CheckpointBatchRecord): Promise<CheckpointBatchRecord> {
     await this.ensureInitialized();
-    let batch = initialBatch;
+    let batch = (await this.stateStore.getBatchById(initialBatch.batchId)) ?? initialBatch;
 
     if (batch.state === "ANCHORED" || batch.state === "FORK_DETECTED") {
       return batch;
     }
 
+    await this.assertLogNotFrozen();
+
     // Stage 1: APPENDED / SIGN_FAILED -> SIGNED (AWS KMS Ed25519 RAW)
     if (!batch.signedTreeHead) {
+      let signedTransitioned = false;
       try {
         const sth = await this.signer.signTreeHead({
           protocolVersion: SIGNED_TREE_HEAD_PROTOCOL_V1,
@@ -210,31 +299,56 @@ export class CheckpointService {
           throw new Error(`SignedTreeHeadV1 failed signature verification against key '${sth.keyId}'`);
         }
 
-        batch = await this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "SIGNED",
           signedTreeHead: sth,
           failureReason: null,
           nowIso: this.now().toISOString(),
         });
-        this.telemetry?.inc("handrail_checkpoint_signed_total", 1);
-        if (this.crashHooks.afterSign) {
-          await this.crashHooks.afterSign(batch);
+        batch = cas.batch;
+        if (batch.state === "ANCHORED" || batch.state === "FORK_DETECTED") {
+          return batch;
+        }
+        if (!cas.conflicted) {
+          this.telemetry?.inc("handrail_checkpoint_signed_total", 1);
+          signedTransitioned = true;
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         this.telemetry?.inc("handrail_checkpoint_sign_failed_total", 1);
-        return this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "SIGN_FAILED",
           failureReason: reason,
           nowIso: this.now().toISOString(),
         });
+        return cas.batch;
+      }
+      if (signedTransitioned && this.crashHooks.afterSign) {
+        await this.crashHooks.afterSign(batch);
+      }
+    } else {
+      // WP-R4 Workstream D2: re-read & verify persisted STH + public key ID before archiving/witnessing
+      const persistedCheck = await this.verifyPersistedSignedTreeHead(batch);
+      if (!persistedCheck.ok) {
+        this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
+        const cas = await this.updateBatchCas({
+          batchId: batch.batchId,
+          expectedState: batch.state,
+          state: "FORK_DETECTED",
+          failureReason: `SIGNED_STH_INTEGRITY_FAILED: ${persistedCheck.reason}`,
+          nowIso: this.now().toISOString(),
+        });
+        return cas.batch;
       }
     }
 
     // Stage 2: SIGNED / ARCHIVE_FAILED -> ARCHIVED (S3 Object Lock COMPLIANCE + pinned VersionId readback)
     if (!batch.archiveRecord) {
+      let archivedTransitioned = false;
       try {
         const archiveInput = {
           payload: this.buildArchivePayload(batch),
@@ -248,43 +362,56 @@ export class CheckpointService {
           : null;
         const archiveRecord = existingVerified ?? (await this.archive.archiveAndVerify(archiveInput));
 
-        batch = await this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "ARCHIVED",
           archiveRecord,
           failureReason: null,
           nowIso: this.now().toISOString(),
         });
-        this.telemetry?.inc("handrail_checkpoint_archived_total", 1);
-        if (this.crashHooks.afterArchive) {
-          await this.crashHooks.afterArchive(batch);
+        batch = cas.batch;
+        if (batch.state === "ANCHORED" || batch.state === "FORK_DETECTED") {
+          return batch;
+        }
+        if (!cas.conflicted) {
+          this.telemetry?.inc("handrail_checkpoint_archived_total", 1);
+          archivedTransitioned = true;
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         this.telemetry?.inc("handrail_checkpoint_archive_failed_total", 1);
-        return this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "ARCHIVE_FAILED",
           failureReason: reason,
           nowIso: this.now().toISOString(),
         });
+        return cas.batch;
+      }
+      if (archivedTransitioned && this.crashHooks.afterArchive) {
+        await this.crashHooks.afterArchive(batch);
       }
     } else {
       // Re-verify pinned archive version integrity before advancing
       const recheck = await this.archive.verifyExistingRecord(batch.archiveRecord);
       if (!recheck.ok) {
-        return this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "ARCHIVE_FAILED",
           archiveRecord: null,
           failureReason: `Version-pinned archive re-verification failed: ${recheck.reason}`,
           nowIso: this.now().toISOString(),
         });
+        return cas.batch;
       }
     }
 
     // Stage 3: ARCHIVED / WITNESS_PENDING -> WITNESSED -> ANCHORED
     if (!batch.witnessReceipt) {
+      let witnessedTransitioned = false;
       try {
         const observed = await this.witness.getLatestObservedHead(batch.logId);
         let proofForWitness: MerkleConsistencyProofV1 | null = batch.consistencyProof;
@@ -327,16 +454,21 @@ export class CheckpointService {
           throw new Error("Witness receipt does not match batch logId/treeSize/rootHash");
         }
 
-        batch = await this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "WITNESSED",
           witnessReceipt: receipt,
           failureReason: null,
           nowIso: this.now().toISOString(),
         });
-        this.telemetry?.inc("handrail_checkpoint_witnessed_total", 1);
-        if (this.crashHooks.afterWitness) {
-          await this.crashHooks.afterWitness(batch);
+        batch = cas.batch;
+        if (batch.state === "ANCHORED" || batch.state === "FORK_DETECTED") {
+          return batch;
+        }
+        if (!cas.conflicted) {
+          this.telemetry?.inc("handrail_checkpoint_witnessed_total", 1);
+          witnessedTransitioned = true;
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
@@ -347,44 +479,60 @@ export class CheckpointService {
             err.code === "WITNESS_CONSISTENCY_FAILED")
         ) {
           this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
-          return this.stateStore.updateBatchProgress({
+          const cas = await this.updateBatchCas({
             batchId: batch.batchId,
+            expectedState: batch.state,
             state: "FORK_DETECTED",
             failureReason: `${err.code}: ${reason}`,
             nowIso: this.now().toISOString(),
           });
+          return cas.batch;
         }
         // Missing/unavailable witness MUST remain WITNESS_PENDING, NEVER ANCHORED
         this.telemetry?.inc("handrail_checkpoint_witness_pending_total", 1);
-        return this.stateStore.updateBatchProgress({
+        const cas = await this.updateBatchCas({
           batchId: batch.batchId,
+          expectedState: batch.state,
           state: "WITNESS_PENDING",
           failureReason: reason,
           nowIso: this.now().toISOString(),
         });
+        return cas.batch;
+      }
+      if (witnessedTransitioned && this.crashHooks.afterWitness) {
+        await this.crashHooks.afterWitness(batch);
       }
     }
 
     // Stage 4: WITNESSED -> ANCHORED (only when STH + verified version-pinned Archive + verified WitnessReceipt all exist)
     const nowIso = this.now().toISOString();
-    batch = await this.stateStore.updateBatchProgress({
+    const cas = await this.updateBatchCas({
       batchId: batch.batchId,
+      expectedState: batch.state,
       state: "ANCHORED",
       failureReason: null,
       nowIso,
       anchoredAt: nowIso,
     });
-    this.telemetry?.inc("handrail_checkpoint_anchored_total", 1);
+    batch = cas.batch;
+    if (!cas.conflicted) {
+      this.telemetry?.inc("handrail_checkpoint_anchored_total", 1);
+    }
     return batch;
   }
 
   /** Resumes any incomplete batches in strict ascending treeSize order (crash/outage recovery). */
   async resumeIncompleteBatches(): Promise<CheckpointBatchRecord[]> {
     await this.ensureInitialized();
+    await this.assertLogNotFrozen();
     const pending = await this.stateStore.listBatchesByStates(this.logId, INCOMPLETE_STATES);
     const updated: CheckpointBatchRecord[] = [];
     for (const batch of pending) {
-      updated.push(await this.advanceBatch(batch));
+      const next = await this.advanceBatch(batch);
+      updated.push(next);
+      if (next.state === "FORK_DETECTED") {
+        break;
+      }
     }
     return updated;
   }
@@ -395,6 +543,7 @@ export class CheckpointService {
    */
   async processSubmissionBatch(rawSubmissions: readonly CheckpointSubmissionMessageV1[]): Promise<CheckpointAnchorResultV1[]> {
     await this.ensureInitialized();
+    await this.assertLogNotFrozen();
     if (rawSubmissions.length === 0) return [];
     const parsed = rawSubmissions.map((m) => CheckpointSubmissionMessageV1Schema.parse(m));
 
@@ -599,9 +748,11 @@ export class CheckpointService {
       this.witness.getLatestObservedHead(this.logId).catch(() => null),
     ]);
     const witnessPending = incomplete.filter((b) => b.state === "WITNESS_PENDING").length;
-    const degraded = incomplete.length > 0 || forks.length > 0;
+    const frozen = forks.length > 0;
+    const degraded = incomplete.length > 0 || frozen;
     return {
       status: degraded ? "degraded" : "ok",
+      frozen,
       logId: this.logId,
       treeSize: head.treeSize,
       rootHash: head.rootHash,

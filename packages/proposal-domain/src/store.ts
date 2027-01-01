@@ -1763,6 +1763,8 @@ export interface ControlPlaneStore {
     error: string;
     nextAttemptAt: string;
     nowIso: string;
+    /** When true, freezes the outbox items terminally in FAILED state (conflicting Account B response, WP-R4). */
+    freeze?: boolean;
   }): Promise<void>;
   recordCheckpointAnchorResult?(params: {
     tenantId: string;
@@ -2081,6 +2083,8 @@ export interface CoalescedCheckpointBatchItem {
   leafHash: string;
   retentionDays: number;
   opening: CheckpointLeafOpeningV1;
+  previousStatus?: CheckpointOutboxStatus;
+  attempts?: number;
 }
 
 export interface CheckpointAnchorRow {

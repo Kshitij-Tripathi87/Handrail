@@ -46,6 +46,7 @@ export interface CheckpointPublishReport {
   anchoredCount: number;
   degradedUnwitnessedCount: number;
   reconciledFailedCount: number;
+  frozenCount: number;
 }
 
 /**
@@ -97,6 +98,7 @@ export class CheckpointOutboxPublisher {
         anchoredCount: 0,
         degradedUnwitnessedCount: 0,
         reconciledFailedCount: 0,
+        frozenCount: 0,
       };
     }
 
@@ -111,6 +113,7 @@ export class CheckpointOutboxPublisher {
       let anchoredCount = 0;
       let degradedUnwitnessedCount = 0;
       let reconciledFailedCount = 0;
+      let frozenCount = 0;
 
       for (const tenantId of tenants) {
         const batch = await this.store.claimCoalescedCheckpointBatch!({
@@ -122,6 +125,40 @@ export class CheckpointOutboxPublisher {
         claimedAggregates += batch.length;
 
         for (const item of batch) {
+          // WP-R4 Workstream D1: on retry / stale-lease recovery, check Account B's durable
+          // deduplication receipt store BEFORE re-enqueuing so already-anchored or conflicting
+          // submissions reconcile immediately without redundant queue sends.
+          const isRetryOrRecovery =
+            (item.attempts ?? 1) > 1 ||
+            item.previousStatus === "DISPATCHED" ||
+            item.previousStatus === "DEGRADED_UNWITNESSED";
+          if (this.receiptClient && isRetryOrRecovery) {
+            try {
+              const existingReceipt = await this.receiptClient.getReceipt(item.headOutboxId);
+              if (existingReceipt) {
+                const isConflict =
+                  existingReceipt.submissionId !== item.headOutboxId ||
+                  existingReceipt.leafHash !== item.leafHash;
+                if (
+                  isConflict ||
+                  existingReceipt.state === "ANCHORED" ||
+                  existingReceipt.state === "FORK_DETECTED"
+                ) {
+                  const outcome = await this.reconcileItemReceipt(item, nowIso, retryAtIso, existingReceipt);
+                  if (outcome === "anchored") anchoredCount += 1;
+                  else if (outcome === "degraded_unwitnessed") degradedUnwitnessedCount += 1;
+                  else if (outcome === "frozen") {
+                    frozenCount += 1;
+                    reconciledFailedCount += 1;
+                  } else if (outcome === "failed") reconciledFailedCount += 1;
+                  continue;
+                }
+              }
+            } catch {
+              // Fall through to standard enqueue path if pre-check lookup transiently fails
+            }
+          }
+
           const message: CheckpointSubmissionMessageV1 = {
             protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
             submissionId: item.headOutboxId,
@@ -130,32 +167,44 @@ export class CheckpointOutboxPublisher {
             submittedAt: nowIso,
           };
 
+          let enqueuedMessageId: string;
           try {
             const enqueued = await this.queue.enqueue(message);
+            enqueuedMessageId = enqueued.messageId;
             enqueuedCount += 1;
             this.telemetry?.inc("handrail_checkpoint_outbox_enqueued_total", 1);
-
-            if (this.afterQueueEnqueueHook) {
-              await this.afterQueueEnqueueHook(item, enqueued.messageId);
-            }
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const isSubmissionConflict = errMsg.includes("SUBMISSION_CONFLICT");
             dispatchFailedCount += 1;
             this.telemetry?.inc("handrail_checkpoint_outbox_dispatch_failed_total", 1);
+            if (isSubmissionConflict) {
+              frozenCount += 1;
+              this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
+            }
             await this.store.recordCheckpointDispatchFailure!({
               tenantId,
               outboxIds: item.coveredOutboxIds,
-              error: err instanceof Error ? err.message : String(err),
+              error: isSubmissionConflict ? `CONFLICT_FROZEN: ${errMsg}` : errMsg,
               nextAttemptAt: retryAtIso,
               nowIso,
+              freeze: isSubmissionConflict,
             });
             continue;
+          }
+
+          if (this.afterQueueEnqueueHook) {
+            await this.afterQueueEnqueueHook(item, enqueuedMessageId);
           }
 
           if (this.receiptClient) {
             const outcome = await this.reconcileItemReceipt(item, nowIso, retryAtIso);
             if (outcome === "anchored") anchoredCount += 1;
             else if (outcome === "degraded_unwitnessed") degradedUnwitnessedCount += 1;
-            else if (outcome === "failed") reconciledFailedCount += 1;
+            else if (outcome === "frozen") {
+              frozenCount += 1;
+              reconciledFailedCount += 1;
+            } else if (outcome === "failed") reconciledFailedCount += 1;
           }
         }
       }
@@ -167,6 +216,7 @@ export class CheckpointOutboxPublisher {
         anchoredCount,
         degradedUnwitnessedCount,
         reconciledFailedCount,
+        frozenCount,
       };
     });
 
@@ -178,6 +228,7 @@ export class CheckpointOutboxPublisher {
       anchoredCount: lockRes.result?.anchoredCount ?? 0,
       degradedUnwitnessedCount: lockRes.result?.degradedUnwitnessedCount ?? 0,
       reconciledFailedCount: lockRes.result?.reconciledFailedCount ?? 0,
+      frozenCount: lockRes.result?.frozenCount ?? 0,
     };
   }
 
@@ -190,7 +241,7 @@ export class CheckpointOutboxPublisher {
     nowIso: string = this.now().toISOString(),
     retryAtIso: string = new Date(this.now().getTime() + this.retryDelayMs).toISOString(),
     directReceipt?: CheckpointAnchorResultV1 | null
-  ): Promise<"pending" | "anchored" | "degraded_unwitnessed" | "failed"> {
+  ): Promise<"pending" | "anchored" | "degraded_unwitnessed" | "failed" | "frozen"> {
     if (!this.store.recordCheckpointAnchorResult) {
       return "pending";
     }
@@ -199,14 +250,16 @@ export class CheckpointOutboxPublisher {
       return "pending";
     }
     if (receipt.submissionId !== item.headOutboxId || receipt.leafHash !== item.leafHash) {
+      this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
       await this.store.recordCheckpointDispatchFailure?.({
         tenantId: item.tenantId,
         outboxIds: item.coveredOutboxIds,
-        error: `Account B receipt mismatch for submission ${item.headOutboxId}`,
+        error: `CONFLICT_FROZEN: Account B receipt mismatch for submission ${item.headOutboxId} (expected leafHash ${item.leafHash}, got ${receipt.leafHash})`,
         nextAttemptAt: retryAtIso,
         nowIso,
+        freeze: true,
       });
-      return "failed";
+      return "frozen";
     }
 
     // Defense-in-depth: Account A independently verifies leaf opening and Merkle inclusion
@@ -231,6 +284,7 @@ export class CheckpointOutboxPublisher {
         !receipt.archiveRecord ||
         !receipt.witnessReceipt
       ) {
+        this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
         validatedReceipt = {
           ...receipt,
           state: "FORK_DETECTED",
@@ -262,6 +316,10 @@ export class CheckpointOutboxPublisher {
     if (saved.state === "WITNESS_PENDING") {
       this.telemetry?.inc("handrail_checkpoint_degraded_unwitnessed_total", 1);
       return "degraded_unwitnessed";
+    }
+    if (saved.state === "FORK_DETECTED") {
+      this.telemetry?.inc("handrail_checkpoint_reconcile_failed_total", 1);
+      return "frozen";
     }
     this.telemetry?.inc("handrail_checkpoint_reconcile_failed_total", 1);
     return "failed";

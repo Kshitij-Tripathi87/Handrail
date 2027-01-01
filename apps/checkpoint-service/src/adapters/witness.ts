@@ -281,6 +281,8 @@ export class DurableCheckpointWitness implements CheckpointWitness {
 
   /** Programmable outage switch for D2.6 failure injection (failure #7). */
   public unavailable = false;
+  /** Programmable fault injection: persist observed head durably, then lose HTTP response (WP-R4). */
+  public loseNextResponseAfterCommit = false;
 
   constructor(opts: DurableCheckpointWitnessOptions) {
     this.witnessId = opts.witnessId;
@@ -425,6 +427,14 @@ export class DurableCheckpointWitness implements CheckpointWitness {
       receipt,
     });
 
+    if (this.loseNextResponseAfterCommit) {
+      this.loseNextResponseAfterCommit = false;
+      throw new WitnessRejectionError(
+        "WITNESS_UNAVAILABLE",
+        `Injected lost response after witness '${this.witnessId}' durably committed treeSize ${sth.treeSize}`
+      );
+    }
+
     return receipt;
   }
 
@@ -484,7 +494,20 @@ export class HttpCheckpointWitnessClient implements CheckpointWitness {
     if (!res.ok) {
       const body = await res.text();
       if (res.status === 409) {
-        throw new WitnessRejectionError("WITNESS_FORK_DETECTED", `Remote witness rejected STH (409): ${body}`);
+        let code: WitnessRejectionCode = "WITNESS_FORK_DETECTED";
+        try {
+          const parsed = JSON.parse(body) as { code?: string };
+          if (
+            parsed.code === "WITNESS_FORK_DETECTED" ||
+            parsed.code === "WITNESS_ROLLBACK_DETECTED" ||
+            parsed.code === "WITNESS_CONSISTENCY_FAILED"
+          ) {
+            code = parsed.code;
+          }
+        } catch {
+          // keep default WITNESS_FORK_DETECTED
+        }
+        throw new WitnessRejectionError(code, `Remote witness rejected STH (409): ${body}`);
       }
       throw new WitnessRejectionError("WITNESS_UNAVAILABLE", `Remote witness HTTP ${res.status}: ${body}`);
     }

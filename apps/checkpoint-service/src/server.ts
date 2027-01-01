@@ -100,7 +100,10 @@ export function buildCheckpointServer(opts: CheckpointServerOptions): FastifyIns
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith("SUBMISSION_CONFLICT:")) {
-        return reply.code(409).send({ error: msg });
+        return reply.code(409).send({ code: "SUBMISSION_CONFLICT", error: msg });
+      }
+      if (msg.startsWith("FORK_FROZEN:")) {
+        return reply.code(409).send({ code: "FORK_FROZEN", error: msg });
       }
       return reply.code(500).send({ error: msg });
     }

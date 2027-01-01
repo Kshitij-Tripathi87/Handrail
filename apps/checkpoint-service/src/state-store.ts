@@ -27,6 +27,41 @@ import type {
 
 type SqlValue = string | number | bigint | Uint8Array | null;
 
+/**
+ * Raised when a checkpoint batch compare-and-swap transition observes a newer or
+ * terminal state (`ANCHORED` / `FORK_DETECTED`), preventing stale recovery workers
+ * from overwriting authoritative progress (WP-R4, Workstream D2).
+ */
+export class CheckpointBatchConflictError extends Error {
+  readonly code = "BATCH_STATE_CONFLICT" as const;
+
+  constructor(
+    public readonly batchId: string,
+    public readonly actualState: CheckpointLifecycleState,
+    public readonly attemptedState: CheckpointLifecycleState,
+    public readonly expectedStates?: readonly CheckpointLifecycleState[]
+  ) {
+    super(
+      expectedStates
+        ? `BATCH_STATE_CONFLICT: batch ${batchId} is in state '${actualState}', expected [${expectedStates.join(", ")}] before transition to '${attemptedState}'`
+        : `BATCH_STATE_CONFLICT: cannot transition terminal batch ${batchId} from '${actualState}' to '${attemptedState}'`
+    );
+    this.name = "CheckpointBatchConflictError";
+  }
+}
+
+const TERMINAL_BATCH_STATES: ReadonlySet<CheckpointLifecycleState> = new Set([
+  "ANCHORED",
+  "FORK_DETECTED",
+]);
+
+function normalizeExpectedStates(
+  expected?: CheckpointLifecycleState | readonly CheckpointLifecycleState[]
+): readonly CheckpointLifecycleState[] | undefined {
+  if (!expected) return undefined;
+  return typeof expected === "string" ? [expected] : expected;
+}
+
 export interface CheckpointSqliteDb {
   exec(sql: string): void;
   prepare(sql: string): {
@@ -387,6 +422,7 @@ export class SqliteCheckpointStateStore implements CheckpointStateStore {
   async updateBatchProgress(params: {
     batchId: string;
     state: CheckpointLifecycleState;
+    expectedState?: CheckpointLifecycleState | readonly CheckpointLifecycleState[];
     signedTreeHead?: SignedTreeHeadV1 | null;
     archiveRecord?: CheckpointArchiveRecordV1 | null;
     witnessReceipt?: WitnessReceiptV1 | null;
@@ -398,6 +434,13 @@ export class SqliteCheckpointStateStore implements CheckpointStateStore {
       const current = this.getBatchByIdSync(params.batchId);
       if (!current) {
         throw new Error(`Checkpoint batch ${params.batchId} not found`);
+      }
+      if (TERMINAL_BATCH_STATES.has(current.state) && params.state !== current.state) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state);
+      }
+      const expectedList = normalizeExpectedStates(params.expectedState);
+      if (expectedList && !expectedList.includes(current.state)) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state, expectedList);
       }
       const nextSth = params.signedTreeHead !== undefined ? params.signedTreeHead : current.signedTreeHead;
       const nextArchive = params.archiveRecord !== undefined ? params.archiveRecord : current.archiveRecord;
@@ -416,12 +459,12 @@ export class SqliteCheckpointStateStore implements CheckpointStateStore {
         );
       }
 
-      this.db
+      const res = this.db
         .prepare(
           `UPDATE checkpoint_batches
            SET state = ?, sth_json = ?, archive_record_json = ?, witness_receipt_json = ?,
                failure_reason = ?, updated_at = ?, anchored_at = ?
-           WHERE batch_id = ?`
+           WHERE batch_id = ? AND state = ?`
         )
         .run(
           params.state,
@@ -431,8 +474,13 @@ export class SqliteCheckpointStateStore implements CheckpointStateStore {
           nextFailure,
           params.nowIso,
           nextAnchoredAt,
-          params.batchId
+          params.batchId,
+          current.state
         );
+
+      if (res.changes !== 1) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state, expectedList);
+      }
 
       return this.getBatchByIdSync(params.batchId)!;
     });
@@ -509,9 +557,13 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
 
   private async getBatchByIdWithClient(
     client: PoolClient | Pool,
-    batchId: string
+    batchId: string,
+    forUpdate = false
   ): Promise<CheckpointBatchRecord | null> {
-    const res = await client.query(`SELECT * FROM checkpoint_batches WHERE batch_id = $1`, [batchId]);
+    const sql = forUpdate
+      ? `SELECT * FROM checkpoint_batches WHERE batch_id = $1 FOR UPDATE`
+      : `SELECT * FROM checkpoint_batches WHERE batch_id = $1`;
+    const res = await client.query(sql, [batchId]);
     if (!res.rows[0]) return null;
     const leaves = await this.getLeavesForBatch(client, batchId);
     return mapBatchRow(res.rows[0], leaves);
@@ -724,6 +776,7 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
   async updateBatchProgress(params: {
     batchId: string;
     state: CheckpointLifecycleState;
+    expectedState?: CheckpointLifecycleState | readonly CheckpointLifecycleState[];
     signedTreeHead?: SignedTreeHeadV1 | null;
     archiveRecord?: CheckpointArchiveRecordV1 | null;
     witnessReceipt?: WitnessReceiptV1 | null;
@@ -732,9 +785,16 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
     anchoredAt?: string | null;
   }): Promise<CheckpointBatchRecord> {
     return this.runInTx(async (client) => {
-      const current = await this.getBatchByIdWithClient(client, params.batchId);
+      const current = await this.getBatchByIdWithClient(client, params.batchId, true);
       if (!current) {
         throw new Error(`Checkpoint batch ${params.batchId} not found`);
+      }
+      if (TERMINAL_BATCH_STATES.has(current.state) && params.state !== current.state) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state);
+      }
+      const expectedList = normalizeExpectedStates(params.expectedState);
+      if (expectedList && !expectedList.includes(current.state)) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state, expectedList);
       }
       const nextSth = params.signedTreeHead !== undefined ? params.signedTreeHead : current.signedTreeHead;
       const nextArchive = params.archiveRecord !== undefined ? params.archiveRecord : current.archiveRecord;
@@ -753,11 +813,11 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
         );
       }
 
-      await client.query(
+      const upd = await client.query(
         `UPDATE checkpoint_batches
          SET state = $1, sth_json = $2::jsonb, archive_record_json = $3::jsonb,
              witness_receipt_json = $4::jsonb, failure_reason = $5, updated_at = $6, anchored_at = $7
-         WHERE batch_id = $8`,
+         WHERE batch_id = $8 AND state = $9`,
         [
           params.state,
           nextSth ? canonicalizeJson(nextSth) : null,
@@ -767,8 +827,12 @@ export class PostgresCheckpointStateStore implements CheckpointStateStore {
           params.nowIso,
           nextAnchoredAt,
           params.batchId,
+          current.state,
         ]
       );
+      if (upd.rowCount !== 1) {
+        throw new CheckpointBatchConflictError(params.batchId, current.state, params.state, expectedList);
+      }
 
       return (await this.getBatchByIdWithClient(client, params.batchId))!;
     });

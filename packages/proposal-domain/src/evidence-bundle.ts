@@ -358,6 +358,7 @@ export function deriveConsoleEvidenceFiveTruths(input: FiveTruthsInput): FiveTru
   // Truth 4 — External checkpoint / anchor
   // -------------------------------------------------------------------------
   const sortedAnchors = [...anchors].sort((a, b) => b.covered_to_sequence - a.covered_to_sequence);
+  const forkAnchor = sortedAnchors.find((a) => a.state === "FORK_DETECTED") ?? null;
   const latestFullyAnchored =
     sortedAnchors.find(
       (a) =>
@@ -368,28 +369,29 @@ export function deriveConsoleEvidenceFiveTruths(input: FiveTruthsInput): FiveTru
         a.archive_record !== null &&
         a.witness_receipt !== null
     ) ?? null;
-  const latestAnchor = latestFullyAnchored ?? sortedAnchors[0] ?? null;
+  const latestAnchor = forkAnchor ?? latestFullyAnchored ?? sortedAnchors[0] ?? null;
   const hasPendingOutbox = outboxRows.some((o) => o.status !== "ACKNOWLEDGED");
-  const anchoredThroughSequence = latestFullyAnchored ? Math.min(latestFullyAnchored.covered_to_sequence, lastSequence) : 0;
+  const anchoredThroughSequence =
+    !forkAnchor && latestFullyAnchored ? Math.min(latestFullyAnchored.covered_to_sequence, lastSequence) : 0;
   const unanchoredTailEvents = Math.max(0, lastSequence - anchoredThroughSequence);
 
   let anchorStatus: ExternalCheckpointTruthState;
   let externalCheckpoint: ConsoleEvidenceFiveTruths["external_checkpoint"];
 
-  if (!chainVerification.valid || latestAnchor?.state === "FORK_DETECTED") {
+  if (!chainVerification.valid || forkAnchor !== null) {
     anchorStatus = "INVALID";
     externalCheckpoint = {
       state: "INVALID",
-      label: latestAnchor?.state === "FORK_DETECTED" ? "Checkpoint fork/equivocation detected" : "Invalid (corrupt chain)",
+      label: forkAnchor ? "Checkpoint fork/equivocation detected" : "Invalid (corrupt chain)",
       proves: "Anchor integrity cannot be trusted due to chain corruption or fork detection.",
       does_not_prove: "Evidence is NOT validly anchored.",
-      updated_at: latestAnchor?.updated_at ?? lastEvent?.occurred_at ?? null,
-      reference_id: latestAnchor?.checkpoint_id ?? null,
+      updated_at: (forkAnchor ?? latestAnchor)?.updated_at ?? lastEvent?.occurred_at ?? null,
+      reference_id: (forkAnchor ?? latestAnchor)?.checkpoint_id ?? null,
       anchored_through_sequence: 0,
       unanchored_tail_events: lastSequence,
-      archive_version_id: latestAnchor?.archive_record?.versionId ?? null,
-      retain_until_date: latestAnchor?.archive_record?.retainUntilDate ?? null,
-      warning: latestAnchor?.failure_reason ?? "Chain corruption invalidates checkpoint anchoring.",
+      archive_version_id: (forkAnchor ?? latestAnchor)?.archive_record?.versionId ?? null,
+      retain_until_date: (forkAnchor ?? latestAnchor)?.archive_record?.retainUntilDate ?? null,
+      warning: (forkAnchor ?? latestAnchor)?.failure_reason ?? "Chain corruption invalidates checkpoint anchoring.",
     };
   } else if (latestFullyAnchored) {
     anchorStatus = "ANCHORED";
@@ -511,23 +513,25 @@ export function deriveConsoleEvidenceFiveTruths(input: FiveTruthsInput): FiveTru
   // -------------------------------------------------------------------------
   // Truth 5 — Witness freshness and consistency
   // -------------------------------------------------------------------------
-  const witnessReceipt = latestFullyAnchored?.witness_receipt ?? latestAnchor?.witness_receipt ?? null;
+  const witnessReceipt = forkAnchor
+    ? forkAnchor.witness_receipt
+    : (latestFullyAnchored?.witness_receipt ?? latestAnchor?.witness_receipt ?? null);
   const latestKnownTreeSize = input.latestKnownTreeSize ?? null;
   let witnessFreshness: ConsoleEvidenceFiveTruths["witness_freshness"];
 
-  if (latestAnchor?.state === "FORK_DETECTED") {
-    const isRollback = Boolean(latestAnchor.failure_reason?.toUpperCase().includes("ROLLBACK"));
+  if (forkAnchor !== null) {
+    const isRollback = Boolean(forkAnchor.failure_reason?.toUpperCase().includes("ROLLBACK"));
     witnessFreshness = {
       state: isRollback ? "ROLLBACK_DETECTED" : "FORK_DETECTED",
       label: isRollback ? "Witness detected log rollback" : "Witness detected equivocation / fork",
       proves: "Witness rejected a non-monotonic or conflicting tree head.",
       does_not_prove: "Log consistency is broken; treat affected history as security-incident evidence.",
-      updated_at: latestAnchor.updated_at,
-      reference_id: latestAnchor.checkpoint_id,
+      updated_at: forkAnchor.updated_at,
+      reference_id: forkAnchor.checkpoint_id,
       trust_domain: witnessReceipt?.trustDomain ?? null,
       witnessed_tree_size: witnessReceipt?.treeSize ?? null,
       latest_known_tree_size: latestKnownTreeSize,
-      warning: latestAnchor.failure_reason ?? "Witness rejected conflicting tree head.",
+      warning: forkAnchor.failure_reason ?? "Witness rejected conflicting tree head.",
     };
   } else if (witnessReceipt) {
     if (witnessReceipt.trustDomain === "local_test_double") {
