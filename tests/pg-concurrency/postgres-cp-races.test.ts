@@ -1843,4 +1843,158 @@ describe("PostgreSQL 16 FORCE RLS & Concurrency Race Qualification (UG1, UG2, UG
     }
   });
 
+  it("27. WP-R4 PostgreSQL 16 Account B checkpoint CAS, FOR UPDATE locking, FORK_DETECTED freeze & Witness monotonicity", async () => {
+    const cpSchemaSql = readFileSync(
+      resolve(ROOT, "db/checkpoint-service/postgres/001_checkpoint_log.sql"),
+      "utf8"
+    );
+    await adminPool.query(cpSchemaSql);
+
+    const {
+      CheckpointBatchConflictError,
+      CheckpointLogFrozenError,
+      CheckpointService,
+      DurableCheckpointWitness,
+      LocalEd25519CheckpointSigner,
+      LocalObjectLockCheckpointArchive,
+      PostgresCheckpointStateStore,
+      PostgresWitnessStateStore,
+      WitnessRejectionError,
+    } = await import("@handrail/checkpoint-service");
+    const { CHECKPOINT_LEAF_PROTOCOL_V1, SIGNED_TREE_HEAD_PROTOCOL_V1 } = await import("@handrail/contracts");
+    const { hashMerkleLeafBytes } = await import("@handrail/evidence");
+
+    const pgCheckpointStore = new PostgresCheckpointStateStore(adminPool);
+    const pgWitnessStore = new PostgresWitnessStateStore(adminPool);
+    await pgWitnessStore.ensureSchema();
+
+    const nowIso = "2026-12-28T22:00:00.000Z";
+    const signer = new LocalEd25519CheckpointSigner({ kid: "pg16-r4-k1", nowIso });
+    const archive = new LocalObjectLockCheckpointArchive({ now: () => new Date(nowIso) });
+    const witness = new DurableCheckpointWitness({
+      witnessId: "pg16-r4-witness",
+      trustDomain: "local_test_double",
+      isTestDouble: true,
+      stateStore: pgWitnessStore,
+      trustedLogKeys: () => signer.getPublicKeyHistory(),
+      now: () => new Date(nowIso),
+    });
+
+    const logId = `pg16-r4-log-${randomUUID().slice(0, 8)}`;
+    const svcPause = new CheckpointService({
+      logId,
+      nodeEnv: "test",
+      stateStore: pgCheckpointStore,
+      signer,
+      archive,
+      witness,
+      now: () => new Date(nowIso),
+      crashHooks: {
+        afterAppend: () => {
+          throw new Error("PG16 pause after APPENDED");
+        },
+      },
+    });
+    const sub1 = {
+      protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+      submissionId: randomUUID(),
+      leafHash: hashMerkleLeafBytes(Buffer.from("pg16-r4-leaf-1", "utf8")),
+      retentionDays: 90,
+      submittedAt: nowIso,
+    };
+    await expect(svcPause.processSubmissionBatch([sub1])).rejects.toThrow(/PG16 pause after APPENDED/);
+    const rec1 = (await svcPause.getReceipt(sub1.submissionId))!;
+    expect(rec1.state).toBe("APPENDED");
+
+    // Stale expectedState MUST reject under PG16 FOR UPDATE + CAS
+    await expect(
+      pgCheckpointStore.updateBatchProgress({
+        batchId: rec1.batchId,
+        expectedState: "SIGNED",
+        state: "ARCHIVE_FAILED",
+        failureReason: "stale-pg-worker",
+        nowIso,
+      })
+    ).rejects.toBeInstanceOf(CheckpointBatchConflictError);
+
+    // Concurrent advanceBatch racers converge cleanly to ANCHORED
+    const svcLive = new CheckpointService({
+      logId,
+      nodeEnv: "test",
+      stateStore: pgCheckpointStore,
+      signer,
+      archive,
+      witness,
+      now: () => new Date(nowIso),
+    });
+    const batch1 = (await pgCheckpointStore.getBatchById(rec1.batchId))!;
+    const [adv1, adv2] = await Promise.all([svcLive.advanceBatch(batch1), svcLive.advanceBatch(batch1)]);
+    expect(adv1.state).toBe("ANCHORED");
+    expect(adv2.state).toBe("ANCHORED");
+
+    // Terminal ANCHORED batch cannot be reverted
+    await expect(
+      pgCheckpointStore.updateBatchProgress({
+        batchId: rec1.batchId,
+        state: "WITNESS_PENDING",
+        failureReason: "must-fail",
+        nowIso,
+      })
+    ).rejects.toBeInstanceOf(CheckpointBatchConflictError);
+
+    // PostgresWitnessStateStore rejects conflicting root at treeSize 1 (fork)
+    const forkedSth = await signer.signTreeHead({
+      protocolVersion: SIGNED_TREE_HEAD_PROTOCOL_V1,
+      logId,
+      treeSize: 1,
+      rootHash: "0".repeat(64),
+      issuedAt: nowIso,
+    });
+    await expect(
+      witness.submitTreeHead({ signedTreeHead: forkedSth, consistencyProof: null })
+    ).rejects.toBeInstanceOf(WitnessRejectionError);
+
+    // Mark batch 2 as FORK_DETECTED via corrupted persisted STH -> log MUST freeze!
+    const svcPauseSign = new CheckpointService({
+      logId,
+      nodeEnv: "test",
+      stateStore: pgCheckpointStore,
+      signer,
+      archive,
+      witness,
+      now: () => new Date(nowIso),
+      crashHooks: {
+        afterSign: () => {
+          throw new Error("PG16 pause after SIGNED");
+        },
+      },
+    });
+    const sub2 = {
+      protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+      submissionId: randomUUID(),
+      leafHash: hashMerkleLeafBytes(Buffer.from("pg16-r4-leaf-2", "utf8")),
+      retentionDays: 90,
+      submittedAt: nowIso,
+    };
+    await expect(svcPauseSign.processSubmissionBatch([sub2])).rejects.toThrow(/PG16 pause after SIGNED/);
+    const rec2 = (await svcLive.getReceipt(sub2.submissionId))!;
+    await adminPool.query(
+      `UPDATE checkpoint_batches
+       SET sth_json = jsonb_set(sth_json, '{signature}', to_jsonb($1::text))
+       WHERE batch_id = $2`,
+      [Buffer.alloc(64, 0xbb).toString("base64"), rec2.batchId]
+    );
+    const resumedFork = await svcLive.resumeIncompleteBatches();
+    expect(resumedFork[0]?.state).toBe("FORK_DETECTED");
+
+    const sub3 = {
+      protocol: CHECKPOINT_LEAF_PROTOCOL_V1,
+      submissionId: randomUUID(),
+      leafHash: hashMerkleLeafBytes(Buffer.from("pg16-r4-leaf-3", "utf8")),
+      retentionDays: 90,
+      submittedAt: nowIso,
+    };
+    await expect(svcLive.processSubmissionBatch([sub3])).rejects.toBeInstanceOf(CheckpointLogFrozenError);
+  });
+
 });

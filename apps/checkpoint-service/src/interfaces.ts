@@ -181,6 +181,8 @@ export interface CheckpointStateStore {
   updateBatchProgress(params: {
     batchId: string;
     state: CheckpointLifecycleState;
+    /** Optional compare-and-swap precondition on prior persisted batch state (WP-R4). */
+    expectedState?: CheckpointLifecycleState | readonly CheckpointLifecycleState[];
     signedTreeHead?: SignedTreeHeadV1 | null;
     archiveRecord?: CheckpointArchiveRecordV1 | null;
     witnessReceipt?: WitnessReceiptV1 | null;

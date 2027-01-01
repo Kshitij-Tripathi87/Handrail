@@ -5977,6 +5977,8 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
             checkpointId: head.id,
             nonce: head.commitment_nonce,
           },
+          previousStatus: head.status,
+          attempts: head.attempts + 1,
         });
       }
 
@@ -5990,20 +5992,22 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     error: string;
     nextAttemptAt: string;
     nowIso: string;
+    freeze?: boolean;
   }): Promise<void> {
     if (!this.hasCheckpointOutboxSchema || params.outboxIds.length === 0) return;
     this.runInTx(() => {
+      const targetStatus = params.freeze ? "FAILED" : "PENDING";
       for (const id of params.outboxIds) {
         this.db
           .prepare(
             `UPDATE checkpoint_outbox
-             SET status = CASE WHEN status = 'ACKNOWLEDGED' THEN 'ACKNOWLEDGED' ELSE 'PENDING' END,
+             SET status = CASE WHEN status IN ('ACKNOWLEDGED', 'FAILED') THEN status ELSE ? END,
                  last_error = ?,
                  next_attempt_at = ?,
                  updated_at = ?
              WHERE tenant_id = ? AND id = ?`
           )
-          .run(params.error, params.nextAttemptAt, params.nowIso, params.tenantId, id);
+          .run(targetStatus, params.error, params.nextAttemptAt, params.nowIso, params.tenantId, id);
       }
     });
   }

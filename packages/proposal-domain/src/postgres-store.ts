@@ -5943,6 +5943,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
             checkpointId: head.id,
             nonce: head.commitment_nonce,
           },
+          previousStatus: head.status,
+          attempts: head.attempts + 1,
         });
       }
 
@@ -5956,17 +5958,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     error: string;
     nextAttemptAt: string;
     nowIso: string;
+    freeze?: boolean;
   }): Promise<void> {
     if (!(await this.hasCheckpointOutboxSchema()) || params.outboxIds.length === 0) return;
     await this.runInTenantTx(params.tenantId, async (client) => {
+      const targetStatus = params.freeze ? "FAILED" : "PENDING";
       await client.query(
         `UPDATE checkpoint_outbox
-         SET status = CASE WHEN status = 'ACKNOWLEDGED' THEN 'ACKNOWLEDGED' ELSE 'PENDING' END,
-             last_error = $1,
-             next_attempt_at = $2,
-             updated_at = $3
-         WHERE tenant_id = $4 AND id = ANY($5::uuid[])`,
-        [params.error, params.nextAttemptAt, params.nowIso, params.tenantId, params.outboxIds]
+         SET status = CASE WHEN status IN ('ACKNOWLEDGED', 'FAILED') THEN status ELSE $1 END,
+             last_error = $2,
+             next_attempt_at = $3,
+             updated_at = $4
+         WHERE tenant_id = $5 AND id = ANY($6::uuid[])`,
+        [targetStatus, params.error, params.nextAttemptAt, params.nowIso, params.tenantId, params.outboxIds]
       );
     });
   }
