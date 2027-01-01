@@ -125,6 +125,8 @@ export interface ControlPlaneAppOptions {
   service: ControlPlaneService;
   cookieSecret: string;
   csrfSecret: string;
+  /** Optional deterministic epoch-ms clock shared across session, rate-limit, quota, and OIDC checks. */
+  now?: () => number;
   edgeTokensByToken?: Record<string, { edgeId: string; tenantId: string; environmentId: string; shadowOnly?: boolean }>;
   oidc?: OidcConfig;
   telemetry?: HandrailTelemetry;
@@ -142,8 +144,8 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const telemetry = opts.telemetry ?? new HandrailTelemetry();
   const wakeupHub = opts.wakeupHub ?? new OutboxWakeupHub();
   const oidcClient = opts.oidc ? new OidcClient(opts.oidc) : null;
-  // OIDC and session timing share the configured clock; production defaults to wall time.
-  const clockNow = () => opts.oidc?.now?.() ?? Date.now();
+  // OIDC, session, quota, and rate-limit timing share the configured clock; production defaults to wall time.
+  const clockNow = () => opts.now?.() ?? opts.oidc?.now?.() ?? Date.now();
   const nowDate = () => new Date(clockNow());
   const usageLedger = opts.usageLedger ?? new UsageLedger(nowDate);
   const quotaManager = opts.quotaManager ?? new QuotaReservationManager(nowDate);
@@ -216,12 +218,19 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   async function revokeAllUserSessions(tenantId: string, userId: string, reason: string): Promise<void> {
     if (!opts.store.revokeUserSessions) return;
     const nowMs = clockNow();
+    const existingWatermarkMs = opts.store.getUserSessionsRevokedBefore
+      ? await opts.store.getUserSessionsRevokedBefore(tenantId, userId, new Date(nowMs).toISOString())
+      : null;
+    // Monotonic watermark: if a same-millisecond re-login bumped issuedAtMs past an earlier
+    // watermark, advance the new watermark so every prior session is strictly invalidated.
+    const effectiveRevokedAtMs =
+      existingWatermarkMs !== null ? Math.max(nowMs, existingWatermarkMs + 1) : nowMs;
     await opts.store.revokeUserSessions({
       tenantId,
       userId,
       reason,
-      revokedAtIso: new Date(nowMs).toISOString(),
-      expiresAtIso: new Date(nowMs + 30 * 60 * 1000).toISOString(),
+      revokedAtIso: new Date(effectiveRevokedAtMs).toISOString(),
+      expiresAtIso: new Date(effectiveRevokedAtMs + 30 * 60 * 1000).toISOString(),
     });
   }
 

@@ -479,6 +479,7 @@ export async function createFullPilotHarness(
       service,
       cookieSecret: "test-cookie-secret-do-not-use-in-prod",
       csrfSecret: "test-csrf-secret-do-not-use-in-prod",
+      now: () => clock.nowMs(),
       edgeTokensByToken: {
         [edgeToken]: { edgeId, tenantId: tenantAId, environmentId: stagingEnvId },
       },

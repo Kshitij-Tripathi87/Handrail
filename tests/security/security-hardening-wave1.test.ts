@@ -46,7 +46,7 @@ async function seedTenantUser(
   const userId = randomUUID();
   const password = params.password ?? "HardenedPass!2027#";
   const hash = await bcrypt.hash(password, 10);
-  const nowIso = new Date().toISOString();
+  const nowIso = h.clock.nowIso();
   h.cpDb
     .prepare(
       `INSERT INTO users (id, tenant_id, external_subject, role, status, mfa_verified, password_hash, created_at)
@@ -473,6 +473,7 @@ describe("Security Hardening Wave 1 (S1-S6): AuthZ, RBAC, SoD, Revocation & Dura
       service: h.service,
       cookieSecret: "test-cookie-secret-do-not-use-in-prod",
       csrfSecret: "test-csrf-secret-do-not-use-in-prod",
+      now: () => h!.clock.nowMs(),
     });
     try {
       const replayedOldCookie = await replica2.inject({
@@ -518,6 +519,7 @@ describe("Security Hardening Wave 1 (S1-S6): AuthZ, RBAC, SoD, Revocation & Dura
       service: h.service,
       cookieSecret: "test-cookie-secret-do-not-use-in-prod",
       csrfSecret: "test-csrf-secret-do-not-use-in-prod",
+      now: () => h!.clock.nowMs(),
     });
 
     try {
