@@ -599,9 +599,7 @@ export function OverviewPage({
                 {scopedEnvs.map((env) => {
                   const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
                   const allEnvCreds = edgeCreds.filter((cred) => cred.environment_id === env.id);
-                  const envCreds = allEnvCreds.filter(
-                    (cred) => !cred.revoked_at && (!cred.expires_at || Date.parse(cred.expires_at) > Date.now())
-                  );
+                  const envCreds = allEnvCreds.filter((cred) => !cred.revoked_at);
                   const healthyCount = envEdges.filter((gw) => {
                     const cred = edgeCreds.find((c) => c.edge_id === gw.id);
                     return assessEdgeConnection({

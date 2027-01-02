@@ -38,7 +38,10 @@ function buildSafeOidcStartHref(pathname: string, search: string, orgSlug?: stri
   if (orgSlug && orgSlug.trim().length > 0) {
     params.set("org", orgSlug.trim().toLowerCase());
   }
-  const candidate = `${pathname}${search}`;
+  const cleanSearchParams = new URLSearchParams(search);
+  cleanSearchParams.delete("auth_error");
+  const cleanSearch = cleanSearchParams.toString();
+  const candidate = `${pathname}${cleanSearch ? `?${cleanSearch}` : ""}`;
   if (
     candidate.length > 1 &&
     candidate.length <= 256 &&
@@ -54,7 +57,10 @@ function buildSafeOidcStartHref(pathname: string, search: string, orgSlug?: stri
 }
 
 function resolvePostAuthDestination(pathname: string, search: string): string {
-  const candidate = `${pathname}${search}`;
+  const cleanSearchParams = new URLSearchParams(search);
+  cleanSearchParams.delete("auth_error");
+  const cleanSearch = cleanSearchParams.toString();
+  const candidate = `${pathname}${cleanSearch ? `?${cleanSearch}` : ""}`;
   if (
     candidate.length > 1 &&
     candidate.length <= 256 &&
@@ -71,16 +77,24 @@ function resolvePostAuthDestination(pathname: string, search: string): string {
   return "/";
 }
 
+const SSO_ERROR_MESSAGES: Record<string, string> = {
+  sso_cancelled: "SSO sign-in was cancelled or rejected by your identity provider.",
+  sso_expired: "SSO sign-in session expired. Please try again.",
+  sso_not_configured: "Organization SSO is not configured or is disabled.",
+  sso_no_access: "Your SSO account has no active membership in this organization.",
+  sso_failed: "SSO verification failed. Check your identity provider configuration and retry.",
+};
+
 function formatAuthError(err: unknown, fallback: string): { message: string; code?: string } {
   if (err instanceof ConsoleApiError) {
     if (err.code === "UNAUTHENTICATED") {
-      return { message: "Incorrect email or password. Check your credentials and try again.", code: err.code };
+      return { message: "Incorrect email or password.", code: err.code };
     }
     if (err.code === "STATE_CONFLICT") {
       return { message: "An account with this email already exists.", code: err.code };
     }
     if (err.code === "RATE_LIMITED") {
-      return { message: "Too many attempts. Wait a minute before trying again.", code: err.code };
+      return { message: "Too many attempts. Wait a minute and retry.", code: err.code };
     }
     return { message: err.message, code: err.code };
   }
@@ -107,10 +121,10 @@ function evaluatePassword(email: string, password: string): PasswordChecks {
 }
 
 const PROTOCOL_STAGES = [
-  { step: "01", label: "Propose", detail: "Agents submit typed intents via MCP or SDK" },
-  { step: "02", label: "Policy", detail: "Deny-by-default Ed25519 rules evaluate scope" },
-  { step: "03", label: "Approve", detail: "Reviewers sign exact redacted diffs with MFA" },
-  { step: "04", label: "Verify", detail: "Outbound Edge executes and proves target readback" },
+  { step: "01", label: "Propose" },
+  { step: "02", label: "Policy" },
+  { step: "03", label: "Approve" },
+  { step: "04", label: "Verify" },
 ] as const;
 
 type AuthMode = "signin" | "register" | "sso";
@@ -130,12 +144,8 @@ export function SignInPage({
 
   const [authConfig, setAuthConfig] = useState<AuthConfigInfo | null>(null);
   const [authConfigError, setAuthConfigError] = useState<string | null>(null);
-  const [healthOk, setHealthOk] = useState<boolean | null>(null);
 
   const [mode, setMode] = useState<AuthMode>("signin");
-  const [tenantId, setTenantId] = useState("");
-  const [showTenantField, setShowTenantField] = useState(false);
-
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showSignInPass, setShowSignInPass] = useState(false);
@@ -157,6 +167,17 @@ export function SignInPage({
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
 
   useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const ssoErr = params.get("auth_error");
+    if (ssoErr && SSO_ERROR_MESSAGES[ssoErr]) {
+      setError({ message: SSO_ERROR_MESSAGES[ssoErr] });
+      params.delete("auth_error");
+      const nextSearch = params.toString();
+      window.history.replaceState(null, "", `${location.pathname}${nextSearch ? `?${nextSearch}` : ""}`);
+    }
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
     let active = true;
     void consoleApi
       .authConfig()
@@ -169,27 +190,13 @@ export function SignInPage({
       .catch(() => {
         if (active) {
           setAuthConfig(null);
-          setAuthConfigError("Could not reach the authentication service. Refresh to retry.");
+          setAuthConfigError("Authentication service unavailable.");
         }
-      });
-    void consoleApi
-      .health()
-      .then((h) => {
-        if (active) setHealthOk(h.status === "ok");
-      })
-      .catch(() => {
-        if (active) setHealthOk(false);
       });
     return () => {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!tenantId && demoStatus?.personas[0]?.tenant_id) {
-      setTenantId(demoStatus.personas[0].tenant_id);
-    }
-  }, [demoStatus, tenantId]);
 
   const passwordChecks = useMemo(
     () => evaluatePassword(registerEmail, registerPassword),
@@ -234,7 +241,7 @@ export function SignInPage({
       const session = await consoleApi.login(orgTenantId, email, secret);
       await completeAuth(session);
     } catch (err: unknown) {
-      setError(formatAuthError(err, "Sign-in failed. Check the service connection and try again."));
+      setError(formatAuthError(err, "Sign-in failed."));
     } finally {
       setBusyPersona(null);
     }
@@ -259,14 +266,10 @@ export function SignInPage({
     setSubmitting(true);
     setError(null);
     try {
-      const session = await consoleApi.login(
-        showTenantField && tenantId.trim().length > 0 ? tenantId.trim() : undefined,
-        username.trim(),
-        password
-      );
+      const session = await consoleApi.login(undefined, username.trim(), password);
       await completeAuth(session);
     } catch (err: unknown) {
-      setError(formatAuthError(err, "Sign-in failed. Check your credentials and try again."));
+      setError(formatAuthError(err, "Sign-in failed."));
     } finally {
       setSubmitting(false);
     }
@@ -275,7 +278,7 @@ export function SignInPage({
   const submitLocalRegister = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!allPasswordChecksPass) {
-      setError({ message: "Password does not meet all security requirements below." });
+      setError({ message: "Password does not meet the requirements below." });
       return;
     }
     if (registerPassword !== registerConfirm) {
@@ -288,7 +291,7 @@ export function SignInPage({
       const res = await consoleApi.registerLocal(registerEmail.trim(), registerPassword);
       await completeAuth(res);
     } catch (err: unknown) {
-      setError(formatAuthError(err, "Could not create account. Check the password requirements and try again."));
+      setError(formatAuthError(err, "Could not create account."));
     } finally {
       setSubmitting(false);
     }
@@ -312,7 +315,7 @@ export function SignInPage({
         setSsoDiscoverNote("No organization SSO provider is configured for that domain.");
       }
     } catch (err: unknown) {
-      setError(formatAuthError(err, "Could not look up organization SSO provider."));
+      setError(formatAuthError(err, "Could not look up organization SSO."));
     } finally {
       setSsoDiscoverBusy(false);
     }
@@ -325,72 +328,43 @@ export function SignInPage({
 
   const headingText =
     mode === "register" && canUseLocalRegister
-      ? "Create your account"
+      ? "Create account"
       : mode === "sso" && canUseLocalLogin
-      ? "Sign in with SSO"
+      ? "Company SSO"
       : "Sign in to Handrail";
-
-  const subheadingText =
-    mode === "register" && canUseLocalRegister
-      ? "Set up your operator account to create or join an organization"
-      : mode === "sso" && canUseLocalLogin
-      ? "Authenticate through your organization OIDC identity provider"
-      : "Govern, approve, and independently verify AI agent actions";
 
   return (
     <div className="min-h-screen bg-canvas text-ink grid grid-cols-1 lg:grid-cols-12">
-      {/* Left Architectural Rail (Desktop) */}
+      {/* Left Quiet Architectural Panel */}
       <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between border-r border-hairline bg-sidebar p-10">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-ink text-canvas">
-              <HandrailMark className="h-4 w-4" />
-            </span>
-            <span className="text-[15px] font-semibold tracking-[-0.02em] text-ink">Handrail</span>
-          </div>
-          {healthOk !== null && (
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-ink-muted">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${healthOk ? "bg-status-ok" : "bg-status-danger"}`}
-                aria-hidden="true"
-              />
-              {healthOk ? "Control plane ok" : "Offline"}
-            </span>
-          )}
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-ink text-canvas">
+            <HandrailMark className="h-4 w-4" />
+          </span>
+          <span className="text-[15px] font-semibold tracking-[-0.02em] text-ink">Handrail</span>
         </div>
 
-        <div className="space-y-8 max-w-[380px]">
-          <div className="space-y-2.5">
-            <h2 className="text-[24px] font-medium tracking-[-0.025em] leading-[1.2] text-ink">
-              Execution control for autonomous agents
-            </h2>
-            <p className="text-[13.5px] leading-relaxed text-ink-secondary">
-              Every state-changing operation passes through deterministic policy evaluation, MFA-bound human approval, and outbound Edge readback.
-            </p>
-          </div>
+        <div className="space-y-6 max-w-[320px]">
+          <h2 className="text-[22px] font-medium tracking-[-0.025em] leading-[1.25] text-ink">
+            Execution control for AI agents
+          </h2>
 
           <ol className="divide-y divide-hairline rounded-xl border border-hairline bg-surface">
             {PROTOCOL_STAGES.map((item) => (
-              <li key={item.step} className="flex items-start gap-3.5 px-4 py-3.5">
-                <span className="font-mono text-[11px] font-medium text-ink-muted tabular-nums pt-0.5 shrink-0">
+              <li key={item.step} className="flex items-center gap-3.5 px-4 py-3">
+                <span className="font-mono text-[11px] font-medium text-ink-muted tabular-nums">
                   {item.step}
                 </span>
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-ink leading-snug">{item.label}</div>
-                  <div className="text-[12px] text-ink-muted leading-snug mt-0.5">{item.detail}</div>
-                </div>
+                <span className="text-[13px] font-medium text-ink">{item.label}</span>
               </li>
             ))}
           </ol>
         </div>
 
-        <div className="flex items-center justify-between text-[11.5px] font-mono text-ink-muted">
-          <span>OIDC PKCE S256 · Ed25519</span>
-          <span>Outbound-only Edge</span>
-        </div>
+        <div />
       </aside>
 
-      {/* Right Focused Auth Surface */}
+      {/* Right Auth Workspace */}
       <div className="lg:col-span-7 flex flex-col min-h-screen">
         <header className="h-[56px] px-6 sm:px-8 flex items-center justify-between lg:justify-end">
           <div className="flex lg:hidden items-center gap-2.5">
@@ -415,16 +389,13 @@ export function SignInPage({
         </header>
 
         <main className="flex-1 flex items-center justify-center px-6 py-8 sm:px-10">
-          <div className="w-full max-w-[400px] min-h-[460px] space-y-6">
-            <div className="space-y-1.5">
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-ink">{headingText}</h1>
-              <p className="text-[13px] text-ink-secondary">{subheadingText}</p>
-            </div>
+          <div className="w-full max-w-[380px] min-h-[420px] space-y-5">
+            <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-ink">{headingText}</h1>
 
             {error && (
               <div
                 role="alert"
-                className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-3 text-[12.5px] text-status-danger space-y-2"
+                className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-2.5 text-[12.5px] text-status-danger space-y-1.5"
               >
                 <div>{error.message}</div>
                 {error.code === "STATE_CONFLICT" && mode === "register" && (
@@ -437,7 +408,7 @@ export function SignInPage({
                     }}
                     className="inline-flex items-center gap-1 font-medium underline hover:opacity-90"
                   >
-                    Sign in with {registerEmail.trim() || "this email"}
+                    Sign in instead
                     <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />
                   </button>
                 )}
@@ -455,7 +426,7 @@ export function SignInPage({
 
             {!authConfig && !authConfigError && (
               <div className="rounded-lg border border-hairline bg-surface px-3.5 py-3 text-[12.5px] text-ink-muted">
-                Checking authentication methods…
+                Loading…
               </div>
             )}
 
@@ -471,7 +442,7 @@ export function SignInPage({
               </a>
             )}
 
-            {/* Mode switcher when local email/password auth is enabled */}
+            {/* Mode Switcher */}
             {canUseLocalLogin && (
               <div
                 role="tablist"
@@ -534,12 +505,12 @@ export function SignInPage({
               </div>
             )}
 
-            {/* Sign-In Form (Local Email/Password) */}
+            {/* Sign-In Form */}
             {canUseLocalLogin && mode === "signin" && (
               <form onSubmit={(event) => void submitManualLogin(event)} className="space-y-4">
                 <div>
                   <label htmlFor="signin-email" className="block text-[12.5px] font-medium text-ink-secondary mb-1.5">
-                    Work email
+                    Email
                   </label>
                   <input
                     id="signin-email"
@@ -559,14 +530,12 @@ export function SignInPage({
 
                 {inlineSsoSlug && (
                   <div className="rounded-lg border border-accent-border bg-accent-soft p-3 flex items-center justify-between gap-3">
-                    <div className="text-[12px] text-ink">
-                      <span className="font-medium">SSO enabled</span> for <code className="font-mono">{inlineSsoSlug}</code>
-                    </div>
+                    <span className="text-[12px] font-medium text-ink truncate">{inlineSsoSlug} SSO</span>
                     <a
                       href={buildSafeOidcStartHref(location.pathname, location.search, inlineSsoSlug)}
                       className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-2.5 text-[12px] font-medium text-white hover:bg-accent-hover transition-colors shrink-0"
                     >
-                      <span>Continue with SSO</span>
+                      <span>Continue</span>
                       <ArrowRight className="h-3 w-3" strokeWidth={1.75} />
                     </a>
                   </div>
@@ -584,7 +553,7 @@ export function SignInPage({
                       onChange={(event) => setPassword(event.target.value)}
                       autoComplete="current-password"
                       required
-                      placeholder="Enter your password"
+                      placeholder="Password"
                       className="h-10 w-full rounded-lg border border-border-strong bg-surface pl-3 pr-10 text-[13.5px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                     />
                     <button
@@ -597,21 +566,6 @@ export function SignInPage({
                     </button>
                   </div>
                 </div>
-
-                {showTenantField && (
-                  <div>
-                    <label htmlFor="signin-tenant" className="block text-[12px] font-medium text-ink-secondary mb-1.5">
-                      Workspace tenant ID (optional)
-                    </label>
-                    <input
-                      id="signin-tenant"
-                      value={tenantId}
-                      onChange={(event) => setTenantId(event.target.value)}
-                      placeholder="UUID for tenant-scoped account"
-                      className="h-9 w-full rounded-lg border border-hairline bg-surface-subtle px-3 font-mono text-[12.5px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-                    />
-                  </div>
-                )}
 
                 <button
                   type="submit"
@@ -642,18 +596,8 @@ export function SignInPage({
                   className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-border-strong bg-surface px-4 text-[13px] font-medium text-ink hover:bg-surface-hover transition-colors"
                 >
                   <Building2 className="h-4 w-4 text-ink-muted" strokeWidth={1.5} aria-hidden="true" />
-                  <span>Continue with Company SSO (OIDC)</span>
+                  <span>Continue with SSO</span>
                 </button>
-
-                <div className="text-center">
-                  <button
-                    type="button"
-                    onClick={() => setShowTenantField((v) => !v)}
-                    className="text-[12px] text-ink-muted hover:text-ink-secondary transition-colors"
-                  >
-                    {showTenantField ? "Hide workspace ID field" : "Sign in with a specific tenant ID"}
-                  </button>
-                </div>
               </form>
             )}
 
@@ -690,7 +634,7 @@ export function SignInPage({
                       minLength={12}
                       maxLength={128}
                       required
-                      placeholder="Create a strong password"
+                      placeholder="12+ characters"
                       className="h-10 w-full rounded-lg border border-border-strong bg-surface pl-3 pr-10 text-[13.5px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                     />
                     <button
@@ -703,17 +647,16 @@ export function SignInPage({
                     </button>
                   </div>
 
-                  {/* Live password requirements checklist */}
                   <ul
                     aria-label="Password requirements"
-                    className="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11.5px]"
+                    className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11.5px]"
                   >
                     {[
-                      { ok: passwordChecks.length, label: "12+ characters" },
-                      { ok: passwordChecks.caseMix, label: "Upper & lowercase" },
-                      { ok: passwordChecks.digit, label: "One number" },
-                      { ok: passwordChecks.symbol, label: "One symbol" },
-                      { ok: passwordChecks.noEmailLocal, label: "No email username" },
+                      { ok: passwordChecks.length, label: "12+ chars" },
+                      { ok: passwordChecks.caseMix, label: "Upper & lower" },
+                      { ok: passwordChecks.digit, label: "Number" },
+                      { ok: passwordChecks.symbol, label: "Symbol" },
+                      { ok: passwordChecks.noEmailLocal, label: "No email name" },
                     ].map((req) => (
                       <li
                         key={req.label}
@@ -750,7 +693,7 @@ export function SignInPage({
                       minLength={12}
                       maxLength={128}
                       required
-                      placeholder="Re-enter password"
+                      placeholder="Confirm password"
                       className={`h-10 w-full rounded-lg border bg-surface pl-3 pr-10 text-[13.5px] text-ink placeholder:text-ink-muted focus:outline-none ${
                         !passwordsMatch ? "border-status-danger" : "border-border-strong focus:border-accent"
                       }`}
@@ -774,126 +717,96 @@ export function SignInPage({
                   disabled={submitting || busyPersona !== null}
                   className="h-10 w-full rounded-lg bg-accent px-4 text-[13.5px] font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                 >
-                  {submitting ? "Creating account…" : "Create account"}
+                  {submitting ? "Creating…" : "Create account"}
                 </button>
               </form>
             )}
 
-            {/* Organization SSO Discovery (Always accessible via Company SSO tab, or directly in production OIDC mode) */}
+            {/* Organization SSO Discovery */}
             {authConfig && (!canUseLocalLogin || mode === "sso") && (
-              <div className="space-y-4">
-                {!authConfig.oidc_enabled && !canUseLocalLogin && (
-                  <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12.5px] text-ink-secondary">
-                    Sign in using your organization SSO provider below.
+              <form onSubmit={(event) => void submitSsoDiscover(event)} className="space-y-3">
+                <div>
+                  <label htmlFor="sso-lookup" className="block text-[12.5px] font-medium text-ink-secondary mb-1.5">
+                    Work email or org slug
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="sso-lookup"
+                      type="text"
+                      value={ssoIdentifier}
+                      onChange={(event) => {
+                        setSsoIdentifier(event.target.value);
+                        setDiscoveredOrgSlug(null);
+                        setSsoDiscoverNote(null);
+                      }}
+                      placeholder="you@company.com or acme-corp"
+                      aria-label="Work email for organization SSO"
+                      required
+                      className="h-10 flex-1 min-w-0 rounded-lg border border-border-strong bg-surface px-3 text-[13.5px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={ssoDiscoverBusy}
+                      className="h-10 shrink-0 rounded-lg border border-border-strong bg-surface px-4 text-[13px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50 transition-colors"
+                    >
+                      {ssoDiscoverBusy ? "…" : "Find SSO"}
+                    </button>
                   </div>
+                </div>
+
+                {discoveredOrgSlug && (
+                  <a
+                    href={buildSafeOidcStartHref(location.pathname, location.search, discoveredOrgSlug)}
+                    className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[13.5px] font-medium text-white transition-colors hover:bg-accent-hover"
+                  >
+                    <LockKeyhole className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                    <span>Continue with {discoveredOrgSlug} SSO</span>
+                    <ArrowRight className="ml-auto h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                  </a>
                 )}
 
-                <form onSubmit={(event) => void submitSsoDiscover(event)} className="space-y-3">
-                  <div>
-                    <label htmlFor="sso-lookup" className="block text-[12.5px] font-medium text-ink-secondary mb-1.5">
-                      Work email or organization slug
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        id="sso-lookup"
-                        type="text"
-                        value={ssoIdentifier}
-                        onChange={(event) => {
-                          setSsoIdentifier(event.target.value);
-                          setDiscoveredOrgSlug(null);
-                          setSsoDiscoverNote(null);
-                        }}
-                        placeholder="you@company.com or acme-corp"
-                        aria-label="Work email for organization SSO"
-                        required
-                        className="h-10 flex-1 min-w-0 rounded-lg border border-border-strong bg-surface px-3 text-[13.5px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        disabled={ssoDiscoverBusy}
-                        className="h-10 shrink-0 rounded-lg border border-border-strong bg-surface px-4 text-[13px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50 transition-colors"
-                      >
-                        {ssoDiscoverBusy ? "Checking…" : "Find SSO"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {discoveredOrgSlug && (
-                    <a
-                      href={buildSafeOidcStartHref(location.pathname, location.search, discoveredOrgSlug)}
-                      className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[13.5px] font-medium text-white transition-colors hover:bg-accent-hover"
-                    >
-                      <LockKeyhole className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-                      <span>Continue with {discoveredOrgSlug} SSO</span>
-                      <ArrowRight className="ml-auto h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-                    </a>
-                  )}
-
-                  {ssoDiscoverNote && (
-                    <div
-                      role="status"
-                      className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2.5 text-[12px] text-ink-secondary space-y-1"
-                    >
-                      <div>{ssoDiscoverNote}</div>
-                      {canUseLocalLogin && (
-                        <div className="text-ink-muted">
-                          Connect Okta, Google Workspace, Microsoft Entra ID, or Auth0 in Account &amp; SSO settings after creating your organization.
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </form>
-
-                <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-3 space-y-1.5 text-[12px] text-ink-muted">
-                  <div className="font-medium text-ink-secondary">Supported OIDC identity providers</div>
-                  <div>Google Workspace · Okta · Microsoft Entra ID · Auth0 · Custom OIDC (PKCE S256)</div>
-                </div>
-              </div>
+                {ssoDiscoverNote && (
+                  <p role="status" className="text-[12px] text-ink-secondary">
+                    {ssoDiscoverNote}
+                  </p>
+                )}
+              </form>
             )}
 
             {/* Synthetic Demo Personas — ONLY when explicitly booted via demo:live */}
             {personas.length > 0 && (
-              <div className="border-t border-hairline pt-5 space-y-2.5">
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="font-medium text-ink">Demo identities</span>
-                  <span className="text-ink-muted">Synthetic only</span>
-                </div>
-                <div className="space-y-1.5">
-                  {personas.map((persona) => {
-                    const busy = busyPersona === persona.username;
-                    const anyBusy = busyPersona !== null || submitting;
-                    return (
-                      <button
-                        key={`${persona.tenant_id}:${persona.username}`}
-                        type="button"
-                        disabled={anyBusy}
-                        onClick={() => void loginAs(persona.username, persona.tenant_id, persona.username, persona.password)}
-                        className="group flex w-full items-center justify-between gap-3 rounded-lg border border-hairline bg-surface-subtle px-3 py-2.5 text-left transition-colors hover:border-border-strong hover:bg-surface-hover disabled:opacity-60"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[13px] font-medium text-ink truncate">{persona.label}</span>
-                            <span className="rounded bg-surface px-1.5 py-0.5 text-[10.5px] font-mono text-ink-muted border border-hairline">
-                              {persona.role}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11.5px] text-ink-muted truncate">{persona.description}</div>
-                        </div>
-                        {busy ? (
-                          <span className="text-[11.5px] text-accent-ink shrink-0">Signing in…</span>
-                        ) : (
-                          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted group-hover:text-ink transition-colors" strokeWidth={1.5} />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="border-t border-hairline pt-4 space-y-2">
+                {personas.map((persona) => {
+                  const busy = busyPersona === persona.username;
+                  const anyBusy = busyPersona !== null || submitting;
+                  return (
+                    <button
+                      key={`${persona.tenant_id}:${persona.username}`}
+                      type="button"
+                      disabled={anyBusy}
+                      onClick={() => void loginAs(persona.username, persona.tenant_id, persona.username, persona.password)}
+                      className="group flex w-full items-center justify-between gap-3 rounded-lg border border-hairline bg-surface-subtle px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-surface-hover disabled:opacity-60"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-ink truncate">{persona.label}</span>
+                        <span className="rounded bg-surface px-1.5 py-0.5 text-[10.5px] font-mono text-ink-muted border border-hairline">
+                          {persona.role}
+                        </span>
+                      </div>
+                      {busy ? (
+                        <span className="text-[11.5px] text-accent-ink shrink-0">…</span>
+                      ) : (
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted group-hover:text-ink transition-colors" strokeWidth={1.5} />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
             {authConfig?.production_mode && (
               <p className="text-[11.5px] text-ink-muted">
-                Federated OIDC identity provider required in production · Gate G7 is disabled
+                OIDC required · Gate G7 is disabled
               </p>
             )}
           </div>

@@ -21,6 +21,7 @@ import {
   PostgresControlPlaneStore,
   SqliteControlPlaneStore,
 } from "@handrail/proposal-domain";
+import { createSqliteBackup, type ControlPlaneSqliteDb } from "./db-backup.js";
 import {
   applySqliteControlPlaneMigrations,
   buildControlPlaneApp,
@@ -134,8 +135,11 @@ async function main() {
   const wakeupHub = new OutboxWakeupHub();
 
   let pool: Pool | null = null;
+  let sqliteDb: ControlPlaneSqliteDb | null = null;
   let listener: { close: () => Promise<void> } | null = null;
   let storageLabel = "";
+  const backupDir = resolve(process.env.HANDRAIL_BACKUP_DIR ?? join(DATA_DIR, "backups"));
+  const backupIntervalMs = Number.parseInt(process.env.HANDRAIL_BACKUP_INTERVAL_MS ?? "900000", 10) || 900_000;
 
   const store = databaseUrl
     ? (() => {
@@ -145,8 +149,17 @@ async function main() {
       })()
     : (() => {
         const sqlitePath = join(DATA_DIR, "control-plane.sqlite");
+        const existedBeforeBoot = existsSync(sqlitePath);
         const db = openControlPlaneSqlite(sqlitePath);
+        sqliteDb = db;
         applySqliteControlPlaneMigrations(db, resolve(ROOT, "db/sqlite"));
+        if (existedBeforeBoot) {
+          try {
+            createSqliteBackup(db, { backupDir, label: "startup" });
+          } catch (err) {
+            console.error("[backup] startup snapshot warning:", err instanceof Error ? err.message : String(err));
+          }
+        }
         storageLabel = sqlitePath;
         return new SqliteControlPlaneStore(db);
       })();
@@ -197,6 +210,19 @@ async function main() {
   }, 2000);
   drainTimer.unref?.();
 
+  const backupTimer =
+    sqliteDb && backupIntervalMs >= 10_000
+      ? setInterval(() => {
+          if (!sqliteDb) return;
+          try {
+            createSqliteBackup(sqliteDb, { backupDir, label: "scheduled" });
+          } catch (err) {
+            console.error("[backup] scheduled snapshot warning:", err instanceof Error ? err.message : String(err));
+          }
+        }, backupIntervalMs)
+      : null;
+  backupTimer?.unref?.();
+
   const API_PREFIXES = ["/health", "/metrics", "/auth/", "/v1/", "/edge/", "/admin/"];
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -208,7 +234,7 @@ async function main() {
           port: apiPort,
           path: req.url,
           method: req.method,
-          headers: { ...req.headers, host: `127.0.0.1:${PORT}` },
+          headers: { ...req.headers, host: req.headers.host ?? `127.0.0.1:${PORT}` },
         },
         (proxyRes) => {
           res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
@@ -236,20 +262,31 @@ async function main() {
 
   console.log("");
   console.log("=================================================================");
-  console.log(" Handrail Control Plane — Clean Zero-State App Ready");
+  console.log(" Handrail Control Plane — Persistent App Ready");
   console.log("=================================================================");
   console.log(` Console URL : ${publicUrl}`);
   console.log(` Storage     : ${storageLabel}`);
-  console.log(" Seeded data : NONE (starts at 0 — create your own account & org)");
+  if (sqliteDb) {
+    console.log(` Backups     : ${backupDir} (auto startup/15m/shutdown)`);
+  }
   console.log(" MCP Server  : node packages/mcp-server/dist/cli.js");
   console.log(" Edge Runtime: node apps/edge-gateway/dist/index.js");
   console.log("=================================================================");
 
   const shutdown = async () => {
     clearInterval(drainTimer);
+    if (backupTimer) clearInterval(backupTimer);
     await new Promise<void>((r) => server.close(() => r()));
     await app.close();
     await listener?.close();
+    if (sqliteDb) {
+      try {
+        createSqliteBackup(sqliteDb, { backupDir, label: "shutdown" });
+      } catch {
+        // Best-effort shutdown snapshot
+      }
+      sqliteDb.close();
+    }
     if (pool) await pool.end();
     process.exit(0);
   };

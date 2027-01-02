@@ -166,21 +166,16 @@ export function OnboardingGate({
 
       <main className="flex-1 flex items-center justify-center px-6 py-10">
         <div className="w-full max-w-[780px] space-y-6">
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-ink">
               Welcome to Handrail
             </h1>
-            <p className="text-[13px] text-ink-secondary">
-              Select an existing workspace, create a new organization, or accept a team invitation
-            </p>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-[12px] text-ink-muted">
-              <span>
-                Signed in as <code className="font-mono text-ink-secondary">{identity.subject}</code>
-              </span>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-muted">
+              <code className="font-mono text-ink-secondary">{identity.subject}</code>
               {identity.synthetic_demo_mfa ? (
                 <span>Synthetic demo MFA (non-production)</span>
               ) : identity.auth_method === "oidc" ? (
-                <span>{identity.mfa_verified ? "OIDC SSO · MFA verified" : "OIDC SSO"}</span>
+                <span>{identity.mfa_verified ? "SSO · MFA verified" : "SSO"}</span>
               ) : null}
             </div>
           </div>
@@ -245,15 +240,10 @@ export function OnboardingGate({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
             <form onSubmit={(e) => void handleProvision(e)} className="console-card p-6 space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
-                  <PlusCircle className="w-4 h-4 text-accent-ink" strokeWidth={1.5} aria-hidden="true" />
-                  Create a new organization
-                </h2>
-                <p className="text-[12px] text-ink-muted">
-                  Initializes a clean tenant with <code className="font-mono text-ink-secondary">pilot-shadow</code> and assigns you as owner
-                </p>
-              </div>
+              <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+                <PlusCircle className="w-4 h-4 text-accent-ink" strokeWidth={1.5} aria-hidden="true" />
+                Create a new organization
+              </h2>
 
               <div className="space-y-3">
                 <div>
@@ -310,15 +300,10 @@ export function OnboardingGate({
             </form>
 
             <form onSubmit={(e) => void handleAccept(e)} className="console-card p-6 space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
-                  <MailPlus className="w-4 h-4 text-ink-muted" strokeWidth={1.5} aria-hidden="true" />
-                  Accept an invitation
-                </h2>
-                <p className="text-[12px] text-ink-muted">
-                  Paste a single-use <code className="font-mono text-ink-secondary">hr_inv_...</code> invite token sent to your work email
-                </p>
-              </div>
+              <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+                <MailPlus className="w-4 h-4 text-ink-muted" strokeWidth={1.5} aria-hidden="true" />
+                Accept an invitation
+              </h2>
 
               <div>
                 <label htmlFor="onboard-invite-token" className="block text-[12.5px] font-medium text-ink-secondary mb-1.5">

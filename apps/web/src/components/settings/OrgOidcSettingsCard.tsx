@@ -233,16 +233,11 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
 
   return (
     <section aria-label="Organization SSO (OIDC)" className="console-card p-5 space-y-4 text-[13px]">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
-            <LockKeyhole className="w-4 h-4 text-accent-ink" strokeWidth={1.6} aria-hidden="true" />
-            Organization SSO (OIDC)
-          </h2>
-          <p className="text-[12px] text-ink-muted mt-0.5">
-            Dedicated 1:1 IdP binding with PKCE S256, AES-256-GCM secret encryption, and instant session revocation
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-[14px] font-semibold text-ink flex items-center gap-2">
+          <LockKeyhole className="w-4 h-4 text-accent-ink" strokeWidth={1.6} aria-hidden="true" />
+          Organization SSO (OIDC)
+        </h2>
         <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${statusPill.cls}`}>
           {loading ? "Loading…" : statusPill.label}
         </span>

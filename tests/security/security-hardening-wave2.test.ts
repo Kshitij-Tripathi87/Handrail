@@ -75,7 +75,7 @@ async function seedTenantUser(
   const identityId = await h.store.upsertFederatedIdentity!({
     issuer: params.issuer ?? "https://local-dev.handrail.local",
     subject: params.subject,
-    email: `${params.subject}@handrail.test`,
+    email: params.subject.includes("@") ? params.subject : `${params.subject}@handrail.test`,
     emailVerified: true,
   });
   await h.store.linkFederatedIdentityToUser!(tenantId, identityId, userId);
@@ -304,6 +304,8 @@ describe("Security Hardening Wave 2 (S7): Per-Org OIDC SSO, Creator/Initiator So
     let capturedChallenge = "";
     let receivedClientSecret = "";
     let forgeWithOrgBKey = false;
+    let tokenSub = "alice-org-a";
+    let tokenEmail = "alice@org-a.example";
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -324,14 +326,14 @@ describe("Security Hardening Wave 2 (S7): Per-Org OIDC SSO, Creator/Initiator So
           { alg: "RS256", typ: "JWT", kid: "org-a-k1" },
           {
             iss: issuerA,
-            sub: "alice-org-a",
+            sub: tokenSub,
             aud: clientIdA,
             nonce: capturedNonce,
             iat: nowSec,
             exp: nowSec + 300,
             auth_time: nowSec,
             amr: ["pwd", "mfa"],
-            email: "alice@org-a.example",
+            email: tokenEmail,
             email_verified: true,
           },
           forgeWithOrgBKey ? idpBKeys.privateKey : idpAKeys.privateKey
@@ -427,6 +429,80 @@ describe("Security Hardening Wave 2 (S7): Per-Org OIDC SSO, Creator/Initiator So
       expect(aliceMe.statusCode).toBe(200);
       expect(aliceMe.json().tenant_id).toBe(h.tenantAId);
       expect(aliceMe.json().roles).toContain("reviewer");
+
+      // 2b. Per-org verified-email linking: email-registered org member with opaque IdP sub + mixed-case email
+      await seedTenantUser(h, {
+        tenantId: h.tenantAId,
+        subject: "owner-sso@org-a.example",
+        roles: ["org_owner"],
+      });
+      tokenSub = "google-oauth2|opaque-998877";
+      tokenEmail = "Owner-Sso@Org-A.Example";
+      const emailLinkStart = await app.inject({ method: "GET", url: "/auth/oidc/start?org=org-a" });
+      expect(emailLinkStart.statusCode).toBe(302);
+      const emailLinkAuthUrl = new URL(String(emailLinkStart.headers.location));
+      capturedNonce = emailLinkAuthUrl.searchParams.get("nonce") ?? "";
+      capturedChallenge = emailLinkAuthUrl.searchParams.get("code_challenge") ?? "";
+      const emailLinkTxCookie = mergeCookies("", emailLinkStart.headers["set-cookie"]);
+      const emailLinkCb = await app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=auth-code-email-link&state=${encodeURIComponent(
+          emailLinkAuthUrl.searchParams.get("state") ?? ""
+        )}`,
+        headers: { cookie: emailLinkTxCookie, accept: "application/json" },
+      });
+      expect(emailLinkCb.statusCode).toBe(200);
+      expect(emailLinkCb.json().tenant_id).toBe(h.tenantAId);
+      expect(emailLinkCb.json().roles).toContain("org_owner");
+      const linkedOwnerCookie = mergeCookies("", emailLinkCb.headers["set-cookie"]);
+      const linkedOwnerMe = await app.inject({
+        method: "GET",
+        url: "/auth/me",
+        headers: { cookie: linkedOwnerCookie },
+      });
+      expect(linkedOwnerMe.statusCode).toBe(200);
+      expect(linkedOwnerMe.json().tenant_id).toBe(h.tenantAId);
+      expect(linkedOwnerMe.json().roles).toContain("org_owner");
+
+      // 2b-neg: User already bound to ANOTHER real federated IdP MUST NOT be overwritten via email-linking (409)
+      await seedTenantUser(h, {
+        tenantId: h.tenantAId,
+        subject: "fed-locked@org-a.example",
+        roles: ["security_admin"],
+        issuer: "https://other-external-idp.example",
+      });
+      tokenSub = "google-oauth2|attempted-hijack";
+      tokenEmail = "fed-locked@org-a.example";
+      const hijackStart = await app.inject({ method: "GET", url: "/auth/oidc/start?org=org-a" });
+      expect(hijackStart.statusCode).toBe(302);
+      const hijackAuthUrl = new URL(String(hijackStart.headers.location));
+      capturedNonce = hijackAuthUrl.searchParams.get("nonce") ?? "";
+      capturedChallenge = hijackAuthUrl.searchParams.get("code_challenge") ?? "";
+      const hijackTxCookie = mergeCookies("", hijackStart.headers["set-cookie"]);
+      const hijackCb = await app.inject({
+        method: "GET",
+        url: `/auth/oidc/callback?code=auth-code-hijack&state=${encodeURIComponent(
+          hijackAuthUrl.searchParams.get("state") ?? ""
+        )}`,
+        headers: { cookie: hijackTxCookie, accept: "application/json" },
+      });
+      expect(hijackCb.statusCode).toBe(409);
+
+      // 2c. Browser HTML callback error redirects cleanly without reflecting raw IdP error string; JSON gets 401
+      const htmlCancelRes = await app.inject({
+        method: "GET",
+        url: "/auth/oidc/callback?error=access_denied&error_description=evil_raw_text",
+        headers: { accept: "text/html,application/xhtml+xml" },
+      });
+      expect(htmlCancelRes.statusCode).toBe(302);
+      expect(htmlCancelRes.headers.location).toBe("/?auth_error=sso_cancelled");
+
+      const jsonCancelRes = await app.inject({
+        method: "GET",
+        url: "/auth/oidc/callback?error=access_denied",
+        headers: { accept: "application/json" },
+      });
+      expect(jsonCancelRes.statusCode).toBe(401);
 
       // 3. Instant org-IdP kill-switch: disabling/removing Org A's IdP immediately invalidates Alice's active session!
       const delRes = await app.inject({

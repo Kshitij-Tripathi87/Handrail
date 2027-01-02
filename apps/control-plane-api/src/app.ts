@@ -160,7 +160,11 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
   const clockNow = () => opts.now?.() ?? opts.oidc?.now?.() ?? Date.now();
   const nowDate = () => new Date(clockNow());
 
-  async function resolveOidcClientForRequest(params?: { orgSlug?: string; tenantId?: string }): Promise<{
+  async function resolveOidcClientForRequest(params?: {
+    orgSlug?: string;
+    tenantId?: string;
+    requestOrigin?: string;
+  }): Promise<{
     client: OidcClient;
     issuer: string;
     tenantId: string;
@@ -178,10 +182,22 @@ export async function buildControlPlaneApp(opts: ControlPlaneAppOptions): Promis
       if (!provider || !provider.enabled) {
         throw new HandrailError("NOT_FOUND", "Organization SSO identity provider is not configured or disabled");
       }
-      const redirectUri =
-        opts.oidcDefaultRedirectUri ??
-        opts.oidc?.redirectUri ??
+      const configuredRedirect =
         process.env.HANDRAIL_OIDC_REDIRECT_URI ??
+        opts.oidcDefaultRedirectUri ??
+        opts.oidc?.redirectUri;
+      const isConfiguredLoopback = Boolean(
+        configuredRedirect && /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\//i.test(configuredRedirect)
+      );
+      const devLoopbackCallback =
+        process.env.NODE_ENV !== "production" &&
+        params?.requestOrigin &&
+        (!configuredRedirect || isConfiguredLoopback)
+          ? `${params.requestOrigin}/auth/oidc/callback`
+          : undefined;
+      const redirectUri =
+        devLoopbackCallback ??
+        configuredRedirect ??
         (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:4000/auth/oidc/callback");
       if (!redirectUri) {
         throw new HandrailError("POLICY_UNAVAILABLE", "OIDC redirect URI is not configured on this Control Plane");

@@ -1306,6 +1306,13 @@ export interface ControlPlaneStore {
   getIdentityVerifiedEmail?(identityId: string): Promise<string | null>;
   disableFederatedIdentity?(identityId: string): Promise<boolean>;
   linkFederatedIdentityToUser?(tenantId: string, identityId: string, userId: string): Promise<void>;
+  rebindTenantMembershipIdentity?(params: {
+    tenantId: string;
+    userId: string;
+    expectedFromIdentityId: string;
+    toIdentityId: string;
+    nowIso: string;
+  }): Promise<boolean>;
   getActiveFederatedIdentityMembership?(
     tenantId: string,
     identityId: string,
