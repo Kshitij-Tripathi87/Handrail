@@ -257,7 +257,6 @@ export function PoliciesPage({
     <div className="space-y-6">
       <PageHeader
         title="Policies"
-        subtitle="Deny-by-default Ed25519-signed rulesets, version diffs, and dry-run simulation"
         actions={
           <button type="button" disabled={loading} onClick={() => void load()} className="btn-secondary">
             <RefreshCw className="w-3.5 h-3.5" />
@@ -771,7 +770,7 @@ export function PoliciesPage({
 
               <textarea
                 id="pol-json"
-                rows={15}
+                rows={10}
                 readOnly={!allowPublish}
                 value={rulesText}
                 onChange={(e) => setRulesText(e.target.value)}

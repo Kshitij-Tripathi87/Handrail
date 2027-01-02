@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Play,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -13,7 +12,6 @@ import {
 import type { ProposalState } from "@handrail/contracts";
 import {
   consoleApi,
-  ConsoleApiError,
   type ConsoleActivityBucket,
   type ConsoleAttentionItem,
   type ConsoleOverviewResponse,
@@ -25,8 +23,6 @@ import {
   type ProposalSummary,
   type SessionInfo,
 } from "../api";
-import { ActivationChecklist } from "../components/ActivationChecklist";
-import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { ActivityChart } from "../components/ui/ActivityChart";
@@ -41,7 +37,6 @@ import {
 } from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection } from "../lib/edgeStatus";
 import { cleanOperationalTitle, formatActionTitle } from "../lib/formatters";
-import { canTriggerDemo } from "../lib/rbac";
 
 const VALID_RANGES: readonly ConsoleTimeRange[] = ["24h", "7d", "30d", "all"];
 
@@ -126,9 +121,7 @@ function buildFallbackSeries(proposals: ProposalSummary[], range: ConsoleTimeRan
 export function OverviewPage({
   session,
   authChecked,
-  demoStatus,
   activeEnvironmentId = "ALL",
-  onRefreshDemo,
   onRefreshShell,
 }: {
   session: SessionInfo | null;
@@ -158,8 +151,6 @@ export function OverviewPage({
   const [edgeInventoryError, setEdgeInventoryError] = useState(false);
   const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
   const [recentTab, setRecentTab] = useState<"proposals" | "activity">("proposals");
-  const [demoNotice, setDemoNotice] = useState<string | null>(null);
-  const [demoBusy, setDemoBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
@@ -247,38 +238,6 @@ export function OverviewPage({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
-
-  const runDemoScenario = async (
-    scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "stale_version" | "lost_ack"
-  ) => {
-    setDemoBusy(true);
-    setDemoNotice(null);
-    setErr(null);
-    try {
-      const res = await consoleApi.triggerDemoScenario(scenario);
-      setDemoNotice(`${res.summary} (${res.proposal_id.slice(0, 8)} · ${res.status})`);
-      await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
-    } catch (e: unknown) {
-      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Demo scenario failed");
-    } finally {
-      setDemoBusy(false);
-    }
-  };
-
-  const resetSyntheticDemoTarget = async () => {
-    setDemoBusy(true);
-    setDemoNotice(null);
-    setErr(null);
-    try {
-      const res = await consoleApi.resetDemoTarget();
-      setDemoNotice(`Reset ${res.customer_count} rows · cleared ${res.receipts_cleared} receipt(s)`);
-      await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
-    } catch (e: unknown) {
-      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Target reset failed");
-    } finally {
-      setDemoBusy(false);
-    }
-  };
 
   const scopedEnvs = useMemo(
     () => (effectiveEnvId && effectiveEnvId !== "ALL" ? envs.filter((e) => e.id === effectiveEnvId) : envs),
@@ -432,15 +391,6 @@ export function OverviewPage({
           message="Authoritative readback verification and Five-Truths evidence aggregate are unavailable."
           onRetry={() => void loadOverview()}
         />
-      )}
-
-      {demoNotice && (
-        <div
-          role="status"
-          className="rounded-xl border border-status-ok-border bg-status-ok-bg px-4 py-2.5 text-[12.5px] text-status-ok"
-        >
-          {demoNotice}
-        </div>
       )}
 
       {/* Single merged KPI strip — strict separation of Observed, Approval, Executing, Reconciliation, Verified */}
@@ -622,7 +572,7 @@ export function OverviewPage({
           <section aria-label="Protected environments and Edge posture" className="console-card p-5 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[14px] font-medium text-ink">Environments</h2>
-              <Link to="/systems" className="text-[12px] font-medium text-accent-ink hover:underline">
+              <Link to="/agents?tab=edges" className="text-[12px] font-medium text-accent-ink hover:underline">
                 Manage
               </Link>
             </div>
@@ -640,7 +590,7 @@ export function OverviewPage({
             {scopedEnvs.length === 0 ? (
               <div className="rounded-lg border border-hairline bg-surface-subtle p-4 text-[12.5px] text-ink-secondary flex items-center justify-between gap-3">
                 <span>No environments configured</span>
-                <Link to="/systems" className="font-medium text-accent-ink hover:underline shrink-0">
+                <Link to="/agents?tab=edges" className="font-medium text-accent-ink hover:underline shrink-0">
                   Create
                 </Link>
               </div>
@@ -648,6 +598,10 @@ export function OverviewPage({
               <div className="divide-y divide-hairline rounded-lg border border-hairline">
                 {scopedEnvs.map((env) => {
                   const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
+                  const allEnvCreds = edgeCreds.filter((cred) => cred.environment_id === env.id);
+                  const envCreds = allEnvCreds.filter(
+                    (cred) => !cred.revoked_at && (!cred.expires_at || Date.parse(cred.expires_at) > Date.now())
+                  );
                   const healthyCount = envEdges.filter((gw) => {
                     const cred = edgeCreds.find((c) => c.edge_id === gw.id);
                     return assessEdgeConnection({
@@ -656,21 +610,27 @@ export function OverviewPage({
                       activePolicyVersion: env.active_policy_version,
                     }).healthy;
                   }).length;
+                  const allCredsInvalid = allEnvCreds.length > 0 && envCreds.length === 0;
+                  const awaitingHeartbeat = envEdges.length === 0 && envCreds.length > 0;
 
                   return (
                     <div key={env.id} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         <Link
-                          to={`/systems?environment=${encodeURIComponent(env.id)}`}
+                          to={`/agents?tab=edges&environment=${encodeURIComponent(env.id)}`}
                           className="font-mono text-[13px] font-medium text-ink hover:text-accent-ink hover:underline"
                         >
                           {env.name}
                         </Link>
                         <div className="text-[11.5px] text-ink-muted tabular-nums mt-0.5">
                           Policy v{env.active_policy_version ?? "--"} ·{" "}
-                          {hasEdgeInventory
-                            ? `Recent-heartbeat Edges: ${healthyCount} / ${envEdges.length} registered`
-                            : "Edge inventory unavailable"}
+                          {!hasEdgeInventory
+                            ? "Edge inventory unavailable"
+                            : allCredsInvalid
+                            ? "Credential expired or revoked"
+                            : awaitingHeartbeat
+                            ? `Waiting for first heartbeat (${envCreds.length} enrolled)`
+                            : `Recent-heartbeat Edges: ${healthyCount} / ${Math.max(envEdges.length, envCreds.length)} registered`}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -807,51 +767,7 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* Synthetic Demo Runner (local demo mode only) */}
-      {session && demoStatus?.enabled && canTriggerDemo(session) && (
-        <section className="console-card p-4 space-y-3 border-status-warn-border">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[13px] font-medium text-ink flex items-center gap-2">
-              <Play className="w-3.5 h-3.5 text-status-warn" strokeWidth={1.5} />
-              <span>Synthetic Demo Runner</span>
-            </h2>
-            <div className="flex flex-wrap gap-1.5">
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("shadow")} className="rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white hover:bg-accent-hover disabled:opacity-50">
-                Shadow
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("live_approval")} className="rounded-lg border border-status-ok-border bg-status-ok-bg px-2.5 py-1 text-[12px] font-medium text-status-ok disabled:opacity-50">
-                Review
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("stale_version")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                Stale
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("lost_ack")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                Lost ack
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("policy_deny")} className="rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-[12px] font-medium text-status-danger disabled:opacity-50">
-                Invalid target
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("no_op")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                No-op
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void resetSyntheticDemoTarget()} className="rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 py-1 text-[12px] font-medium text-status-warn disabled:opacity-50">
-                Reset
-              </button>
-            </div>
-          </div>
-          {demoStatus.target_customers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono text-ink-secondary">
-              {demoStatus.target_customers.map((c) => (
-                <span key={c.customer_id} className="rounded bg-surface-subtle border border-hairline px-2 py-0.5">
-                  {c.customer_id}={c.support_tier} (v{c.version})
-                </span>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Recent Proposals Table — calm 56px Kestrel rows */}
+      {/* Recent Proposals Table */}
       {session && (
         <DataTableCard
           title="Recent proposals"
@@ -970,9 +886,6 @@ export function OverviewPage({
           )}
         </DataTableCard>
       )}
-
-      {session && <ActivationChecklist session={session} />}
-      {session && <DeploymentBoundaryBanner isDemo={Boolean(demoStatus?.enabled)} />}
     </div>
   );
 }

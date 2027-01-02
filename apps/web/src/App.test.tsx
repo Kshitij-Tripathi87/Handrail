@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import App from "./App";
+import { ActivationChecklist } from "./components/ActivationChecklist";
 
 describe("@handrail/web Review Console", () => {
   afterEach(() => {
@@ -1022,6 +1024,26 @@ describe("@handrail/web Review Console", () => {
       expect(screen.getByText("Acme Clean Tenant")).toBeTruthy();
     });
 
+    cleanup();
+    render(
+      <MemoryRouter>
+        <ActivationChecklist
+          session={{
+            authenticated: true,
+            id: "u1",
+            tenant_id: "t1",
+            role: "org_owner",
+            roles: ["org_owner"],
+            mfa_verified: true,
+            subject: "founder@acme.test",
+          }}
+        />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(screen.getAllByText(/Waiting for first heartbeat/i).length).toBeGreaterThanOrEqual(1);
+    });
+
     heartbeatSeen = true;
     proposalSeen = true;
     fireEvent.click(screen.getByRole("button", { name: /Refresh setup/i }));
@@ -1457,7 +1479,21 @@ describe("@handrail/web Review Console", () => {
       return new Response("{}", { status: 200 });
     });
 
-    render(<App initialEntries={["/"]} />);
+    render(
+      <MemoryRouter>
+        <ActivationChecklist
+          session={{
+            authenticated: true,
+            id: "u-aud",
+            tenant_id: "t1",
+            role: "auditor",
+            roles: ["auditor"],
+            mfa_verified: false,
+            subject: "auditor@acme.test",
+          }}
+        />
+      </MemoryRouter>
+    );
     await waitFor(() => {
       expect(screen.getAllByText(/Requires org_owner or security_admin/i).length).toBeGreaterThanOrEqual(3);
       expect(screen.getByRole("link", { name: "View systems" })).toBeTruthy();

@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { assessEdgeConnection, edgeStatus } from "./edgeStatus";
-import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart } from "./sdkSnippets";
+import {
+  buildCurlQuickstart,
+  buildMcpConfigSnippet,
+  buildPythonQuickstart,
+  buildTypeScriptQuickstart,
+} from "./sdkSnippets";
 import {
   buildPortableEvidenceBundle,
   computeCheckpointLeafHashBrowser,
@@ -134,6 +139,23 @@ describe("Canonical SDK quickstart generators", () => {
     expect(curl).toContain("HANDRAIL_TOKEN");
     expect(curl).toContain("Idempotency-Key");
     expect(curl).not.toMatch(/hr_ag_/);
+
+    const mcp = buildMcpConfigSnippet(ctx);
+    const parsedMcp = JSON.parse(mcp) as {
+      mcpServers: {
+        handrail: {
+          command: string;
+          args: string[];
+          env: Record<string, string>;
+        };
+      };
+    };
+    expect(parsedMcp.mcpServers.handrail.command).toBe("node");
+    expect(parsedMcp.mcpServers.handrail.args).toContain("packages/mcp-server/dist/cli.js");
+    expect(parsedMcp.mcpServers.handrail.env.HANDRAIL_BASE_URL).toBe("https://app.handrail.example");
+    expect(parsedMcp.mcpServers.handrail.env.HANDRAIL_TOKEN).toBe("${HANDRAIL_TOKEN}");
+    expect(parsedMcp.mcpServers.handrail.env.HANDRAIL_ENVIRONMENT).toBe("pilot-shadow");
+    expect(mcp).not.toMatch(/hr_ag_/);
   });
 });
 

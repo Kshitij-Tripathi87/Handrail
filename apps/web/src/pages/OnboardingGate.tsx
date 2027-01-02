@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, Building2, CheckCircle2, KeyRound, MailPlus, PlusCircle } from "lucide-react";
 import { consoleApi, ConsoleApiError, type IdentitySessionInfo, type SessionInfo } from "../api";
-import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
 
 /**
  * First-Login Unbound Identity Onboarding Gate.
@@ -144,8 +143,6 @@ export function OnboardingGate({
           </span>
         </div>
       </div>
-
-      <DeploymentBoundaryBanner defaultExpanded={false} isDemo={Boolean(identity.synthetic_demo_mfa)} />
 
       {msg && (
         <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-4 py-2 text-[12.5px] text-status-ok">

@@ -114,3 +114,23 @@ curl -sS -X POST '${shellSingleQuoteEscape(endpoint)}' \\
   -H 'Content-Type: application/json' \\
   -d '${shellSingleQuoteEscape(payload)}'`;
 }
+
+export function buildMcpConfigSnippet(ctx: QuickstartContext): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        handrail: {
+          command: "node",
+          args: ["packages/mcp-server/dist/cli.js"],
+          env: {
+            HANDRAIL_BASE_URL: ctx.baseUrl,
+            HANDRAIL_TOKEN: "${HANDRAIL_TOKEN}",
+            HANDRAIL_ENVIRONMENT: ctx.environmentName,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}

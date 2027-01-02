@@ -286,24 +286,19 @@ export function EvidenceAssurancePanel({
   return (
     <section
       aria-label="Evidence assurance dimensions"
-      className="console-card p-5 space-y-3"
+      className="console-card p-4 space-y-2.5"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h3 className="text-[13.5px] font-semibold text-ink flex items-center gap-1.5">
-            {truths?.event_chain.state === "INVALID" ||
-            truths?.witness_freshness.state === "FORK_DETECTED" ||
-            truths?.witness_freshness.state === "ROLLBACK_DETECTED" ? (
-              <ShieldAlert className="w-4 h-4 text-status-danger shrink-0" strokeWidth={1.5} aria-hidden="true" />
-            ) : (
-              <ShieldCheck className="w-4 h-4 text-accent-ink shrink-0" strokeWidth={1.5} aria-hidden="true" />
-            )}
-            Evidence Assurance — Five Separate Truths
-          </h3>
-          <p className="text-[12px] text-ink-muted mt-0.5">
-            Each dimension is verified independently; no single badge collapses receipt, readback, chain, checkpoint, and witness freshness.
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[13px] font-medium text-ink flex items-center gap-1.5">
+          {truths?.event_chain.state === "INVALID" ||
+          truths?.witness_freshness.state === "FORK_DETECTED" ||
+          truths?.witness_freshness.state === "ROLLBACK_DETECTED" ? (
+            <ShieldAlert className="w-4 h-4 text-status-danger shrink-0" strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <ShieldCheck className="w-4 h-4 text-accent-ink shrink-0" strokeWidth={1.5} aria-hidden="true" />
+          )}
+          <span>Evidence Assurance — Five Separate Truths</span>
+        </h3>
         {onRefresh && (
           <button
             type="button"
@@ -312,7 +307,7 @@ export function EvidenceAssurancePanel({
             className="btn-secondary h-7 px-2.5 text-[11.5px]"
           >
             <RefreshCw className="w-3 h-3" strokeWidth={1.5} aria-hidden="true" />
-            {loading ? "Refreshing…" : "Refresh evidence status"}
+            {loading ? "Refreshing…" : "Refresh"}
           </button>
         )}
       </div>
@@ -343,7 +338,7 @@ export function EvidenceAssurancePanel({
       )}
 
       {truths && (
-        <div className="space-y-2">
+        <div className="divide-y divide-hairline rounded-lg border border-hairline overflow-hidden">
           {buildTruthRows(truths).map((row) => {
             const visual = toneClasses(row.tone);
             const isOpen = Boolean(expanded[row.id]);
@@ -353,12 +348,12 @@ export function EvidenceAssurancePanel({
                 key={row.id}
                 data-truth-id={row.id}
                 data-truth-state={row.stateCode}
-                className={`rounded-lg border p-3.5 text-[12px] space-y-2 ${visual.card}`}
+                className="bg-surface px-3.5 py-2.5 text-[12px] space-y-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     {visual.icon}
-                    <span className="font-semibold text-ink">{row.title}</span>
+                    <span className="font-medium text-ink">{row.title}</span>
                     <span
                       className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium break-words ${visual.badge}`}
                     >
@@ -370,9 +365,9 @@ export function EvidenceAssurancePanel({
                     aria-expanded={isOpen}
                     aria-controls={panelId}
                     onClick={() => toggle(row.id)}
-                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-ink-secondary hover:text-ink rounded px-1.5 py-0.5 transition-colors"
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-ink-muted hover:text-ink rounded px-1.5 py-0.5 transition-colors"
                   >
-                    <span>{isOpen ? "Hide details" : "Details"}</span>
+                    <span>{isOpen ? "Hide" : "Details"}</span>
                     {isOpen ? (
                       <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
                     ) : (
@@ -381,33 +376,31 @@ export function EvidenceAssurancePanel({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1 text-[11.5px] text-ink-secondary">
-                  <p className="break-words">
-                    <strong className="text-ink font-medium">Proves:</strong> {row.proves}
-                  </p>
-                  <p className="break-words">
-                    <strong className="text-ink font-medium">Does not prove:</strong> {row.doesNotProve}
-                  </p>
-                </div>
-
                 {row.warning && (
-                  <p className="rounded-lg bg-surface border border-status-warn-border px-2.5 py-1.5 text-[11.5px] text-status-warn break-words">
-                    <strong className="font-medium">Warning:</strong> {row.warning}
+                  <p className="rounded-md bg-status-warn-bg border border-status-warn-border px-2.5 py-1 text-[11.5px] text-status-warn break-words">
+                    {row.warning}
                   </p>
                 )}
 
                 {isOpen && (
-                  <dl
-                    id={panelId}
-                    className="mt-2 pt-2.5 border-t border-hairline grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-[11.5px]"
-                  >
-                    {row.details.map((d) => (
-                      <div key={d.key} className="min-w-0">
-                        <dt className="text-ink-muted">{d.key}</dt>
-                        <dd className="font-mono text-ink break-all">{d.value}</dd>
-                      </div>
-                    ))}
-                  </dl>
+                  <div id={panelId} className="pt-2 border-t border-hairline space-y-2 text-[11.5px]">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1 text-ink-secondary">
+                      <p className="break-words">
+                        <strong className="text-ink font-medium">Proves:</strong> {row.proves}
+                      </p>
+                      <p className="break-words">
+                        <strong className="text-ink font-medium">Does not prove:</strong> {row.doesNotProve}
+                      </p>
+                    </div>
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 pt-1">
+                      {row.details.map((d) => (
+                        <div key={d.key} className="min-w-0">
+                          <dt className="text-ink-muted">{d.key}</dt>
+                          <dd className="font-mono text-ink break-all">{d.value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
                 )}
               </article>
             );

@@ -1,10 +1,6 @@
-import React, { useState } from "react";
+import React from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
-  ChevronDown,
-  ChevronRight,
-  HelpCircle,
-  Lock,
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
@@ -12,7 +8,7 @@ import {
 } from "lucide-react";
 import type { DemoStatusInfo, IdentityOrganizationInfo, SessionInfo } from "../../api";
 import { initialsForActor } from "../../lib/formatters";
-import { CONSOLE_NAV_ITEMS, NAV_SECTIONS, type NavSectionName } from "./navConfig";
+import { CONSOLE_NAV_ITEMS } from "./navConfig";
 
 /** Precision flat geometric brand mark (two parallel guardrails + vertical stanchion) */
 function HandrailMark({ className = "h-4 w-4" }: { className?: string }) {
@@ -31,13 +27,10 @@ function HandrailMark({ className = "h-4 w-4" }: { className?: string }) {
 export function Sidebar({
   session,
   activeOrg,
-  demoStatus,
   mobileOpen,
   railCollapsed,
   onToggleRail,
   pendingApprovalsCount,
-  attentionCriticalCount,
-  onOpenHelp,
   onLogout,
 }: {
   session: SessionInfo | null;
@@ -52,16 +45,6 @@ export function Sidebar({
   onLogout: () => void;
 }) {
   const location = useLocation();
-  const [collapsedSections, setCollapsedSections] = useState<Record<NavSectionName, boolean>>({
-    Operations: false,
-    Infrastructure: false,
-    Governance: false,
-    Admin: false,
-  });
-
-  const toggleSection = (section: NavSectionName) => {
-    setCollapsedSections((prev) => ({ ...prev, [section]: !prev[section] }));
-  };
 
   return (
     <aside
@@ -70,7 +53,7 @@ export function Sidebar({
       className={`${
         mobileOpen ? "flex" : "hidden"
       } md:flex flex-col shrink-0 border-b md:border-b-0 md:border-r border-hairline bg-sidebar ${
-        railCollapsed ? "w-full md:w-[60px]" : "w-full md:w-[236px]"
+        railCollapsed ? "w-full md:w-[60px]" : "w-full md:w-[224px]"
       }`}
     >
       {/* Brand header */}
@@ -115,160 +98,79 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Collapsible 4-section navigation (11 crisp destinations) */}
+      {/* Ultra-minimal 5-destination core navigation */}
       <nav
         aria-label="Main navigation"
-        className={`flex-1 overflow-y-auto py-3 ${railCollapsed ? "px-2 space-y-2" : "px-2.5 space-y-5"}`}
+        className={`flex-1 overflow-y-auto py-3 ${railCollapsed ? "px-2 space-y-1.5" : "px-2.5 space-y-1"}`}
       >
-        {NAV_SECTIONS.map((sectionName, sectionIndex) => {
-          const items = CONSOLE_NAV_ITEMS.filter((item) => item.section === sectionName);
-          const isCollapsed = collapsedSections[sectionName];
+        {CONSOLE_NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active =
+            item.to === "/"
+              ? location.pathname === "/"
+              : location.pathname === item.to || Boolean(item.aliases?.includes(location.pathname));
+
+          const badgeCount =
+            item.id === "approvals" && pendingApprovalsCount && pendingApprovalsCount > 0
+              ? pendingApprovalsCount
+              : null;
+
+          if (railCollapsed) {
+            return (
+              <Link
+                key={item.id}
+                to={item.to}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={active ? "page" : undefined}
+                className={`relative mx-auto flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                  active
+                    ? "bg-surface-hover text-ink"
+                    : "text-ink-muted hover:bg-surface-hover hover:text-ink"
+                }`}
+              >
+                <Icon className="h-[17px] w-[17px]" strokeWidth={1.5} aria-hidden="true" />
+                {badgeCount !== null && (
+                  <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+                )}
+              </Link>
+            );
+          }
+
           return (
-            <div key={sectionName} className="space-y-1">
-              {railCollapsed ? (
-                sectionIndex > 0 && <hr className="console-divider-dotted my-2" />
-              ) : (
-                <button
-                  type="button"
-                  aria-expanded={!isCollapsed}
-                  onClick={() => toggleSection(sectionName)}
-                  className="flex w-full items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium text-ink-muted hover:text-ink-secondary rounded transition-colors"
-                >
-                  <span>{sectionName}</span>
-                  {isCollapsed ? (
-                    <ChevronRight className="h-3 w-3 opacity-70" strokeWidth={1.5} aria-hidden="true" />
-                  ) : (
-                    <ChevronDown className="h-3 w-3 opacity-70" strokeWidth={1.5} aria-hidden="true" />
-                  )}
-                </button>
+            <Link
+              key={item.id}
+              to={item.to}
+              aria-current={active ? "page" : undefined}
+              className={`flex h-[34px] items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
+                active
+                  ? "bg-surface-hover text-ink"
+                  : "text-ink-secondary hover:bg-surface-hover hover:text-ink"
+              }`}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${active ? "text-ink" : "text-ink-muted"}`}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {badgeCount !== null && (
+                <span className="rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums leading-none bg-surface-subtle text-ink-secondary border border-hairline">
+                  {badgeCount}
+                </span>
               )}
-
-              {(railCollapsed || !isCollapsed) && (
-                <div className="space-y-0.5">
-                  {items.map((item) => {
-                    const Icon = item.icon;
-                    const active =
-                      item.to === "/"
-                        ? location.pathname === "/"
-                        : location.pathname === item.to || Boolean(item.aliases?.includes(location.pathname));
-
-                    // Show ONLY real, server-backed counts (never placeholder badges)
-                    const badgeCount =
-                      item.id === "approvals" && pendingApprovalsCount && pendingApprovalsCount > 0
-                        ? pendingApprovalsCount
-                        : item.id === "alerts" && attentionCriticalCount && attentionCriticalCount > 0
-                        ? attentionCriticalCount
-                        : null;
-
-                    if (railCollapsed) {
-                      return (
-                        <Link
-                          key={item.id}
-                          to={item.to}
-                          title={item.label}
-                          aria-label={item.label}
-                          aria-current={active ? "page" : undefined}
-                          className={`relative mx-auto flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
-                            active
-                              ? "bg-surface-hover text-ink"
-                              : "text-ink-muted hover:bg-surface-hover hover:text-ink"
-                          }`}
-                        >
-                          <Icon className="h-[17px] w-[17px]" strokeWidth={1.5} aria-hidden="true" />
-                          {badgeCount !== null && (
-                            <span
-                              className={`absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full ${
-                                item.id === "alerts" ? "bg-status-danger" : "bg-accent"
-                              }`}
-                              aria-hidden="true"
-                            />
-                          )}
-                        </Link>
-                      );
-                    }
-
-                    return (
-                      <Link
-                        key={item.id}
-                        to={item.to}
-                        aria-current={active ? "page" : undefined}
-                        className={`flex h-[34px] items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
-                          active
-                            ? "bg-surface-hover text-ink"
-                            : "text-ink-secondary hover:bg-surface-hover hover:text-ink"
-                        }`}
-                      >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <Icon
-                            className={`h-4 w-4 shrink-0 ${active ? "text-ink" : "text-ink-muted"}`}
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                          />
-                          <span className="truncate">{item.label}</span>
-                        </span>
-                        {badgeCount !== null && (
-                          <span
-                            className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums leading-none ${
-                              item.id === "alerts"
-                                ? "bg-status-danger-bg text-status-danger border border-status-danger-border"
-                                : "bg-surface-subtle text-ink-secondary border border-hairline"
-                            }`}
-                          >
-                            {badgeCount}
-                          </span>
-                        )}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            </Link>
           );
         })}
       </nav>
 
-      {/* Quiet dotted footer: Boundary posture, Help & docs, User profile */}
-      <div className="border-t border-dotted border-dotted-rule p-2.5 space-y-1.5 shrink-0">
-        {!railCollapsed ? (
-          <>
-            <button
-              type="button"
-              onClick={onOpenHelp}
-              className="flex h-[32px] w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[12px] text-ink-muted hover:bg-surface-hover hover:text-ink-secondary transition-colors"
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <Lock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-                <span className="truncate">
-                  {demoStatus?.enabled ? "Synthetic demo" : "Shadow-only beta"}
-                </span>
-              </span>
-              <span className="h-1.5 w-1.5 rounded-full bg-status-ok shrink-0" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenHelp}
-              className="flex h-[32px] w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink transition-colors"
-            >
-              <HelpCircle className="h-4 w-4 text-ink-muted shrink-0" strokeWidth={1.5} aria-hidden="true" />
-              <span>Docs &amp; support</span>
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            onClick={onOpenHelp}
-            title="Docs & support"
-            aria-label="Docs & support"
-            className="mx-auto flex h-9 w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-hover hover:text-ink transition-colors"
-          >
-            <HelpCircle className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        )}
-
-        {session && (
-          railCollapsed ? (
-            <div className="flex flex-col items-center gap-1 pt-1">
+      {/* Quiet session footer */}
+      {session && (
+        <div className="border-t border-hairline p-2.5 shrink-0">
+          {railCollapsed ? (
+            <div className="flex flex-col items-center gap-1">
               <Link
                 to="/settings"
                 title={`${session.subject} (${session.role})`}
@@ -300,13 +202,7 @@ export function Sidebar({
                     {session.subject} ({session.role})
                   </div>
                   <div className="flex items-center gap-1 text-[11px] text-ink-muted truncate">
-                    <span className="truncate">
-                      {session.mfa_verified
-                        ? session.synthetic_demo_mfa
-                          ? "Synthetic demo MFA"
-                          : "MFA verified"
-                        : "Session active"}
-                    </span>
+                    <span className="truncate">{session.mfa_verified ? "MFA verified" : "Active"}</span>
                     {session.mfa_verified && (
                       <ShieldCheck className="h-3 w-3 text-status-ok shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     )}
@@ -323,9 +219,9 @@ export function Sidebar({
                 <LogOut className="h-3.5 w-3.5" strokeWidth={1.5} />
               </button>
             </div>
-          )
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("Enterprise Console Shell (Stage 1 Dual-Theme Hybrid Shell)", () => {
-  it("renders the streamlined 4-group sidebar, toggles Graphite Dark / Kestrel Light, collapses to icon rail, supports Cmd/Ctrl+K, and resets state on tenant switch", async () => {
+  it("renders the minimal 5-view sidebar, toggles Graphite Dark / Kestrel Light, collapses to icon rail, supports Cmd/Ctrl+K, and resets state on tenant switch", async () => {
     let activeTenantId = "tenant-a";
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -130,11 +130,19 @@ describe("Enterprise Console Shell (Stage 1 Dual-Theme Hybrid Shell)", () => {
     render(<App initialEntries={["/"]} />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Operations" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Infrastructure" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Governance" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Admin" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Overview" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Approvals" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Proposals" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Agents & Edge" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Policies" })).toBeTruthy();
     });
+
+    // Secondary/admin clutter is intentionally excluded from the minimal sidebar
+    const navEl = document.getElementById("handrail-sidebar-nav");
+    expect(navEl?.textContent).not.toContain("Billing");
+    expect(navEl?.textContent).not.toContain("Alerts & Incidents");
+    expect(navEl?.textContent).not.toContain("Settings");
+    expect(navEl?.textContent).not.toContain("Team & Access");
 
     // Graphite Dark is the default theme, toggling switches to Kestrel Light cleanly
     expect(document.documentElement.dataset.theme).toBe("dark");
@@ -153,14 +161,6 @@ describe("Enterprise Console Shell (Stage 1 Dual-Theme Hybrid Shell)", () => {
     expect(sidebar?.getAttribute("data-collapsed")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "Expand navigation rail" }));
     expect(sidebar?.getAttribute("data-collapsed")).toBe("false");
-
-    // Collapsible navigation section works with aria-expanded
-    const infraBtn = screen.getByRole("button", { name: "Infrastructure" });
-    expect(infraBtn.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(infraBtn);
-    expect(infraBtn.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(infraBtn);
-    expect(infraBtn.getAttribute("aria-expanded")).toBe("true");
 
     // Global Cmd/Ctrl+K command search opens and closes cleanly
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });

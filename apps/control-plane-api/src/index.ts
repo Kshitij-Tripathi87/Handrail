@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { Client, Pool } from "pg";
 import { RazorpayBillingProvider, SubscriptionManager } from "@handrail/billing";
@@ -451,6 +452,43 @@ export async function startPostgresWakeupListener(
   };
 }
 
+export function applySqliteControlPlaneMigrations(
+  db: ReturnType<typeof openControlPlaneSqlite>,
+  migrationsDir?: string
+): string[] {
+  const defaultDir = resolve(dirname(fileURLToPath(import.meta.url)), "../../../db/sqlite");
+  const dir = migrationsDir ?? defaultDir;
+  if (!existsSync(dir)) {
+    throw new Error(`SQLite migrations directory not found: ${dir}`);
+  }
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS _handrail_sqlite_migrations (
+       filename TEXT PRIMARY KEY,
+       applied_at TEXT NOT NULL
+     ) STRICT;`
+  );
+  const applied = new Set(
+    (
+      db.prepare(`SELECT filename FROM _handrail_sqlite_migrations`).all() as Array<{ filename: string }>
+    ).map((r) => r.filename)
+  );
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort((a, b) => a.localeCompare(b));
+  const newlyApplied: string[] = [];
+  for (const filename of files) {
+    if (applied.has(filename)) continue;
+    const sql = readFileSync(resolve(dir, filename), "utf8");
+    db.exec(sql);
+    db.prepare(`INSERT INTO _handrail_sqlite_migrations (filename, applied_at) VALUES (?, ?)`).run(
+      filename,
+      new Date().toISOString()
+    );
+    newlyApplied.push(filename);
+  }
+  return newlyApplied;
+}
+
 async function main() {
   const cfg = validateControlPlaneStartupConfig(process.env);
   const wakeupHub = new OutboxWakeupHub();
@@ -459,7 +497,13 @@ async function main() {
   let listener: { close: () => Promise<void> } | null = null;
 
   const store = cfg.sqlitePath
-    ? new SqliteControlPlaneStore(openControlPlaneSqlite(cfg.sqlitePath))
+    ? (() => {
+        const db = openControlPlaneSqlite(cfg.sqlitePath);
+        if (process.env.HANDRAIL_CP_AUTO_MIGRATE !== "false") {
+          applySqliteControlPlaneMigrations(db);
+        }
+        return new SqliteControlPlaneStore(db);
+      })()
     : (() => {
         pool = new Pool({
           connectionString: cfg.databaseUrl,

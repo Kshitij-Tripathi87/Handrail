@@ -13,6 +13,7 @@
     "build": "pnpm -r build",
     "clean": "node scripts/clean-caches.mjs",
     "db:migrate": "pnpm --filter @handrail/workers exec tsx ../../scripts/db/migrate.ts",
+    "start:app": "node apps/control-plane-api/dist/start-local-app.js",
     "demo:live": "pnpm --filter @handrail/tests demo:live"
   },
   "devDependencies": {
