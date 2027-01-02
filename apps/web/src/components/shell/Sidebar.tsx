@@ -190,7 +190,11 @@ export function Sidebar({
             </div>
           ) : (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-subtle px-2.5 py-2">
-              <Link to="/settings" className="flex items-center gap-2.5 min-w-0 flex-1 group">
+              <Link
+                to="/settings"
+                title="Account & SSO settings"
+                className="flex items-center gap-2.5 min-w-0 flex-1 group"
+              >
                 <span
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-ink border border-accent-border text-[11px] font-semibold"
                   aria-hidden="true"
@@ -202,7 +206,7 @@ export function Sidebar({
                     {session.subject} ({session.role})
                   </div>
                   <div className="flex items-center gap-1 text-[11px] text-ink-muted truncate">
-                    <span className="truncate">{session.mfa_verified ? "MFA verified" : "Active"}</span>
+                    <span className="truncate">Account &amp; SSO</span>
                     {session.mfa_verified && (
                       <ShieldCheck className="h-3 w-3 text-status-ok shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     )}

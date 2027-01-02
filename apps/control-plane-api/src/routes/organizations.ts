@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
+import { z } from "zod";
 import {
   assertHumanPermission,
   HandrailError,
@@ -8,7 +9,17 @@ import {
 } from "@handrail/contracts";
 import { renderInvitationEmail } from "@handrail/notifications";
 import type { AuthenticatedHuman } from "@handrail/proposal-domain";
+import { OidcClient } from "../oidc.js";
 import { humanSessionCookieOptions, type ControlPlaneRouteContext, type HumanSession } from "./context.js";
+
+const TestOrgOidcSchema = z
+  .object({
+    issuer: z.string().trim().url().max(2048),
+    authorization_endpoint: z.string().trim().url().max(2048).nullable().optional(),
+    token_endpoint: z.string().trim().url().max(2048).nullable().optional(),
+    jwks_uri: z.string().trim().url().max(2048).nullable().optional(),
+  })
+  .strict();
 
 export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
   const {
@@ -450,6 +461,76 @@ export function registerOrganizationRoutes(app: FastifyInstance, ctx: ControlPla
       await assertTenantMutationRateLimit(human.tenantId, `oidc_admin:${human.id}`, 15, 0.25);
       const { id } = req.params as { id: string };
       return opts.service.deleteOrgOidcProvider(human, id);
+    }
+  );
+
+  app.post(
+    "/v1/organizations/:id/oidc-provider/test",
+    { preHandler: app.csrfProtection },
+    async (req) => {
+      const human = await requireHuman(req, { requireControlPlaneAdmin: true });
+      await assertTenantMutationRateLimit(human.tenantId, `oidc_test:${human.id}`, 10, 0.2);
+      const { id } = req.params as { id: string };
+      if (id !== human.tenantId) {
+        throw new HandrailError("FORBIDDEN", "Cross-tenant OIDC discovery test is forbidden");
+      }
+      const parsed = TestOrgOidcSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new HandrailError("INVALID_REQUEST", parsed.error.issues[0]?.message ?? "Invalid OIDC discovery parameters");
+      }
+      const allowHttp =
+        process.env.NODE_ENV !== "production" && Boolean(opts.allowHttpOrgOidcForTests ?? opts.oidc?.allowHttpIssuer);
+      const redirectUri =
+        opts.oidcDefaultRedirectUri ??
+        opts.oidc?.redirectUri ??
+        process.env.HANDRAIL_OIDC_REDIRECT_URI ??
+        "https://handrail.local/auth/oidc/callback";
+      let client: OidcClient;
+      try {
+        client = new OidcClient({
+          issuer: parsed.data.issuer,
+          clientId: "discovery-check",
+          redirectUri,
+          tenantId: human.tenantId,
+          authorizationEndpoint: parsed.data.authorization_endpoint ?? undefined,
+          tokenEndpoint: parsed.data.token_endpoint ?? undefined,
+          jwksUri: parsed.data.jwks_uri ?? undefined,
+          allowHttpIssuer: allowHttp,
+          fetchFn: opts.oidcFetchFn ?? opts.oidc?.fetchFn,
+          now: clockNow,
+        });
+      } catch (err) {
+        throw new HandrailError("INVALID_REQUEST", err instanceof Error ? err.message : "Invalid OIDC issuer URL");
+      }
+
+      const endpoints = await client.resolveEndpoints();
+      const fetchImpl = opts.oidcFetchFn ?? opts.oidc?.fetchFn ?? fetch;
+      let jwksKeyCount = 0;
+      let jwksReachable = false;
+      try {
+        const jwksRes = await fetchImpl(endpoints.jwks_uri, {
+          headers: { Accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (jwksRes.ok) {
+          const jwksDoc = (await jwksRes.json()) as { keys?: unknown[] };
+          jwksKeyCount = Array.isArray(jwksDoc.keys) ? jwksDoc.keys.length : 0;
+          jwksReachable = jwksKeyCount > 0;
+        }
+      } catch {
+        jwksReachable = false;
+      }
+
+      return {
+        ok: true,
+        issuer: endpoints.issuer,
+        authorization_endpoint: endpoints.authorization_endpoint,
+        token_endpoint: endpoints.token_endpoint,
+        jwks_uri: endpoints.jwks_uri,
+        jwks_reachable: jwksReachable,
+        jwks_key_count: jwksKeyCount,
+      };
     }
   );
 

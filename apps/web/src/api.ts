@@ -169,6 +169,16 @@ export interface OrgOidcProviderInfo {
   updated_at: string;
 }
 
+export interface TestOrgOidcProviderResponse {
+  ok: boolean;
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  jwks_reachable: boolean;
+  jwks_key_count: number;
+}
+
 export interface UpsertOrgOidcProviderPayload {
   org_slug: string;
   issuer: string;
@@ -656,7 +666,13 @@ export const consoleApi = {
       "GET",
       `/auth/oidc/discover?email=${encodeURIComponent(email.trim())}`
     ),
+  discoverOrgOidcBySlug: (orgSlug: string) =>
+    requestJson<OrgOidcDiscoveryResponse>(
+      "GET",
+      `/auth/oidc/discover?org=${encodeURIComponent(orgSlug.trim().toLowerCase())}`
+    ),
   logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
+  revokeAllSessions: () => requestJson<{ revoked: boolean }>("POST", "/auth/sessions/revoke-all", {}, true),
   listProposals: (status?: ProposalState, environmentId?: string) => {
     const params = new URLSearchParams();
     if (status) params.set("status", status);
@@ -1087,6 +1103,21 @@ export const consoleApi = {
       "DELETE",
       `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider`,
       undefined,
+      true
+    ),
+  testOrgOidcProvider: (
+    orgId: string,
+    body: {
+      issuer: string;
+      authorization_endpoint?: string | null;
+      token_endpoint?: string | null;
+      jwks_uri?: string | null;
+    }
+  ) =>
+    requestJson<TestOrgOidcProviderResponse>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider/test`,
+      body,
       true
     ),
   getOrganizationUsage: (orgId: string) =>

@@ -26,6 +26,7 @@ import {
   buildControlPlaneApp,
   OutboxWakeupHub,
   startPostgresWakeupListener,
+  type OidcConfig,
 } from "./index.js";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
@@ -61,10 +62,23 @@ function loadOrCreateDevSecrets(dir: string) {
   mkdirSync(dir, { recursive: true });
   const secretsPath = join(dir, "dev-keys.json");
   if (existsSync(secretsPath)) {
-    return JSON.parse(readFileSync(secretsPath, "utf8")) as {
+    const existing = JSON.parse(readFileSync(secretsPath, "utf8")) as {
       cookieSecret: string;
       csrfSecret: string;
       notificationKeyHex: string;
+      oidcSecretKeyHex?: string;
+      signingPrivateKey: string;
+      signingPublicKey: string;
+    };
+    if (!existing.oidcSecretKeyHex) {
+      existing.oidcSecretKeyHex = randomBytes(32).toString("hex");
+      writeFileSync(secretsPath, JSON.stringify(existing, null, 2), { mode: 0o600 });
+    }
+    return existing as {
+      cookieSecret: string;
+      csrfSecret: string;
+      notificationKeyHex: string;
+      oidcSecretKeyHex: string;
       signingPrivateKey: string;
       signingPublicKey: string;
     };
@@ -77,11 +91,29 @@ function loadOrCreateDevSecrets(dir: string) {
     cookieSecret: randomBytes(32).toString("hex"),
     csrfSecret: randomBytes(32).toString("hex"),
     notificationKeyHex: randomBytes(32).toString("hex"),
+    oidcSecretKeyHex: randomBytes(32).toString("hex"),
     signingPrivateKey: kp.privateKey,
     signingPublicKey: kp.publicKey,
   };
   writeFileSync(secretsPath, JSON.stringify(created, null, 2), { mode: 0o600 });
   return created;
+}
+
+function buildOptionalGlobalOidc(publicUrl: string): OidcConfig | undefined {
+  const issuer = process.env.HANDRAIL_OIDC_ISSUER?.trim();
+  const clientId = process.env.HANDRAIL_OIDC_CLIENT_ID?.trim();
+  if (!issuer || !clientId) return undefined;
+  return {
+    issuer,
+    clientId,
+    clientSecret: process.env.HANDRAIL_OIDC_CLIENT_SECRET?.trim() || undefined,
+    redirectUri: process.env.HANDRAIL_OIDC_REDIRECT_URI?.trim() || `${publicUrl}/auth/oidc/callback`,
+    tenantId: process.env.HANDRAIL_OIDC_TENANT_ID?.trim() || "00000000-0000-4000-8000-000000000000",
+    scopes: process.env.HANDRAIL_OIDC_SCOPES?.trim() || "openid profile email",
+    allowOrganizationAdministration: true,
+    allowProductionApprovals: false,
+    allowHttpIssuer: process.env.HANDRAIL_OIDC_ALLOW_HTTP_DEV === "true",
+  };
 }
 
 async function main() {
@@ -141,11 +173,16 @@ async function main() {
   const mailSink = new InMemoryNotificationProvider();
 
   const publicUrl = `http://127.0.0.1:${PORT}`;
+  const optionalOidc = buildOptionalGlobalOidc(publicUrl);
   const app = await buildControlPlaneApp({
     store,
     service,
     cookieSecret: secrets.cookieSecret,
     csrfSecret: secrets.csrfSecret,
+    oidc: optionalOidc,
+    oidcSecretEncryptionKey: secrets.oidcSecretKeyHex,
+    oidcDefaultRedirectUri: `${publicUrl}/auth/oidc/callback`,
+    allowHttpOrgOidcForTests: process.env.HANDRAIL_OIDC_ALLOW_HTTP_DEV === "true",
     wakeupHub,
     notificationQueue,
     invitationAcceptBaseUrl: publicUrl,

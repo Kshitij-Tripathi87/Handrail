@@ -1,10 +1,20 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { KeyRound, LockKeyhole, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  LockKeyhole,
+  Radio,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import {
   consoleApi,
   ConsoleApiError,
   type OrgOidcProviderInfo,
   type SessionInfo,
+  type TestOrgOidcProviderResponse,
 } from "../../api";
 import { canManageOrgOidc } from "../../lib/rbac";
 
@@ -14,6 +24,37 @@ function parseCsvList(raw: string): string[] {
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
 }
+
+const IDP_PRESETS = [
+  {
+    id: "google",
+    label: "Google Workspace",
+    issuer: "https://accounts.google.com",
+    scopes: "openid profile email",
+    roleClaim: "groups",
+  },
+  {
+    id: "okta",
+    label: "Okta",
+    issuer: "https://<your-org>.okta.com/oauth2/default",
+    scopes: "openid profile email groups",
+    roleClaim: "groups",
+  },
+  {
+    id: "entra",
+    label: "Microsoft Entra ID",
+    issuer: "https://login.microsoftonline.com/<tenant-id>/v2.0",
+    scopes: "openid profile email",
+    roleClaim: "groups",
+  },
+  {
+    id: "auth0",
+    label: "Auth0",
+    issuer: "https://<your-domain>.us.auth0.com",
+    scopes: "openid profile email",
+    roleClaim: "https://handrail.app/roles",
+  },
+] as const;
 
 export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
   const canEdit = canManageOrgOidc(session);
@@ -35,9 +76,26 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
   const [mfaAcrText, setMfaAcrText] = useState("");
 
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<TestOrgOidcProviderResponse | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+
+  const origin =
+    typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://app.handrail.example";
+  const callbackUri = `${origin}/auth/oidc/callback`;
+
+  const copyValue = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(key);
+      window.setTimeout(() => setCopiedField((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      setCopiedField(null);
+    }
+  };
 
   const populateForm = useCallback((row: OrgOidcProviderInfo | null) => {
     setProvider(row);
@@ -75,6 +133,33 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
   useEffect(() => {
     void loadProvider();
   }, [loadProvider]);
+
+  const handleTestDiscovery = async () => {
+    if (!issuer.trim()) {
+      setActionErr("Enter an HTTPS OIDC Issuer URL before testing discovery.");
+      return;
+    }
+    setTesting(true);
+    setActionErr(null);
+    setTestResult(null);
+    try {
+      const res = await consoleApi.testOrgOidcProvider(session.tenant_id, {
+        issuer: issuer.trim(),
+        authorization_endpoint: authEndpoint.trim() || null,
+        token_endpoint: tokenEndpoint.trim() || null,
+        jwks_uri: jwksUri.trim() || null,
+      });
+      setTestResult(res);
+    } catch (error: unknown) {
+      setActionErr(
+        error instanceof ConsoleApiError
+          ? error.message
+          : "OIDC discovery failed. Confirm the issuer URL exposes /.well-known/openid-configuration."
+      );
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const handleSave = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -119,6 +204,7 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
     try {
       await consoleApi.deleteOrgOidcProvider(session.tenant_id);
       populateForm(null);
+      setTestResult(null);
       setConfirmRemove(false);
       setStatusMsg("Removed organization OIDC provider — active sessions issued by this IdP are now invalid.");
     } catch (error: unknown) {
@@ -154,12 +240,49 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
             Organization SSO (OIDC)
           </h2>
           <p className="text-[12px] text-ink-muted mt-0.5">
-            Dedicated 1:1 IdP binding with AES-256-GCM secret encryption and instant session revocation.
+            Dedicated 1:1 IdP binding with PKCE S256, AES-256-GCM secret encryption, and instant session revocation
           </p>
         </div>
         <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${statusPill.cls}`}>
           {loading ? "Loading…" : statusPill.label}
         </span>
+      </div>
+
+      {/* Copyable Callback URI & Active SSO Link */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
+        <div className="rounded-lg border border-hairline bg-surface-subtle px-3 py-2.5 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] text-ink-muted">Authorized Redirect URI (paste into your IdP)</div>
+            <div className="font-mono text-ink truncate mt-0.5">{callbackUri}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void copyValue("callback", callbackUri)}
+            className="btn-secondary h-7 px-2 text-[11px] shrink-0"
+          >
+            {copiedField === "callback" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+            {copiedField === "callback" ? "Copied" : "Copy"}
+          </button>
+        </div>
+
+        {provider?.enabled && (
+          <div className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[11px] text-status-ok">Direct Organization SSO Sign-In URL</div>
+              <div className="font-mono text-ink truncate mt-0.5">
+                {`${origin}/auth/oidc/start?org=${provider.org_slug}`}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyValue("ssoUrl", `${origin}/auth/oidc/start?org=${provider.org_slug}`)}
+              className="btn-secondary h-7 px-2 text-[11px] shrink-0"
+            >
+              {copiedField === "ssoUrl" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              {copiedField === "ssoUrl" ? "Copied" : "Copy"}
+            </button>
+          </div>
+        )}
       </div>
 
       {statusMsg && (
@@ -216,6 +339,29 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
         )
       ) : (
         <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+          {/* Quick Identity Provider Presets */}
+          <div className="space-y-1.5">
+            <div className="text-[11.5px] font-medium text-ink-muted">Quick-fill provider template</div>
+            <div className="flex flex-wrap gap-2">
+              {IDP_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    setIssuer(preset.issuer);
+                    setScopes(preset.scopes);
+                    setRoleClaim(preset.roleClaim);
+                    setTestResult(null);
+                    setActionErr(null);
+                  }}
+                  className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1.5 text-[12px] font-medium text-ink-secondary hover:border-border-strong hover:text-ink transition-colors"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
             <label className="block font-medium text-ink-secondary">
               Organization slug
@@ -235,7 +381,10 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
                 type="url"
                 required
                 value={issuer}
-                onChange={(e) => setIssuer(e.target.value)}
+                onChange={(e) => {
+                  setIssuer(e.target.value);
+                  setTestResult(null);
+                }}
                 placeholder="https://idp.acme.com"
                 className="field-input mt-1 font-mono"
               />
@@ -280,6 +429,25 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
               />
             </label>
           </div>
+
+          {testResult && (
+            <div
+              role="status"
+              className="rounded-lg border border-status-ok-border bg-status-ok-bg p-3 text-[12px] text-status-ok space-y-1.5"
+            >
+              <div className="font-medium flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  OIDC discovery verified ({testResult.jwks_reachable ? `${testResult.jwks_key_count} JWKS signing keys reachable` : "JWKS unreachable"})
+                </span>
+              </div>
+              <div className="font-mono text-[11px] text-ink-secondary space-y-0.5 break-all">
+                <div>authorize: {testResult.authorization_endpoint}</div>
+                <div>token: {testResult.token_endpoint}</div>
+                <div>jwks: {testResult.jwks_uri}</div>
+              </div>
+            </div>
+          )}
 
           <label className="flex items-start gap-2.5 text-[12px] text-ink-secondary cursor-pointer">
             <input
@@ -363,9 +531,20 @@ export function OrgOidcSettingsCard({ session }: { session: SessionInfo }) {
           </details>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button type="submit" disabled={saving} className="btn-primary">
-              {saving ? "Saving…" : "Save SSO Provider"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="submit" disabled={saving || testing} className="btn-primary">
+                {saving ? "Saving…" : "Save SSO Provider"}
+              </button>
+              <button
+                type="button"
+                disabled={saving || testing || !issuer.trim()}
+                onClick={() => void handleTestDiscovery()}
+                className="btn-secondary"
+              >
+                <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+                {testing ? "Testing…" : "Test OIDC Discovery"}
+              </button>
+            </div>
 
             {provider && !confirmRemove && (
               <button

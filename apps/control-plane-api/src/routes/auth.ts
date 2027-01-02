@@ -63,6 +63,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     requireHuman,
     csrfUserInfo,
     revokeHumanSession,
+    revokeAllUserSessions,
     resolveFreshSessionIssuedAtMs,
     assertAuthRateLimit,
   } = ctx;
@@ -92,9 +93,26 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/auth/oidc/discover", async (req) => {
     await assertAuthRateLimit(`oidc_discover:${req.ip}`, 30, 60_000);
-    const q = req.query as { email?: unknown };
+    const q = req.query as { email?: unknown; org?: unknown };
+    const rawOrg = typeof q.org === "string" ? q.org.trim().toLowerCase() : "";
+    if (rawOrg.length > 0) {
+      if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(rawOrg)) {
+        throw new HandrailError("INVALID_REQUEST", "Organization SSO slug must be 3-63 lowercase letters, digits, or hyphens");
+      }
+      const match = opts.store.lookupOrgOidcProviderBySlug
+        ? await opts.store.lookupOrgOidcProviderBySlug(rawOrg)
+        : null;
+      if (!match || !match.enabled) {
+        return { sso_enabled: false, org_slug: null };
+      }
+      return {
+        sso_enabled: true,
+        org_slug: match.org_slug,
+      };
+    }
+
     if (typeof q.email !== "string") {
-      throw new HandrailError("INVALID_REQUEST", "Valid email query parameter is required");
+      throw new HandrailError("INVALID_REQUEST", "Valid email or org query parameter is required");
     }
     const trimmed = q.email.trim().toLowerCase();
     const at = trimmed.lastIndexOf("@");
@@ -605,6 +623,18 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     await revokeHumanSession(req.cpSession, "logout");
     clearHumanSessionCookies(reply);
     return { loggedOut: true };
+  });
+
+  app.post("/auth/sessions/revoke-all", { preHandler: app.csrfProtection }, async (req, reply) => {
+    if (!req.cpSession.sessionId && !req.cpSession.userId && !req.cpSession.identityId) {
+      throw new HandrailError("UNAUTHENTICATED", "No active session to revoke");
+    }
+    if (req.cpSession.tenantId && req.cpSession.userId) {
+      await revokeAllUserSessions(req.cpSession.tenantId, req.cpSession.userId, "user_revoked_all_sessions");
+    }
+    await revokeHumanSession(req.cpSession, "user_revoked_all_sessions");
+    clearHumanSessionCookies(reply);
+    return { revoked: true };
   });
 
 }

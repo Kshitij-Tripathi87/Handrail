@@ -98,6 +98,98 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
     });
   });
 
+  it("SignInPage supports Create account live password checklist, password visibility toggle, and Company SSO org-slug lookup", async () => {
+    vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
+      oidc_enabled: false,
+      local_login_enabled: true,
+      local_registration_enabled: true,
+      production_mode: false,
+      production_approvals_enabled: false,
+      organization_membership_roles_enabled: true,
+    });
+    vi.spyOn(consoleApi, "health").mockResolvedValue({ status: "ok", plane: "control-plane" });
+    const slugSpy = vi
+      .spyOn(consoleApi, "discoverOrgOidcBySlug")
+      .mockResolvedValueOnce({ sso_enabled: true, org_slug: "veridian-sec" });
+
+    render(
+      <ThemeProvider>
+        <MemoryRouter initialEntries={["/"]}>
+          <SignInPage demoStatus={null} onSessionChange={vi.fn()} />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+
+    await screen.findByRole("tab", { name: "Create account" });
+    // Toggle sign-in password visibility
+    const signInPass = screen.getByLabelText("Password") as HTMLInputElement;
+    expect(signInPass.type).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(signInPass.type).toBe("text");
+
+    // Switch to Create account tab -> live password requirements list appears
+    fireEvent.click(screen.getByRole("tab", { name: "Create account" }));
+    expect(screen.getByRole("list", { name: "Password requirements" })).toBeTruthy();
+
+    // Switch to Company SSO tab -> org slug lookup resolves SSO redirect link
+    fireEvent.click(screen.getByRole("tab", { name: "Company SSO" }));
+    const ssoInput = screen.getByLabelText("Work email for organization SSO");
+    fireEvent.change(ssoInput, { target: { value: "veridian-sec" } });
+    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+
+    await waitFor(() => {
+      const link = screen.getByRole("link", { name: /Continue with veridian-sec SSO/i });
+      expect(link.getAttribute("href")).toBe("/auth/oidc/start?org=veridian-sec");
+    });
+    expect(slugSpy).toHaveBeenCalledWith("veridian-sec");
+  });
+
+  it("SettingsPage supports OIDC discovery testing, provider preset fill, and revoking all sessions", async () => {
+    vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
+      oidc_enabled: false,
+      local_login_enabled: true,
+      production_mode: false,
+      production_approvals_enabled: false,
+      organization_membership_roles_enabled: true,
+    });
+    vi.spyOn(consoleApi, "getOrgOidcProvider").mockResolvedValue({ provider: null });
+    const testSpy = vi.spyOn(consoleApi, "testOrgOidcProvider").mockResolvedValue({
+      ok: true,
+      issuer: "https://accounts.google.com",
+      authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      token_endpoint: "https://oauth2.googleapis.com/token",
+      jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+      jwks_reachable: true,
+      jwks_key_count: 2,
+    });
+    const revokeAllSpy = vi.spyOn(consoleApi, "revokeAllSessions").mockResolvedValue({ revoked: true });
+    const onSessionChange = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <SettingsPage session={ownerSession} demoStatus={null} onSessionChange={onSessionChange} />
+      </MemoryRouter>
+    );
+
+    await screen.findByRole("button", { name: "Google Workspace" });
+    fireEvent.click(screen.getByRole("button", { name: "Google Workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: /Test OIDC Discovery/i }));
+
+    await waitFor(() => {
+      expect(testSpy).toHaveBeenCalledWith(
+        ownerSession.tenant_id,
+        expect.objectContaining({ issuer: "https://accounts.google.com" })
+      );
+      expect(screen.getByText(/OIDC discovery verified \(2 JWKS signing keys reachable\)/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out all devices" }));
+    await waitFor(() => {
+      expect(revokeAllSpy).toHaveBeenCalledTimes(1);
+      expect(onSessionChange).toHaveBeenCalledWith(null);
+    });
+  });
+
   it("SettingsPage allows org_owner to configure, preserve encrypted secret on update, and remove org OIDC provider", async () => {
     vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
       oidc_enabled: true,
