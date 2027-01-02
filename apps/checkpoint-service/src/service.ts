@@ -335,6 +335,18 @@ export class CheckpointService {
       const persistedCheck = await this.verifyPersistedSignedTreeHead(batch);
       if (!persistedCheck.ok) {
         this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
+        console.error(
+          JSON.stringify({
+            ts: this.now().toISOString(),
+            service: "handrail-checkpoint-service",
+            event: "checkpoint_fork_detected",
+            severity: "CRITICAL",
+            log_id: batch.logId,
+            batch_id: batch.batchId,
+            tree_size: batch.treeSize,
+            reason: `SIGNED_STH_INTEGRITY_FAILED: ${persistedCheck.reason}`,
+          })
+        );
         const cas = await this.updateBatchCas({
           batchId: batch.batchId,
           expectedState: batch.state,
@@ -479,6 +491,18 @@ export class CheckpointService {
             err.code === "WITNESS_CONSISTENCY_FAILED")
         ) {
           this.telemetry?.inc("handrail_checkpoint_fork_detected_total", 1);
+          console.error(
+            JSON.stringify({
+              ts: this.now().toISOString(),
+              service: "handrail-checkpoint-service",
+              event: "checkpoint_fork_detected",
+              severity: "CRITICAL",
+              log_id: batch.logId,
+              batch_id: batch.batchId,
+              tree_size: batch.treeSize,
+              reason: `${err.code}: ${reason}`,
+            })
+          );
           const cas = await this.updateBatchCas({
             batchId: batch.batchId,
             expectedState: batch.state,

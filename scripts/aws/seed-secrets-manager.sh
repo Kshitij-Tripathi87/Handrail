@@ -68,6 +68,7 @@ if [ "$ACCOUNT" = "a" ]; then
   upsert_secret_string "${PREFIX}/cookie_secret" "$(openssl rand -hex 32)"
   upsert_secret_string "${PREFIX}/csrf_secret" "$(openssl rand -hex 32)"
   upsert_secret_string "${PREFIX}/notification_key_hex" "$(openssl rand -hex 32)"
+  upsert_secret_string "${PREFIX}/oidc_secret_encryption_key" "$(openssl rand -hex 32)"
   upsert_secret_string "${PREFIX}/signing_private_key" "$(cat "${TMP_DIR}/cp_signing_private.pem")"
   upsert_secret_string "${PREFIX}/signing_public_key" "$(cat "${TMP_DIR}/cp_signing_public.pem")"
   upsert_secret_string "${PREFIX}/checkpoint_service_token" "$(openssl rand -hex 32)"

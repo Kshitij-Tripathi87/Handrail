@@ -103,13 +103,14 @@ variable "email_from" {
 
 variable "secret_arns" {
   type = object({
-    database_url             = string
-    cookie_secret            = string
-    csrf_secret              = string
-    signing_private_key      = string
-    signing_public_key       = string
-    notification_key_hex     = string
-    checkpoint_service_token = string
+    database_url               = string
+    cookie_secret              = string
+    csrf_secret                = string
+    signing_private_key        = string
+    signing_public_key         = string
+    notification_key_hex       = string
+    oidc_secret_encryption_key = string
+    checkpoint_service_token   = string
   })
   description = "AWS Secrets Manager ARNs for runtime secrets (values never stored in Terraform state)"
 }
@@ -251,6 +252,7 @@ module "api" {
     NODE_ENV                               = "production"
     PORT                                   = "3000"
     HANDRAIL_COOKIE_SECURE                 = "true"
+    HANDRAIL_ALLOW_PRODUCTION_APPROVALS    = "false"
     HANDRAIL_NOTIFICATION_PROVIDER         = "https_email_relay"
     HANDRAIL_EMAIL_RELAY_URL               = var.email_relay_url
     HANDRAIL_EMAIL_FROM                    = var.email_from
@@ -261,12 +263,13 @@ module "api" {
   }
 
   secrets = {
-    DATABASE_URL                 = var.secret_arns.database_url
-    COOKIE_SECRET                = var.secret_arns.cookie_secret
-    CSRF_SECRET                  = var.secret_arns.csrf_secret
-    HANDRAIL_SIGNING_PRIVATE_KEY = var.secret_arns.signing_private_key
-    HANDRAIL_SIGNING_PUBLIC_KEY  = var.secret_arns.signing_public_key
-    HANDRAIL_NOTIFICATION_KEY_HEX = var.secret_arns.notification_key_hex
+    DATABASE_URL                        = var.secret_arns.database_url
+    COOKIE_SECRET                       = var.secret_arns.cookie_secret
+    CSRF_SECRET                         = var.secret_arns.csrf_secret
+    HANDRAIL_SIGNING_PRIVATE_KEY        = var.secret_arns.signing_private_key
+    HANDRAIL_SIGNING_PUBLIC_KEY         = var.secret_arns.signing_public_key
+    HANDRAIL_NOTIFICATION_KEY_HEX       = var.secret_arns.notification_key_hex
+    HANDRAIL_OIDC_SECRET_ENCRYPTION_KEY = var.secret_arns.oidc_secret_encryption_key
   }
 }
 

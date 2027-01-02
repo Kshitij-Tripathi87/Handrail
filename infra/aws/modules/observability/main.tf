@@ -121,6 +121,65 @@ resource "aws_cloudwatch_metric_alarm" "evidence_tamper_alarm" {
   tags                = var.tags
 }
 
+resource "aws_cloudwatch_log_metric_filter" "worker_tick_errors" {
+  count          = var.workers_log_group_name != null ? 1 : 0
+  name           = "${var.name_prefix}-worker-tick-error-filter"
+  pattern        = "{ $.event = \"worker_tick_error\" }"
+  log_group_name = var.workers_log_group_name
+
+  metric_transformation {
+    name      = "WorkerTickErrors"
+    namespace = "Handrail/Operations"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "worker_tick_errors_alarm" {
+  count               = var.workers_log_group_name != null ? 1 : 0
+  alarm_name          = "${var.name_prefix}-worker-tick-errors"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  metric_name         = "WorkerTickErrors"
+  namespace           = "Handrail/Operations"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 3
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "Control Plane background workers experienced repeated tick failures (sweeper/coordinator/reconciler)"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  tags                = var.tags
+}
+
+resource "aws_cloudwatch_log_metric_filter" "checkpoint_fork_detected" {
+  count          = var.checkpoint_log_group_name != null ? 1 : 0
+  name           = "${var.name_prefix}-checkpoint-fork-detected-filter"
+  pattern        = "{ $.event = \"checkpoint_fork_detected\" }"
+  log_group_name = var.checkpoint_log_group_name
+
+  metric_transformation {
+    name      = "CheckpointForkDetected"
+    namespace = "Handrail/Security"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "checkpoint_fork_detected_alarm" {
+  count               = var.checkpoint_log_group_name != null ? 1 : 0
+  alarm_name          = "${var.name_prefix}-P0-CRITICAL-checkpoint-fork-detected"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "CheckpointForkDetected"
+  namespace           = "Handrail/Security"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "P0 CRITICAL: Account B Checkpoint Service detected a Merkle fork, rollback, or corrupted STH and froze the log (WP-R4)"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  tags                = var.tags
+}
+
 resource "aws_cloudwatch_dashboard" "this" {
   dashboard_name = "${var.name_prefix}-slo-dashboard"
   dashboard_body = jsonencode({

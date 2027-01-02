@@ -27,11 +27,12 @@ email_from      = "no-reply@handrail.example"
 
 # AWS Secrets Manager ARNs printed by scripts/aws/seed-secrets-manager.sh --account=a
 secret_arns = {
-  database_url             = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/database_url-XXXXXX"
-  cookie_secret            = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/cookie_secret-XXXXXX"
-  csrf_secret              = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/csrf_secret-XXXXXX"
-  signing_private_key      = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_private_key-XXXXXX"
-  signing_public_key       = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_public_key-XXXXXX"
-  notification_key_hex     = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/notification_key_hex-XXXXXX"
-  checkpoint_service_token = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/checkpoint_service_token-XXXXXX"
+  database_url               = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/database_url-XXXXXX"
+  cookie_secret              = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/cookie_secret-XXXXXX"
+  csrf_secret                = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/csrf_secret-XXXXXX"
+  signing_private_key        = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_private_key-XXXXXX"
+  signing_public_key         = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/signing_public_key-XXXXXX"
+  notification_key_hex       = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/notification_key_hex-XXXXXX"
+  oidc_secret_encryption_key = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/oidc_secret_encryption_key-XXXXXX"
+  checkpoint_service_token   = "arn:aws:secretsmanager:ap-south-1:111122223333:secret:handrail/pilot/acct-a/checkpoint_service_token-XXXXXX"
 }
