@@ -421,7 +421,7 @@ export function ExecutionInspector({
             <span>{proposal.id.slice(0, 12)}</span>
             <span>Policy v{proposal.policy_version}</span>
             <span>Rows: {snapshot?.row_count ?? "pending"}</span>
-            {policyDecision && <span className="text-ink font-medium">{policyDecision}</span>}
+            {policyDecision && <span className="text-ink font-medium">Policy decision: {policyDecision}</span>}
           </div>
         </div>
 
