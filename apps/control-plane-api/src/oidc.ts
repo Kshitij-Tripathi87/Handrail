@@ -222,7 +222,16 @@ export class OidcClient {
       throw new Error("HANDRAIL_OIDC_ISSUER host is blocked by SSRF policy");
     }
     const redirectUrl = new URL(config.redirectUri);
-    if ((redirectUrl.protocol !== "https:" && !config.allowHttpIssuer) || redirectUrl.username || redirectUrl.password || redirectUrl.hash) {
+    const isDevLoopbackRedirect =
+      process.env.NODE_ENV !== "production" &&
+      redirectUrl.protocol === "http:" &&
+      (redirectUrl.hostname === "127.0.0.1" || redirectUrl.hostname === "localhost");
+    if (
+      (redirectUrl.protocol !== "https:" && !config.allowHttpIssuer && !isDevLoopbackRedirect) ||
+      redirectUrl.username ||
+      redirectUrl.password ||
+      redirectUrl.hash
+    ) {
       throw new Error("HANDRAIL_OIDC_REDIRECT_URI must be a clean HTTPS redirect URI");
     }
     this.fetchImpl = config.fetchFn ?? fetch;
@@ -524,7 +533,9 @@ export class OidcClient {
       mfaVerifiedViaIdp,
       syntheticDemoMfa: isSyntheticDemoMfa,
       groups,
-      email: typeof payload.email === "string" ? payload.email : undefined,
+      email: typeof payload.email === "string" && payload.email.trim().length > 0
+        ? payload.email.trim().toLowerCase()
+        : undefined,
       emailVerified: payload.email_verified === true,
       mfaVerifiedAtMs: mfaVerifiedViaIdp && typeof payload.auth_time === "number"
         ? payload.auth_time * 1000

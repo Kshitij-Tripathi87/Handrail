@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Clock, Lock, RefreshCw, ShieldAlert } from "lucide-react";
+import { Clock, RefreshCw } from "lucide-react";
 import {
   consoleApi,
   ConsoleApiError,
@@ -223,26 +223,6 @@ export function ApprovalsPage({
           </button>
         }
       />
-
-      {demoStatus?.enabled ? (
-        <div className="rounded-xl border border-status-warn-border bg-status-warn-bg px-4 py-2.5 text-[12.5px] text-status-warn flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 shrink-0" strokeWidth={1.5} />
-          <span>
-            <strong className="font-medium">Synthetic demo queue:</strong> Proposals target disposable local rows only. Gate G7 remains disabled.
-          </span>
-        </div>
-      ) : (
-        <div className="rounded-xl border border-status-info-border bg-status-info-bg px-4 py-2.5 text-[12.5px] text-status-info flex items-center gap-2">
-          <Lock className="w-4 h-4 shrink-0" strokeWidth={1.5} />
-          <span>
-            <strong className="font-medium">Shadow-only mode:</strong> Customer proposals are evaluated in{" "}
-            <Link to="/actions" className="underline font-medium">
-              Proposals &amp; Executions
-            </Link>{" "}
-            with zero target mutations.
-          </span>
-        </div>
-      )}
 
       {!canReview && (
         <div className="rounded-xl border border-hairline bg-surface-subtle px-4 py-2.5 text-[12.5px] text-ink-secondary">

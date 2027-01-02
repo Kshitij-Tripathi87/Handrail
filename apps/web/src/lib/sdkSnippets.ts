@@ -114,3 +114,30 @@ curl -sS -X POST '${shellSingleQuoteEscape(endpoint)}' \\
   -H 'Content-Type: application/json' \\
   -d '${shellSingleQuoteEscape(payload)}'`;
 }
+
+export function buildMcpConfigSnippet(ctx: QuickstartContext): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        handrail: {
+          command: "node",
+          args: ["packages/mcp-server/dist/cli.js"],
+          env: {
+            HANDRAIL_BASE_URL: ctx.baseUrl,
+            HANDRAIL_TOKEN: "${HANDRAIL_TOKEN}",
+            HANDRAIL_ENVIRONMENT: ctx.environmentName,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+export function buildMcpVerifySnippet(ctx: QuickstartContext): string {
+  return `# Verify agent sign-in before starting your MCP client:
+HANDRAIL_BASE_URL='${shellSingleQuoteEscape(ctx.baseUrl)}' \\
+HANDRAIL_TOKEN="\${HANDRAIL_TOKEN:?Set HANDRAIL_TOKEN}" \\
+node packages/mcp-server/dist/cli.js --verify`;
+}

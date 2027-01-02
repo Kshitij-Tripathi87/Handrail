@@ -1005,6 +1005,34 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async rebindTenantMembershipIdentity(params: {
+    tenantId: string;
+    userId: string;
+    expectedFromIdentityId: string;
+    toIdentityId: string;
+    nowIso: string;
+  }): Promise<boolean> {
+    return this.runInTenantTx(params.tenantId, async (client) => {
+      try {
+        const res = await client.query(
+          `UPDATE identity_memberships
+           SET identity_id = $4, updated_at = $5
+           WHERE tenant_id = $1 AND user_id = $2 AND identity_id = $3 AND status = 'active'`,
+          [params.tenantId, params.userId, params.expectedFromIdentityId, params.toIdentityId, params.nowIso]
+        );
+        return (res.rowCount ?? 0) === 1;
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "code" in error && error.code === "23505") {
+          throw new HandrailError(
+            "STATE_CONFLICT",
+            "Federated identity is already linked to another tenant membership"
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
   async getActiveFederatedIdentityMembership(
     tenantId: string,
     identityId: string

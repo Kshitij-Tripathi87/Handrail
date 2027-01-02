@@ -1,20 +1,14 @@
 import {
   Activity,
-  Bell,
   Bot,
-  CreditCard,
-  FileCheck2,
   GitBranch,
   LayoutDashboard,
-  Server,
-  Settings,
   Shield,
   ShieldCheck,
-  Users,
   type LucideIcon,
 } from "lucide-react";
 
-export type NavSectionName = "Operations" | "Infrastructure" | "Governance" | "Admin";
+export type NavSectionName = "Console";
 
 export interface NavSubTab {
   to: string;
@@ -33,123 +27,50 @@ export interface ConsoleNavItem {
   subTabs?: readonly NavSubTab[];
 }
 
-export const NAV_SECTIONS: readonly NavSectionName[] = [
-  "Operations",
-  "Infrastructure",
-  "Governance",
-  "Admin",
-];
+export const NAV_SECTIONS: readonly NavSectionName[] = ["Console"];
 
 export const CONSOLE_NAV_ITEMS: readonly ConsoleNavItem[] = [
-  // Operations (4)
   {
     id: "overview",
     to: "/",
     label: "Overview",
-    section: "Operations",
+    section: "Console",
     icon: LayoutDashboard,
-    keywords: ["command center", "kpis", "health", "summary", "home", "dashboard"],
+    keywords: ["kpis", "health", "summary", "home", "dashboard"],
   },
   {
     id: "approvals",
     to: "/approvals",
     label: "Approvals",
-    section: "Operations",
+    section: "Console",
     icon: ShieldCheck,
-    keywords: ["review", "approve", "reject", "queue", "mfa", "exact action"],
+    keywords: ["review", "approve", "reject", "queue", "mfa"],
   },
   {
     id: "proposals",
     to: "/proposals",
     aliases: ["/actions"],
     label: "Proposals",
-    section: "Operations",
+    section: "Console",
     icon: Activity,
-    keywords: ["actions", "proposals", "executions", "trace", "diff", "ledger", "reconciliation", "undo"],
+    keywords: ["actions", "proposals", "executions", "diff", "ledger", "evidence"],
   },
-  {
-    id: "alerts",
-    to: "/alerts",
-    aliases: ["/incidents", "/recovery"],
-    label: "Alerts & Incidents",
-    section: "Operations",
-    icon: Bell,
-    keywords: ["alerts", "incidents", "signals", "attention", "dead letter", "recovery", "investigation"],
-    subTabs: [
-      { to: "/alerts", label: "Alerts" },
-      { to: "/incidents", label: "Incidents" },
-      { to: "/recovery", label: "Recovery" },
-    ],
-  },
-  // Infrastructure (2)
   {
     id: "agents",
     to: "/agents",
+    aliases: ["/systems"],
     label: "Agents & Edge",
-    section: "Infrastructure",
+    section: "Console",
     icon: Bot,
-    keywords: ["agents", "sdk", "mcp", "tokens", "delegations", "edge"],
+    keywords: ["agents", "mcp", "sdk", "tokens", "edge", "environments"],
   },
-  {
-    id: "systems",
-    to: "/systems",
-    aliases: ["/integrations"],
-    label: "Systems & Integrations",
-    section: "Infrastructure",
-    icon: Server,
-    keywords: ["systems", "environments", "integrations", "edge", "kill switch", "postgresql", "mysql", "mcp", "connectors"],
-    subTabs: [
-      { to: "/systems", label: "Environments" },
-      { to: "/integrations", label: "Integrations" },
-    ],
-  },
-  // Governance (2)
   {
     id: "policies",
     to: "/policies",
     label: "Policies",
-    section: "Governance",
+    section: "Console",
     icon: Shield,
-    keywords: ["rules", "simulate", "publish", "authorization", "deterministic", "versions", "diff"],
-  },
-  {
-    id: "evidence",
-    to: "/evidence",
-    aliases: ["/activity"],
-    label: "Evidence & Audit",
-    section: "Governance",
-    icon: FileCheck2,
-    keywords: ["five truths", "bundle", "checkpoint", "witness", "offline verifier", "merkle", "audit", "activity", "events", "log"],
-    subTabs: [
-      { to: "/evidence", label: "Verification" },
-      { to: "/activity", label: "Audit log" },
-    ],
-  },
-  // Admin (3)
-  {
-    id: "team",
-    to: "/team",
-    aliases: ["/organization", "/invitations/accept"],
-    label: "Team & Access",
-    section: "Admin",
-    icon: Users,
-    keywords: ["organization", "members", "invitations", "roles", "rbac", "sso"],
-  },
-  {
-    id: "billing",
-    to: "/billing",
-    label: "Billing",
-    section: "Admin",
-    icon: CreditCard,
-    keywords: ["usage", "subscription", "seats", "quota", "invoices", "plan", "razorpay"],
-  },
-  {
-    id: "settings",
-    to: "/settings",
-    label: "Settings",
-    section: "Admin",
-    icon: Settings,
-    keywords: ["session", "security", "webhooks", "retention", "preferences", "theme"],
+    keywords: ["rules", "simulate", "publish", "authorization", "versions", "diff"],
   },
 ];
 

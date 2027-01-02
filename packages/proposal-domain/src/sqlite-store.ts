@@ -3089,6 +3089,41 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     });
   }
 
+  async rebindTenantMembershipIdentity(params: {
+    tenantId: string;
+    userId: string;
+    expectedFromIdentityId: string;
+    toIdentityId: string;
+    nowIso: string;
+  }): Promise<boolean> {
+    this.assertIdentitySchema();
+    return this.runInTx(() => {
+      const targetTaken = this.db
+        .prepare(`SELECT user_id FROM identity_memberships WHERE tenant_id = ? AND identity_id = ?`)
+        .get(params.tenantId, params.toIdentityId) as { user_id: string } | undefined;
+      if (targetTaken && targetTaken.user_id !== params.userId) {
+        throw new HandrailError(
+          "STATE_CONFLICT",
+          "Federated identity is already linked to another tenant membership"
+        );
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE identity_memberships
+           SET identity_id = ?, updated_at = ?
+           WHERE tenant_id = ? AND user_id = ? AND identity_id = ? AND status = 'active'`
+        )
+        .run(
+          params.toIdentityId,
+          params.nowIso,
+          params.tenantId,
+          params.userId,
+          params.expectedFromIdentityId
+        );
+      return Number(res.changes) === 1;
+    });
+  }
+
   async getActiveFederatedIdentityMembership(
     tenantId: string,
     identityId: string,

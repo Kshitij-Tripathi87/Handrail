@@ -132,7 +132,7 @@ export interface ControlPlaneRouteContext {
   telemetry: HandrailTelemetry;
   wakeupHub: OutboxWakeupHub;
   oidcClient: OidcClient | null;
-  resolveOidcClientForRequest: (params?: { orgSlug?: string; tenantId?: string }) => Promise<{
+  resolveOidcClientForRequest: (params?: { orgSlug?: string; tenantId?: string; requestOrigin?: string }) => Promise<{
     client: OidcClient;
     issuer: string;
     tenantId: string;

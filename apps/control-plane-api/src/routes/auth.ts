@@ -32,6 +32,12 @@ const LocalRegisterRequestSchema = z
   })
   .strict();
 
+const AuthIdentifyRequestSchema = z
+  .object({
+    identifier: z.string().trim().min(2).max(320),
+  })
+  .strict();
+
 function assertStrongPassword(email: string, password: string): void {
   if (password.length < 12 || password.length > 128) {
     throw new HandrailError("INVALID_REQUEST", "Password must be between 12 and 128 characters");
@@ -52,6 +58,21 @@ function assertStrongPassword(email: string, password: string): void {
   }
 }
 
+const LOOPBACK_HOST_PATTERN = /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
+
+function wantsHtmlRedirect(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader) return false;
+  const lower = acceptHeader.toLowerCase();
+  return lower.includes("text/html") && !lower.includes("application/json");
+}
+
+function resolveDevLoopbackOrigin(hostHeader: string | undefined): string | undefined {
+  if (process.env.NODE_ENV === "production" || !hostHeader) return undefined;
+  const trimmed = hostHeader.trim();
+  if (!LOOPBACK_HOST_PATTERN.test(trimmed)) return undefined;
+  return `http://${trimmed}`;
+}
+
 export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteContext): void {
   const {
     opts,
@@ -63,6 +84,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     requireHuman,
     csrfUserInfo,
     revokeHumanSession,
+    revokeAllUserSessions,
     resolveFreshSessionIssuedAtMs,
     assertAuthRateLimit,
   } = ctx;
@@ -92,9 +114,26 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
 
   app.get("/auth/oidc/discover", async (req) => {
     await assertAuthRateLimit(`oidc_discover:${req.ip}`, 30, 60_000);
-    const q = req.query as { email?: unknown };
+    const q = req.query as { email?: unknown; org?: unknown };
+    const rawOrg = typeof q.org === "string" ? q.org.trim().toLowerCase() : "";
+    if (rawOrg.length > 0) {
+      if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(rawOrg)) {
+        throw new HandrailError("INVALID_REQUEST", "Organization SSO slug must be 3-63 lowercase letters, digits, or hyphens");
+      }
+      const match = opts.store.lookupOrgOidcProviderBySlug
+        ? await opts.store.lookupOrgOidcProviderBySlug(rawOrg)
+        : null;
+      if (!match || !match.enabled) {
+        return { sso_enabled: false, org_slug: null };
+      }
+      return {
+        sso_enabled: true,
+        org_slug: match.org_slug,
+      };
+    }
+
     if (typeof q.email !== "string") {
-      throw new HandrailError("INVALID_REQUEST", "Valid email query parameter is required");
+      throw new HandrailError("INVALID_REQUEST", "Valid email or org query parameter is required");
     }
     const trimmed = q.email.trim().toLowerCase();
     const at = trimmed.lastIndexOf("@");
@@ -114,19 +153,106 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     };
   });
 
+  app.post("/auth/identify", async (req) => {
+    await assertAuthRateLimit(`auth_identify:${req.ip}`, 30, 60_000);
+    const parsed = AuthIdentifyRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Enter a valid work email or organization slug");
+    }
+    const raw = parsed.data.identifier.trim().toLowerCase();
+    const isProd = process.env.NODE_ENV === "production";
+
+    if (!raw.includes("@")) {
+      if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(raw)) {
+        throw new HandrailError("INVALID_REQUEST", "Enter a valid work email or organization slug");
+      }
+      const match = opts.store.lookupOrgOidcProviderBySlug
+        ? await opts.store.lookupOrgOidcProviderBySlug(raw)
+        : null;
+      if (match && match.enabled) {
+        return {
+          identifier_kind: "org_slug" as const,
+          sso_enabled: true,
+          org_slug: match.org_slug,
+          next_step: "sso" as const,
+        };
+      }
+      return {
+        identifier_kind: "org_slug" as const,
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "sso_unavailable" as const,
+      };
+    }
+
+    const emailCheck = z.string().email().safeParse(raw);
+    if (!emailCheck.success) {
+      throw new HandrailError("INVALID_REQUEST", "Enter a valid work email address");
+    }
+    const domain = raw.slice(raw.lastIndexOf("@") + 1);
+    const ssoMatch = opts.store.discoverOrgOidcProviderByEmailDomain
+      ? await opts.store.discoverOrgOidcProviderByEmailDomain(domain)
+      : null;
+
+    if (ssoMatch) {
+      return {
+        identifier_kind: "email" as const,
+        sso_enabled: true,
+        org_slug: ssoMatch.org_slug,
+        next_step: "sso" as const,
+      };
+    }
+
+    if (isProd) {
+      return {
+        identifier_kind: "email" as const,
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "sso_unavailable" as const,
+      };
+    }
+
+    const existingCred = opts.store.getLocalDevCredentialByEmail
+      ? await opts.store.getLocalDevCredentialByEmail(raw)
+      : null;
+    return {
+      identifier_kind: "email" as const,
+      sso_enabled: false,
+      org_slug: null,
+      next_step: existingCred ? ("signin" as const) : ("register" as const),
+    };
+  });
+
   app.get("/auth/oidc/start", async (req, reply) => {
     await assertAuthRateLimit(`oidc_start:${req.ip}`, 30, 60_000);
     const q = req.query as { return_to?: unknown; org?: unknown; tenant_id?: unknown };
     const orgSlug = typeof q.org === "string" && q.org.trim().length > 0 ? q.org.trim() : undefined;
     const tenantId = typeof q.tenant_id === "string" && q.tenant_id.trim().length > 0 ? q.tenant_id.trim() : undefined;
-    const resolved = await resolveOidcClientForRequest({ orgSlug, tenantId });
+    const requestOrigin = resolveDevLoopbackOrigin(req.headers.host);
+    let resolved: Awaited<ReturnType<typeof resolveOidcClientForRequest>>;
+    try {
+      resolved = await resolveOidcClientForRequest({ orgSlug, tenantId, requestOrigin });
+    } catch (err) {
+      if (wantsHtmlRedirect(req.headers.accept)) {
+        return reply.redirect("/?auth_error=sso_not_configured");
+      }
+      throw err;
+    }
     const tx = createPkceTransaction(
       clockNow(),
       undefined,
       sanitizeReturnToPath(q.return_to),
       resolved.perOrg ? { tenantId: resolved.tenantId, providerIssuer: resolved.issuer } : undefined
     );
-    const authUrl = await resolved.client.buildAuthorizationUrl(tx);
+    let authUrl: string;
+    try {
+      authUrl = await resolved.client.buildAuthorizationUrl(tx);
+    } catch (err) {
+      if (wantsHtmlRedirect(req.headers.accept)) {
+        return reply.redirect("/?auth_error=sso_failed");
+      }
+      throw err;
+    }
     reply.setCookie("handrail_oidc_tx", JSON.stringify(tx), {
       path: "/auth/oidc",
       httpOnly: true,
@@ -148,7 +274,8 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         : req.cpSession?.issuer && req.cpSession.issuer !== opts.oidc?.issuer
           ? req.cpSession.tenantId
           : undefined;
-    const resolved = await resolveOidcClientForRequest({ orgSlug, tenantId });
+    const requestOrigin = resolveDevLoopbackOrigin(req.headers.host);
+    const resolved = await resolveOidcClientForRequest({ orgSlug, tenantId, requestOrigin });
     const tx = createPkceTransaction(
       clockNow(),
       undefined,
@@ -172,10 +299,20 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     const q = req.query as { code?: unknown; state?: unknown; error?: unknown };
     const rawTx = req.cookies?.["handrail_oidc_tx"];
     reply.clearCookie("handrail_oidc_tx", { path: "/auth/oidc" });
+    const browserHtml = wantsHtmlRedirect(req.headers.accept);
+    const failCallback = (err: HandrailError, browserCode: string) => {
+      if (browserHtml) {
+        return reply.redirect(`/?auth_error=${browserCode}`);
+      }
+      throw err;
+    };
 
     if (q.error) {
       // Do not reflect provider-controlled error strings into the console response.
-      throw new HandrailError("UNAUTHENTICATED", "Sign-in was cancelled or rejected by the identity provider");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "Sign-in was cancelled or rejected by the identity provider"),
+        "sso_cancelled"
+      );
     }
     if (
       typeof q.code !== "string" ||
@@ -183,43 +320,89 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       q.code.length > 4096 ||
       typeof q.state !== "string"
     ) {
-      throw new HandrailError("INVALID_REQUEST", "OIDC callback requires a valid authorization code and state");
+      return failCallback(
+        new HandrailError("INVALID_REQUEST", "OIDC callback requires a valid authorization code and state"),
+        "sso_failed"
+      );
     }
     if (!rawTx) {
-      throw new HandrailError("UNAUTHENTICATED", "Missing OIDC PKCE transaction cookie");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "Missing OIDC PKCE transaction cookie"),
+        "sso_expired"
+      );
     }
     const unsignedTx = req.unsignCookie(rawTx);
     if (!unsignedTx.valid || !unsignedTx.value) {
-      throw new HandrailError("UNAUTHENTICATED", "Invalid OIDC PKCE transaction signature");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "Invalid OIDC PKCE transaction signature"),
+        "sso_expired"
+      );
     }
 
     let parsedTx: unknown;
     try {
       parsedTx = JSON.parse(unsignedTx.value) as unknown;
     } catch {
-      throw new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "Malformed OIDC PKCE transaction cookie"),
+        "sso_expired"
+      );
     }
     if (!isValidOidcPkceTransaction(parsedTx, clockNow())) {
-      throw new HandrailError("UNAUTHENTICATED", "OIDC PKCE transaction is malformed or expired");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "OIDC PKCE transaction is malformed or expired"),
+        "sso_expired"
+      );
     }
     const tx = parsedTx;
     if (!timingSafeStringEqual(tx.state, q.state)) {
-      throw new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "OIDC state mismatch or expired login transaction"),
+        "sso_expired"
+      );
     }
 
-    const resolved = tx.tenantId
-      ? await resolveOidcClientForRequest({ tenantId: tx.tenantId })
-      : await resolveOidcClientForRequest();
+    const requestOrigin = resolveDevLoopbackOrigin(req.headers.host);
+    let resolved: Awaited<ReturnType<typeof resolveOidcClientForRequest>>;
+    try {
+      resolved = tx.tenantId
+        ? await resolveOidcClientForRequest({ tenantId: tx.tenantId, requestOrigin })
+        : await resolveOidcClientForRequest({ requestOrigin });
+    } catch (err) {
+      if (browserHtml) return reply.redirect("/?auth_error=sso_not_configured");
+      throw err;
+    }
     if (tx.providerIssuer && resolved.issuer !== tx.providerIssuer) {
-      throw new HandrailError("UNAUTHENTICATED", "Organization OIDC provider changed during authentication; retry sign-in");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "Organization OIDC provider changed during authentication; retry sign-in"),
+        "sso_failed"
+      );
     }
 
-    const { idToken } = await resolved.client.exchangeAuthorizationCode(q.code, tx.codeVerifier);
-    const principal = await resolved.client.verifyIdToken(idToken, tx.nonce);
+    let principal: Awaited<ReturnType<typeof resolved.client.verifyIdToken>>;
+    try {
+      const { idToken } = await resolved.client.exchangeAuthorizationCode(q.code, tx.codeVerifier);
+      principal = await resolved.client.verifyIdToken(idToken, tx.nonce);
+    } catch (err) {
+      if (err instanceof HandrailError) {
+        return failCallback(err, err.code === "FORBIDDEN" ? "sso_no_access" : "sso_failed");
+      }
+      if (browserHtml) return reply.redirect("/?auth_error=sso_failed");
+      throw err;
+    }
 
-    const existingUser = await opts.store.getUserBySubject(principal.tenantId, principal.sub);
+    const normalizedEmail = principal.email?.trim().toLowerCase();
+    let existingUser = await opts.store.getUserBySubject(principal.tenantId, principal.sub);
+    if (!existingUser && resolved.perOrg && principal.emailVerified && normalizedEmail) {
+      // Strictly tenant-scoped verified-email linking for per-org SSO so existing
+      // org owners/members created via email can authenticate through their org IdP.
+      existingUser = await opts.store.getUserBySubject(principal.tenantId, normalizedEmail);
+    }
     if (existingUser && existingUser.status !== "active") {
-      throw new HandrailError("UNAUTHENTICATED", "User account inactive or revoked");
+      return failCallback(
+        new HandrailError("UNAUTHENTICATED", "User account inactive or revoked"),
+        "sso_no_access"
+      );
     }
 
     let sessionUserId: string | undefined = existingUser?.id ?? principal.sub;
@@ -251,16 +434,52 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
       });
       const identityId = await findIdentityId.call(opts.store, resolved.issuer, principal.sub);
       if (!identityId) {
-        throw new HandrailError("UNAUTHENTICATED", "Federated identity is disabled or not active");
+        return failCallback(
+          new HandrailError("UNAUTHENTICATED", "Federated identity is disabled or not active"),
+          "sso_no_access"
+        );
       }
       sessionIdentityId = identityId;
 
-      // Preserve pre-provisioned users during migration: only an exact existing
-      // issuer subject under this configured tenant is linked automatically.
-      if (existingUser) {
-        await linkMembership.call(opts.store, principal.tenantId, identityId, existingUser.id);
-      }
       const nowIso = new Date(clockNow()).toISOString();
+      // Preserve pre-provisioned users during migration: link exact existing subject,
+      // or cleanly upgrade a local-dev email membership into the org's verified OIDC IdP
+      // via compare-and-swap (never overwriting another real federated IdP).
+      if (existingUser) {
+        try {
+          await linkMembership.call(opts.store, principal.tenantId, identityId, existingUser.id);
+        } catch (err) {
+          let rebound = false;
+          if (
+            err instanceof HandrailError &&
+            err.code === "STATE_CONFLICT" &&
+            resolved.perOrg &&
+            principal.emailVerified &&
+            normalizedEmail &&
+            typeof opts.store.rebindTenantMembershipIdentity === "function"
+          ) {
+            const localDevIdentityId = await findIdentityId.call(opts.store, LOCAL_DEV_ISSUER, normalizedEmail);
+            const localVerifiedEmail = localDevIdentityId
+              ? (await opts.store.getIdentityVerifiedEmail?.(localDevIdentityId))?.trim().toLowerCase()
+              : null;
+            if (localDevIdentityId && localVerifiedEmail === normalizedEmail) {
+              rebound = await opts.store.rebindTenantMembershipIdentity({
+                tenantId: principal.tenantId,
+                userId: existingUser.id,
+                expectedFromIdentityId: localDevIdentityId,
+                toIdentityId: identityId,
+                nowIso,
+              });
+            }
+          }
+          if (!rebound) {
+            if (err instanceof HandrailError) {
+              return failCallback(err, "sso_no_access");
+            }
+            throw err;
+          }
+        }
+      }
       const membership = await getMembership.call(opts.store, principal.tenantId, identityId, nowIso);
       if (membership && membership.user.status === "active" && membership.roles.length > 0) {
         sessionUserId = membership.user.id;
@@ -270,9 +489,12 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
         // Per-org IdP logins NEVER leak or auto-switch into a different tenant.
         if (resolved.perOrg) {
           if (!principal.emailVerified) {
-            throw new HandrailError(
-              "FORBIDDEN",
-              "This federated identity has no active membership in the selected Handrail organization"
+            return failCallback(
+              new HandrailError(
+                "FORBIDDEN",
+                "This federated identity has no active membership in the selected Handrail organization"
+              ),
+              "sso_no_access"
             );
           }
         } else {
@@ -280,9 +502,12 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
             ? await opts.store.listIdentityOrganizations(identityId, nowIso)
             : [];
           if (orgs.length === 0 && !principal.emailVerified) {
-            throw new HandrailError(
-              "FORBIDDEN",
-              "This federated identity has no active membership in the selected Handrail organization"
+            return failCallback(
+              new HandrailError(
+                "FORBIDDEN",
+                "This federated identity has no active membership in the selected Handrail organization"
+              ),
+              "sso_no_access"
             );
           }
         }
@@ -605,6 +830,18 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     await revokeHumanSession(req.cpSession, "logout");
     clearHumanSessionCookies(reply);
     return { loggedOut: true };
+  });
+
+  app.post("/auth/sessions/revoke-all", { preHandler: app.csrfProtection }, async (req, reply) => {
+    if (!req.cpSession.sessionId && !req.cpSession.userId && !req.cpSession.identityId) {
+      throw new HandrailError("UNAUTHENTICATED", "No active session to revoke");
+    }
+    if (req.cpSession.tenantId && req.cpSession.userId) {
+      await revokeAllUserSessions(req.cpSession.tenantId, req.cpSession.userId, "user_revoked_all_sessions");
+    }
+    await revokeHumanSession(req.cpSession, "user_revoked_all_sessions");
+    clearHumanSessionCookies(reply);
+    return { revoked: true };
   });
 
 }

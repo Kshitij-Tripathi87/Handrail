@@ -16,6 +16,7 @@ import {
   consoleApi,
   ConsoleApiError,
   type AgentInfo,
+  type AgentWhoamiInfo,
   type DelegationInfo,
   type EdgeCredentialInfo,
   type EdgeGatewayInfo,
@@ -37,7 +38,13 @@ import {
 } from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection, type EdgeConnectionAssessment } from "../lib/edgeStatus";
 import { canManageAgents, canManageSecurity } from "../lib/rbac";
-import { buildCurlQuickstart, buildPythonQuickstart, buildTypeScriptQuickstart } from "../lib/sdkSnippets";
+import {
+  buildCurlQuickstart,
+  buildMcpConfigSnippet,
+  buildMcpVerifySnippet,
+  buildPythonQuickstart,
+  buildTypeScriptQuickstart,
+} from "../lib/sdkSnippets";
 
 function edgeBadgeClass(tone: EdgeConnectionAssessment["tone"]): string {
   switch (tone) {
@@ -63,8 +70,9 @@ export function AgentsPage({
 }) {
   const [query] = useSearchParams();
   const requestedEnv = query.get("environment");
+  const requestedTab = query.get("tab") === "edges" ? "edges" : "agents";
 
-  const [sectionTab, setSectionTab] = useState<"agents" | "edges">("agents");
+  const [sectionTab, setSectionTab] = useState<"agents" | "edges">(requestedTab);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [delegations, setDelegations] = useState<DelegationInfo[]>([]);
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
@@ -76,8 +84,26 @@ export function AgentsPage({
   const [clientId, setClientId] = useState("");
   const [envId, setEnvId] = useState("");
   const [ttlDays, setTtlDays] = useState(30);
-  const [sdkTab, setSdkTab] = useState<"typescript" | "python" | "curl">("typescript");
+  const [sdkTab, setSdkTab] = useState<"typescript" | "mcp" | "python" | "curl">("typescript");
   const [tokenCopied, setTokenCopied] = useState(false);
+
+  const [newEnvName, setNewEnvName] = useState("");
+  const [newEnvWriteEnabled, setNewEnvWriteEnabled] = useState(false);
+  const [creatingEnv, setCreatingEnv] = useState(false);
+
+  const [edgeName, setEdgeName] = useState("");
+  const [edgeEnvId, setEdgeEnvId] = useState("");
+  const [edgeShadowOnly, setEdgeShadowOnly] = useState(true);
+  const [edgeTtlDays, setEdgeTtlDays] = useState(90);
+  const [enrollingEdge, setEnrollingEdge] = useState(false);
+  const [edgeTokenCopied, setEdgeTokenCopied] = useState(false);
+  const [enrolledEdge, setEnrolledEdge] = useState<{
+    edgeName: string;
+    token: string;
+    envName: string;
+    shadowOnly: boolean;
+    enrollmentEnv: Record<string, string>;
+  } | null>(null);
 
   const [issuedToken, setIssuedToken] = useState<{
     token: string;
@@ -86,6 +112,11 @@ export function AgentsPage({
     expiresAt: string;
     scopes: string[];
   } | null>(null);
+  const [edgeRunTab, setEdgeRunTab] = useState<"local" | "compose" | "helm">("local");
+  const [verifyTokenInput, setVerifyTokenInput] = useState("");
+  const [verifyingAgent, setVerifyingAgent] = useState(false);
+  const [verifiedAgent, setVerifiedAgent] = useState<AgentWhoamiInfo | null>(null);
+  const [verifyAgentErr, setVerifyAgentErr] = useState<string | null>(null);
   const [revokeId, setRevokeId] = useState<string | null>(null);
   const [revokeDelId, setRevokeDelId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -122,6 +153,14 @@ export function AgentsPage({
         }
         return environments[0]?.id ?? "";
       });
+      setEdgeEnvId((prev) => {
+        if (prev && environments.some((e) => e.id === prev)) return prev;
+        if (requestedEnv && environments.some((e) => e.id === requestedEnv)) return requestedEnv;
+        if (activeEnvironmentId !== "ALL" && environments.some((e) => e.id === activeEnvironmentId)) {
+          return activeEnvironmentId;
+        }
+        return environments[0]?.id ?? "";
+      });
       setErr(null);
     } catch (ex: unknown) {
       setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Failed to load agent identities");
@@ -133,6 +172,74 @@ export function AgentsPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (query.get("tab") === "edges") {
+      setSectionTab("edges");
+    }
+  }, [query]);
+
+  const handleCreateEnvironment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newEnvName.trim()) return;
+    setCreatingEnv(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await consoleApi.createEnvironment(newEnvName.trim(), newEnvWriteEnabled);
+      setNewEnvName("");
+      setNewEnvWriteEnabled(false);
+      setEdgeEnvId(res.environment.id);
+      setEnvId(res.environment.id);
+      setEdgeShadowOnly(!res.environment.write_enabled);
+      setMsg(`Created environment '${res.environment.name}' (policy v${res.initial_policy_version}).`);
+      await load();
+    } catch (ex: unknown) {
+      setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Environment creation failed");
+    } finally {
+      setCreatingEnv(false);
+    }
+  };
+
+  const handleEnrollEdge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!edgeEnvId || !edgeName.trim()) return;
+    setEnrollingEdge(true);
+    setErr(null);
+    setMsg(null);
+    setEnrolledEdge(null);
+    setEdgeTokenCopied(false);
+    try {
+      const targetEnv = envs.find((x) => x.id === edgeEnvId);
+      const effectiveShadow = targetEnv?.write_enabled ? edgeShadowOnly : true;
+      const res = await consoleApi.enrollEdge(edgeEnvId, edgeName.trim(), effectiveShadow, edgeTtlDays);
+      setEdgeName("");
+      setEnrolledEdge({
+        edgeName: res.edge.edge_name,
+        token: res.token,
+        envName: targetEnv?.name ?? edgeEnvId.slice(0, 8),
+        shadowOnly: res.edge.shadow_only,
+        enrollmentEnv: res.enrollment_env,
+      });
+      setMsg(`Enrolled Edge Gateway '${res.edge.edge_name}'.`);
+      await load();
+    } catch (ex: unknown) {
+      setErr(ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Edge enrollment failed");
+    } finally {
+      setEnrollingEdge(false);
+    }
+  };
+
+  const handleCopyEdgeToken = async () => {
+    if (!enrolledEdge) return;
+    try {
+      await navigator.clipboard.writeText(enrolledEdge.token);
+      setEdgeTokenCopied(true);
+      window.setTimeout(() => setEdgeTokenCopied(false), 2500);
+    } catch {
+      setEdgeTokenCopied(false);
+    }
+  };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,16 +318,37 @@ export function AgentsPage({
   const isAdmin = canManageSecurity(session);
   const canManageAgentCreds = canManageAgents(session);
   const selectedEnv = envs.find((e) => e.id === envId) ?? envs[0];
+  const selectedEdgeEnv = envs.find((e) => e.id === edgeEnvId) ?? envs[0];
   const origin =
     typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://handrail.example";
   const quickstartCtx = {
     baseUrl: origin,
     environmentName: selectedEnv?.name ?? "pilot-shadow",
-    mode: "shadow" as const,
+    mode: (selectedEnv?.write_enabled ? "live" : "shadow") as "shadow" | "live",
   };
   const tsSnippet = buildTypeScriptQuickstart(quickstartCtx);
+  const mcpSnippet = buildMcpConfigSnippet(quickstartCtx);
+  const mcpVerifySnippet = buildMcpVerifySnippet(quickstartCtx);
   const pySnippet = buildPythonQuickstart(quickstartCtx);
   const curlSnippet = buildCurlQuickstart(quickstartCtx);
+
+  const runAgentVerify = async (rawToken: string) => {
+    const cleaned = rawToken.trim();
+    if (!cleaned) return;
+    setVerifyingAgent(true);
+    setVerifiedAgent(null);
+    setVerifyAgentErr(null);
+    try {
+      const info = await consoleApi.verifyAgentToken(cleaned);
+      setVerifiedAgent(info);
+    } catch (ex: unknown) {
+      setVerifyAgentErr(
+        ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Agent sign-in verification failed"
+      );
+    } finally {
+      setVerifyingAgent(false);
+    }
+  };
 
   const activeAgentsCount = scopedAgents.filter((a) => !a.revoked_at && Date.parse(a.expires_at) > now).length;
   const expiringSoonCount = scopedAgents.filter(
@@ -242,18 +370,11 @@ export function AgentsPage({
     <div className="space-y-6">
       <PageHeader
         title="Agents & Edge"
-        subtitle="Least-privilege agent tokens and outbound customer Edge runtimes"
         actions={
-          <>
-            <Link to="/systems" className="btn-secondary">
-              <Radio className="w-3.5 h-3.5 text-accent-ink" />
-              Enroll Edge
-            </Link>
-            <button type="button" disabled={loading} onClick={() => void load()} className="btn-secondary">
-              <RefreshCw className="w-3.5 h-3.5" />
-              Refresh
-            </button>
-          </>
+          <button type="button" disabled={loading} onClick={() => void load()} className="btn-secondary">
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
         }
       />
 
@@ -303,9 +424,6 @@ export function AgentsPage({
             { value: "edges", label: "Edge Gateways", count: Math.max(scopedGateways.length, scopedCreds.length) },
           ]}
         />
-        <Link to="/integrations" className="text-[12px] font-medium text-accent-ink hover:underline">
-          Open Integrations registry
-        </Link>
       </div>
 
       {loading && (
@@ -330,96 +448,267 @@ export function AgentsPage({
       )}
 
       {sectionTab === "edges" ? (
-        <DataTableCard
-          title="Outbound-Only Edge Gateways"
-          subtitle="Target credentials stay inside your outbound Edge runtime"
-          toolbar={
-            <Link to="/systems" className="btn-primary">
-              Manage enrollments in Systems
-            </Link>
-          }
-        >
-          {scopedGateways.length === 0 && scopedCreds.length === 0 ? (
-            <div className="p-4">
-              <EmptyState
-                title="No Edge Gateways enrolled"
-                description="Enroll an outbound Edge Gateway in Systems & Environments to capture shadow previews and verify readbacks."
-                action={
-                  <Link to="/systems" className="btn-primary">
-                    Go to Systems &amp; Environments
-                  </Link>
-                }
-              />
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12.5px]">
-                <thead className="table-head">
-                  <tr>
-                    <th className="table-th">Edge Gateway</th>
-                    <th className="table-th">Environment</th>
-                    <th className="table-th">Boundary</th>
-                    <th className="table-th">Policy bundle</th>
-                    <th className="table-th">Last heartbeat</th>
-                    <th className="table-th">Health</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(scopedCreds.length > 0 ? scopedCreds : scopedGateways.map((gw) => ({
-                    id: gw.id,
-                    edge_id: gw.id,
-                    edge_name: gw.edge_name,
-                    key_id: "static",
-                    environment_id: gw.environment_id,
-                    shadow_only: true,
-                    expires_at: "",
-                    created_at: "",
-                    revoked_at: gw.status === "revoked" ? gw.last_heartbeat_at ?? "revoked" : null,
-                  }))).map((cred) => {
-                    const env = envs.find((e) => e.id === cred.environment_id);
-                    const gw = scopedGateways.find((g) => g.id === cred.edge_id);
-                    const assessment = assessEdgeConnection({
-                      gateway: gw,
-                      credential: cred.expires_at ? cred : undefined,
-                      activePolicyVersion: env?.active_policy_version,
-                    });
-                    return (
-                      <tr key={cred.id} className="table-row">
-                        <td className="table-td font-mono font-medium text-ink">{cred.edge_name}</td>
-                        <td className="table-td font-mono text-ink-secondary">
-                          {env?.name ?? cred.environment_id.slice(0, 8)}
-                        </td>
-                        <td className="table-td text-ink-secondary">
-                          {cred.shadow_only ? "Shadow-only (G7 locked)" : "Write-capable"}
-                        </td>
-                        <td className="table-td font-mono text-ink-secondary">
-                          {gw ? `v${gw.bundle_version}` : "—"}
-                        </td>
-                        <td className="table-td font-mono text-ink-muted tabular-nums">
-                          {gw?.last_heartbeat_at ?? "Awaiting check-in"}
-                        </td>
-                        <td className="table-td">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
-                              assessment.tone
-                            )}`}
-                          >
-                            {assessment.healthy ? (
-                              <CheckCircle2 className="w-3 h-3" />
-                            ) : (
-                              <Clock className="w-3 h-3" />
-                            )}
-                            {assessment.label}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+        <div className="space-y-5">
+          {isAdmin && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <form onSubmit={(e) => void handleCreateEnvironment(e)} className="console-card p-5 space-y-3.5">
+                <h2 className="text-[14px] font-semibold text-ink">Create environment</h2>
+                <div className="space-y-3 text-[12px]">
+                  <div>
+                    <label htmlFor="new-env-name" className="block text-ink-secondary font-medium mb-1">
+                      Environment name
+                    </label>
+                    <input
+                      id="new-env-name"
+                      type="text"
+                      required
+                      value={newEnvName}
+                      onChange={(e) => setNewEnvName(e.target.value)}
+                      placeholder="staging-shadow"
+                      className="field-input font-mono"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-ink-secondary cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newEnvWriteEnabled}
+                      onChange={(e) => setNewEnvWriteEnabled(e.target.checked)}
+                      className="rounded border-border-strong"
+                    />
+                    <span>Write-enabled (non-production dev only)</span>
+                  </label>
+                </div>
+                <button type="submit" disabled={creatingEnv} className="btn-primary">
+                  {creatingEnv ? "Creating..." : "Create environment"}
+                </button>
+              </form>
+
+              <form onSubmit={(e) => void handleEnrollEdge(e)} className="console-card p-5 space-y-3.5">
+                <h2 className="text-[14px] font-semibold text-ink">Enroll outbound Edge Gateway</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
+                  <div>
+                    <label htmlFor="edge-name-input" className="block text-ink-secondary font-medium mb-1">
+                      Edge name
+                    </label>
+                    <input
+                      id="edge-name-input"
+                      type="text"
+                      required
+                      value={edgeName}
+                      onChange={(e) => setEdgeName(e.target.value)}
+                      placeholder="edge-local-01"
+                      className="field-input font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edge-env-select" className="block text-ink-secondary font-medium mb-1">
+                      Environment
+                    </label>
+                    <select
+                      id="edge-env-select"
+                      value={edgeEnvId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setEdgeEnvId(nextId);
+                        const match = envs.find((x) => x.id === nextId);
+                        if (match && !match.write_enabled) setEdgeShadowOnly(true);
+                      }}
+                      className="field-select w-full"
+                    >
+                      {envs.map((env) => (
+                        <option key={env.id} value={env.id}>
+                          {env.name} ({env.write_enabled ? "write-enabled" : "shadow-only"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="edge-ttl-select" className="block text-ink-secondary font-medium mb-1">
+                      Credential expiry
+                    </label>
+                    <select
+                      id="edge-ttl-select"
+                      value={edgeTtlDays}
+                      onChange={(e) => setEdgeTtlDays(Number(e.target.value))}
+                      className="field-select w-full"
+                    >
+                      <option value={30}>30 days</option>
+                      <option value={90}>90 days</option>
+                      <option value={180}>180 days</option>
+                    </select>
+                  </div>
+                  <div className="flex items-end pb-1">
+                    <label className="flex items-center gap-2 text-ink-secondary cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selectedEdgeEnv?.write_enabled ? edgeShadowOnly : true}
+                        disabled={!selectedEdgeEnv?.write_enabled}
+                        onChange={(e) => setEdgeShadowOnly(e.target.checked)}
+                        className="rounded border-border-strong"
+                      />
+                      <span>Shadow-only boundary</span>
+                    </label>
+                  </div>
+                </div>
+                <button type="submit" disabled={enrollingEdge || !edgeEnvId} className="btn-primary">
+                  {enrollingEdge ? "Enrolling..." : "Enroll Edge"}
+                </button>
+              </form>
             </div>
           )}
-        </DataTableCard>
+
+          {enrolledEdge && (
+            <div
+              aria-label="One-time Edge enrollment token"
+              className="rounded-xl border border-status-ok-border bg-status-ok-bg p-4 space-y-2.5 text-[12px] text-status-ok"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold">
+                  Edge token for <code>{enrolledEdge.edgeName}</code> ({enrolledEdge.envName}) — shown once
+                </div>
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => void handleCopyEdgeToken()} className="btn-secondary">
+                    {edgeTokenCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {edgeTokenCopied ? "Copied token" : "Copy token"}
+                  </button>
+                  <button type="button" onClick={() => setEnrolledEdge(null)} className="btn-secondary">
+                    Hide token
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-ink-secondary">HANDRAIL_EDGE_TOKEN (one-time secret)</div>
+                <code className="code-block block break-all">{enrolledEdge.token}</code>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-ink">Run downloaded Edge runtime</span>
+                  <div role="tablist" aria-label="Edge runtime method" className="inline-flex rounded-md border border-hairline bg-surface p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: "local", label: "Local Node CLI" },
+                        { id: "compose", label: "Docker Compose" },
+                        { id: "helm", label: "Kubernetes Helm" },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={edgeRunTab === t.id}
+                        onClick={() => setEdgeRunTab(t.id)}
+                        className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                          edgeRunTab === t.id ? "bg-accent text-white" : "text-ink-secondary hover:text-ink"
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {edgeRunTab === "local" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`${Object.entries(enrolledEdge.enrollmentEnv)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join("\n")}\n\n# Start your downloaded Edge runtime (outbound-only HTTPS):\nnode apps/edge-gateway/dist/index.js`}
+                  </pre>
+                )}
+                {edgeRunTab === "compose" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`# Save enrollment vars into deploy/compose/.env.edge, then launch:\ndocker compose -f deploy/compose/docker-compose.edge.yml --env-file deploy/compose/.env.edge up -d`}
+                  </pre>
+                )}
+                {edgeRunTab === "helm" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`helm upgrade --install handrail-edge deploy/helm/handrail-edge \\\n  --namespace handrail-edge --create-namespace \\\n  --set controlPlane.url=${origin} \\\n  --set edge.environment=${enrolledEdge.envName}`}
+                  </pre>
+                )}
+              </div>
+            </div>
+          )}
+
+          <DataTableCard title="Outbound-Only Edge Gateways">
+            {scopedGateways.length === 0 && scopedCreds.length === 0 ? (
+              <div className="p-4">
+                <EmptyState
+                  title="No Edge Gateways enrolled"
+                  description="Enroll an outbound Edge Gateway above and launch apps/edge-gateway to start heartbeats."
+                />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[12.5px]">
+                  <thead className="table-head">
+                    <tr>
+                      <th className="table-th">Edge Gateway</th>
+                      <th className="table-th">Environment</th>
+                      <th className="table-th">Boundary</th>
+                      <th className="table-th">Policy bundle</th>
+                      <th className="table-th">Last heartbeat</th>
+                      <th className="table-th">Health</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(scopedCreds.length > 0
+                      ? scopedCreds
+                      : scopedGateways.map((gw) => ({
+                          id: gw.id,
+                          edge_id: gw.id,
+                          edge_name: gw.edge_name,
+                          key_id: "static",
+                          environment_id: gw.environment_id,
+                          shadow_only: true,
+                          expires_at: "",
+                          created_at: "",
+                          revoked_at: gw.status === "revoked" ? gw.last_heartbeat_at ?? "revoked" : null,
+                        }))
+                    ).map((cred) => {
+                      const env = envs.find((e) => e.id === cred.environment_id);
+                      const gw = scopedGateways.find((g) => g.id === cred.edge_id);
+                      const assessment = assessEdgeConnection({
+                        gateway: gw,
+                        credential: cred.expires_at ? cred : undefined,
+                        activePolicyVersion: env?.active_policy_version,
+                      });
+                      return (
+                        <tr key={cred.id} className="table-row">
+                          <td className="table-td font-mono font-medium text-ink">{cred.edge_name}</td>
+                          <td className="table-td font-mono text-ink-secondary">
+                            {env?.name ?? cred.environment_id.slice(0, 8)}
+                          </td>
+                          <td className="table-td text-ink-secondary">
+                            {cred.shadow_only ? "Shadow-only" : "Write-capable"}
+                          </td>
+                          <td className="table-td font-mono text-ink-secondary">
+                            {gw ? `v${gw.bundle_version}` : "—"}
+                          </td>
+                          <td className="table-td font-mono text-ink-muted tabular-nums">
+                            {gw?.last_heartbeat_at ?? "Awaiting check-in"}
+                          </td>
+                          <td className="table-td">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${edgeBadgeClass(
+                                assessment.tone
+                              )}`}
+                            >
+                              {assessment.healthy ? (
+                                <CheckCircle2 className="w-3 h-3" />
+                              ) : (
+                                <Clock className="w-3 h-3" />
+                              )}
+                              {assessment.label}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </DataTableCard>
+        </div>
       ) : (
         <>
           {canManageAgentCreds ? (
@@ -512,6 +801,15 @@ export function AgentsPage({
                         Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed)
                       </div>
                       <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={verifyingAgent}
+                          onClick={() => void runAgentVerify(issuedToken.token)}
+                          className="btn-secondary"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {verifyingAgent ? "Verifying…" : "Verify sign-in"}
+                        </button>
                         <button type="button" onClick={() => void handleCopyToken()} className="btn-secondary">
                           {tokenCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           {tokenCopied ? "Copied token" : "Copy token"}
@@ -530,16 +828,25 @@ export function AgentsPage({
                       Store as <code className="text-ink">HANDRAIL_TOKEN</code> in your secret manager. Never persisted in browser storage.
                     </p>
                     <code className="code-block block break-all">{issuedToken.token}</code>
+                    {verifiedAgent && (
+                      <div role="status" className="rounded-lg border border-status-ok-border bg-surface px-3 py-2 text-[12px] text-status-ok font-mono">
+                        Agent sign-in verified: {verifiedAgent.client_id} · env={verifiedAgent.environment_name ?? verifiedAgent.environment_id} · scopes=[{verifiedAgent.scopes.join(", ")}]
+                      </div>
+                    )}
+                    {verifyAgentErr && (
+                      <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger">
+                        {verifyAgentErr}
+                      </div>
+                    )}
                   </div>
                 )}
               </form>
             ) : (
-              <div className="console-card p-4 text-[12.5px] text-ink-secondary">
-                Create a shadow-only environment in{" "}
-                <Link to="/systems" className="text-accent-ink underline font-medium">
-                  Systems
-                </Link>{" "}
-                before registering an agent.
+              <div className="console-card p-4 text-[12.5px] text-ink-secondary flex items-center justify-between gap-3">
+                <span>Create an environment before registering an agent.</span>
+                <button type="button" onClick={() => setSectionTab("edges")} className="btn-secondary">
+                  Open Edge Gateways
+                </button>
               </div>
             )
           ) : (
@@ -718,20 +1025,13 @@ export function AgentsPage({
             )}
           </div>
 
-          {/* Developer Quickstart — Canonical TypeScript, Python & HTTP Examples */}
+          {/* Connect an Agent — Required Headers, MCP Server, TypeScript/Python SDK & HTTP */}
           {selectedEnv && (
-            <section aria-label="Send your first shadow proposal" className="console-card p-5 space-y-3.5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-[14px] font-semibold text-ink">
-                    Send your first shadow proposal ({selectedEnv.name})
-                  </h2>
-                  <p className="text-[12px] text-ink-muted mt-0.5">
-                    Canonical action <code className="text-ink-secondary">customer.set_support_tier@1</code> using{" "}
-                    <code className="text-ink-secondary">HANDRAIL_TOKEN</code> and{" "}
-                    <code className="text-ink-secondary">Idempotency-Key</code>
-                  </p>
-                </div>
+            <section aria-label="Connect an agent" className="console-card p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-[14px] font-semibold text-ink">
+                  Connect an agent ({selectedEnv.name})
+                </h2>
 
                 <div
                   role="tablist"
@@ -748,6 +1048,17 @@ export function AgentsPage({
                     }`}
                   >
                     TypeScript SDK
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sdkTab === "mcp"}
+                    onClick={() => setSdkTab("mcp")}
+                    className={`rounded-md px-3 py-1 text-[12px] font-medium transition-colors ${
+                      sdkTab === "mcp" ? "bg-surface text-ink border border-hairline" : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    MCP Server
                   </button>
                   <button
                     type="button"
@@ -774,19 +1085,48 @@ export function AgentsPage({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 rounded-lg border border-hairline bg-surface-subtle p-3 font-mono text-[11.5px]">
+                <div>
+                  <span className="text-ink-muted block font-sans text-[10.5px]">Endpoint</span>
+                  <span className="text-ink">POST /v1/change-proposals</span>
+                </div>
+                <div>
+                  <span className="text-ink-muted block font-sans text-[10.5px]">Authorization</span>
+                  <span className="text-ink">Bearer &lt;HANDRAIL_TOKEN&gt;</span>
+                </div>
+                <div>
+                  <span className="text-ink-muted block font-sans text-[10.5px]">Idempotency-Key</span>
+                  <span className="text-ink">unique-per-proposal</span>
+                </div>
+                <div>
+                  <span className="text-ink-muted block font-sans text-[10.5px]">Content-Type</span>
+                  <span className="text-ink">application/json</span>
+                </div>
+              </div>
+
               {sdkTab === "typescript" && (
                 <div className="space-y-2">
                   <div className="text-[12px] text-ink-secondary">
-                    Package: <code className="text-ink">@handrail/sdk</code> (<code>HandrailClient</code>)
+                    <code className="text-ink">@handrail/sdk</code>
                   </div>
                   <CopyExample label="TypeScript example" value={tsSnippet} />
+                </div>
+              )}
+
+              {sdkTab === "mcp" && (
+                <div className="space-y-3">
+                  <div className="text-[12px] text-ink-secondary">
+                    Stdio MCP server (<code className="text-ink">@handrail/mcp-server</code>) — run locally with your agent client
+                  </div>
+                  <CopyExample label="Verify MCP sign-in" value={mcpVerifySnippet} />
+                  <CopyExample label="MCP config" value={mcpSnippet} />
                 </div>
               )}
 
               {sdkTab === "python" && (
                 <div className="space-y-2">
                   <div className="text-[12px] text-ink-secondary">
-                    Install: <code className="text-ink">python -m pip install ./packages/sdk-python</code> (Python 3.11+)
+                    <code className="text-ink">python -m pip install ./packages/sdk-python</code>
                   </div>
                   <CopyExample label="Python example" value={pySnippet} />
                 </div>
@@ -794,23 +1134,43 @@ export function AgentsPage({
 
               {sdkTab === "curl" && (
                 <div className="space-y-2">
-                  <div className="text-[12px] text-ink-secondary">
-                    Canonical endpoint <code className="text-ink">POST /v1/change-proposals</code>
-                  </div>
                   <CopyExample label="HTTP curl example" value={curlSnippet} />
                 </div>
               )}
-
-              <div className="rounded-lg border border-hairline bg-surface-subtle px-3.5 py-2 text-[12px] text-ink-secondary">
-                Inspect results in{" "}
-                <Link to="/actions" className="text-accent-ink font-medium hover:underline">
-                  Proposals &amp; Executions
-                </Link>{" "}
-                or{" "}
-                <Link to="/" className="text-accent-ink font-medium hover:underline">
-                  Overview
-                </Link>
-                .
+              <div className="border-t border-hairline pt-4 space-y-2">
+                <div className="text-[12px] font-medium text-ink">Verify an agent token (live GET /v1/agents/whoami)</div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="password"
+                    aria-label="Agent bearer token to verify"
+                    value={verifyTokenInput}
+                    onChange={(e) => {
+                      setVerifyTokenInput(e.target.value);
+                      setVerifiedAgent(null);
+                      setVerifyAgentErr(null);
+                    }}
+                    placeholder="hr_ag_..."
+                    className="field-input font-mono flex-1 min-w-[220px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={verifyingAgent || !verifyTokenInput.trim()}
+                    onClick={() => void runAgentVerify(verifyTokenInput)}
+                    className="btn-secondary"
+                  >
+                    {verifyingAgent ? "Verifying…" : "Test sign-in"}
+                  </button>
+                </div>
+                {verifiedAgent && !issuedToken && (
+                  <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3 py-2 text-[12px] text-status-ok font-mono">
+                    Agent sign-in verified: {verifiedAgent.client_id} · env={verifiedAgent.environment_name ?? verifiedAgent.environment_id} · scopes=[{verifiedAgent.scopes.join(", ")}]
+                  </div>
+                )}
+                {verifyAgentErr && !issuedToken && (
+                  <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger">
+                    {verifyAgentErr}
+                  </div>
+                )}
               </div>
             </section>
           )}

@@ -111,6 +111,20 @@ export function SettingsPage({
     }
   };
 
+  const handleRevokeAllSessions = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await consoleApi.revokeAllSessions();
+      onSessionChange(null);
+      setMsg("Revoked all active sessions");
+    } catch (error: unknown) {
+      setErr(error instanceof ConsoleApiError ? `[${error.code}] ${error.message}` : "Failed to revoke sessions");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -132,8 +146,8 @@ export function SettingsPage({
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Settings"
-        subtitle="Authenticated session, MFA assurance, server-resolved roles, and outbound webhooks"
+        title="Account & SSO Settings"
+        subtitle="Session security, organization OIDC single sign-on, and outbound webhooks"
       />
 
       {msg && (
@@ -154,9 +168,14 @@ export function SettingsPage({
               <ShieldCheck className="w-4 h-4 text-status-ok" />
               Active Operator Session
             </h2>
-            <button type="button" disabled={busy} onClick={() => void handleLogout()} className="btn-secondary">
-              Sign Out
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" disabled={busy} onClick={() => void handleRevokeAllSessions()} className="btn-secondary">
+                Sign out all devices
+              </button>
+              <button type="button" disabled={busy} onClick={() => void handleLogout()} className="btn-secondary">
+                Sign Out
+              </button>
+            </div>
           </div>
 
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">

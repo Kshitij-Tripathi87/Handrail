@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Play,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -13,7 +12,6 @@ import {
 import type { ProposalState } from "@handrail/contracts";
 import {
   consoleApi,
-  ConsoleApiError,
   type ConsoleActivityBucket,
   type ConsoleAttentionItem,
   type ConsoleOverviewResponse,
@@ -25,8 +23,6 @@ import {
   type ProposalSummary,
   type SessionInfo,
 } from "../api";
-import { ActivationChecklist } from "../components/ActivationChecklist";
-import { DeploymentBoundaryBanner } from "../components/DeploymentBoundaryBanner";
 import { StatusBadge } from "../components/StatusBadge";
 import { UnauthenticatedBanner } from "../components/UnauthenticatedBanner";
 import { ActivityChart } from "../components/ui/ActivityChart";
@@ -41,7 +37,6 @@ import {
 } from "../components/ui/ConsolePrimitives";
 import { assessEdgeConnection } from "../lib/edgeStatus";
 import { cleanOperationalTitle, formatActionTitle } from "../lib/formatters";
-import { canTriggerDemo } from "../lib/rbac";
 
 const VALID_RANGES: readonly ConsoleTimeRange[] = ["24h", "7d", "30d", "all"];
 
@@ -126,9 +121,7 @@ function buildFallbackSeries(proposals: ProposalSummary[], range: ConsoleTimeRan
 export function OverviewPage({
   session,
   authChecked,
-  demoStatus,
   activeEnvironmentId = "ALL",
-  onRefreshDemo,
   onRefreshShell,
 }: {
   session: SessionInfo | null;
@@ -148,6 +141,7 @@ export function OverviewPage({
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [edgeGateways, setEdgeGateways] = useState<EdgeGatewayInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
+  const [agentsCount, setAgentsCount] = useState<number | null>(null);
   const [overviewData, setOverviewData] = useState<ConsoleOverviewResponse | null>(null);
   const [overviewUnavailable, setOverviewUnavailable] = useState(false);
 
@@ -158,8 +152,6 @@ export function OverviewPage({
   const [edgeInventoryError, setEdgeInventoryError] = useState(false);
   const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
   const [recentTab, setRecentTab] = useState<"proposals" | "activity">("proposals");
-  const [demoNotice, setDemoNotice] = useState<string | null>(null);
-  const [demoBusy, setDemoBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
@@ -203,17 +195,24 @@ export function OverviewPage({
           () => ({ ok: false as const })
         );
 
-      const [pRes, eRes, edgeRes, ovRes] = await Promise.all([
+      const agentsRequest = consoleApi.listAgents().then(
+        (value) => (Array.isArray(value?.agents) ? value.agents.filter((a) => !a.revoked_at).length : 0),
+        () => null
+      );
+
+      const [pRes, eRes, edgeRes, ovRes, activeAgentsCount] = await Promise.all([
         consoleApi.listProposals(undefined, envFilterArg),
         consoleApi.listEnvironments(),
         edgeRequest,
         overviewRequest,
+        agentsRequest,
       ]);
 
       if (mySeq !== requestSeqRef.current) return;
 
       setProposals(Array.isArray(pRes?.proposals) ? pRes.proposals : []);
       setEnvs(Array.isArray(eRes?.environments) ? eRes.environments : []);
+      setAgentsCount(activeAgentsCount);
 
       if (edgeRes.ok) {
         setEdgeGateways(Array.isArray(edgeRes.value?.gateways) ? edgeRes.value.gateways : []);
@@ -247,38 +246,6 @@ export function OverviewPage({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
-
-  const runDemoScenario = async (
-    scenario: "shadow" | "live_approval" | "policy_deny" | "no_op" | "stale_version" | "lost_ack"
-  ) => {
-    setDemoBusy(true);
-    setDemoNotice(null);
-    setErr(null);
-    try {
-      const res = await consoleApi.triggerDemoScenario(scenario);
-      setDemoNotice(`${res.summary} (${res.proposal_id.slice(0, 8)} · ${res.status})`);
-      await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
-    } catch (e: unknown) {
-      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Demo scenario failed");
-    } finally {
-      setDemoBusy(false);
-    }
-  };
-
-  const resetSyntheticDemoTarget = async () => {
-    setDemoBusy(true);
-    setDemoNotice(null);
-    setErr(null);
-    try {
-      const res = await consoleApi.resetDemoTarget();
-      setDemoNotice(`Reset ${res.customer_count} rows · cleared ${res.receipts_cleared} receipt(s)`);
-      await Promise.all([loadOverview(), onRefreshDemo(), onRefreshShell?.()]);
-    } catch (e: unknown) {
-      setErr(e instanceof ConsoleApiError ? `${e.code}: ${e.message}` : "Target reset failed");
-    } finally {
-      setDemoBusy(false);
-    }
-  };
 
   const scopedEnvs = useMemo(
     () => (effectiveEnvId && effectiveEnvId !== "ALL" ? envs.filter((e) => e.id === effectiveEnvId) : envs),
@@ -359,16 +326,10 @@ export function OverviewPage({
         title="Overview"
         meta={
           <>
-            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health === "ok" ? "bg-status-ok" : health === "checking" ? "bg-ink-muted" : "bg-status-danger"
-                }`}
-                aria-hidden="true"
-              />
-              <span>{health}</span>
-            </span>
             {lastRefreshed && <span className="font-mono tabular-nums">{lastRefreshed.slice(11, 16)} UTC</span>}
+            {health === "unreachable" && (
+              <span className="font-mono text-status-danger">API unreachable</span>
+            )}
             {effectiveEnvId && effectiveEnvId !== "ALL" && (
               <span className="font-mono text-ink">
                 {envs.find((e) => e.id === effectiveEnvId)?.name ?? effectiveEnvId.slice(0, 8)}
@@ -434,15 +395,6 @@ export function OverviewPage({
         />
       )}
 
-      {demoNotice && (
-        <div
-          role="status"
-          className="rounded-xl border border-status-ok-border bg-status-ok-bg px-4 py-2.5 text-[12.5px] text-status-ok"
-        >
-          {demoNotice}
-        </div>
-      )}
-
       {/* Single merged KPI strip — strict separation of Observed, Approval, Executing, Reconciliation, Verified */}
       <StatStrip columns={5}>
         <StatCell
@@ -502,6 +454,91 @@ export function OverviewPage({
           testId="kpi-independently-verified"
         />
       </StatStrip>
+
+      {/* Guided Setup Flow — shown ONLY until Downloaded Edge, Agent, and first live proposal are active */}
+      {session &&
+        hasLoaded &&
+        hasEdgeInventory &&
+        (() => {
+          const activeCreds = edgeCreds.filter((c) => !c.revoked_at);
+          const connectedEdges = edgeGateways.filter((gw) => Boolean(gw.last_heartbeat_at));
+          const step1Done = connectedEdges.length > 0;
+          const step2Done = (agentsCount ?? 0) > 0;
+          const step3Done = proposalsObserved > 0;
+          if (step1Done && step2Done && step3Done) return null;
+
+          const setupSteps = [
+            {
+              num: "01",
+              title: "Connect Downloaded Edge",
+              status: step1Done
+                ? `${connectedEdges.length} connected`
+                : activeCreds.length > 0
+                ? "Waiting for first heartbeat"
+                : "Not enrolled",
+              done: step1Done,
+              cta: step1Done ? "Manage Edge" : "Connect Edge",
+              to: "/agents?tab=edges",
+            },
+            {
+              num: "02",
+              title: "Register & Sign In Agent",
+              status: step2Done ? `${agentsCount} active` : "0 agents",
+              done: step2Done,
+              cta: step2Done ? "Manage agents" : "Register agent",
+              to: "/agents",
+            },
+            {
+              num: "03",
+              title: "Review & Approve Proposals",
+              status: step3Done ? `${proposalsObserved} observed` : "0 proposals",
+              done: step3Done,
+              cta: "Open approvals",
+              to: "/approvals",
+            },
+          ];
+
+          return (
+            <section aria-label="Workspace setup flow" className="console-card p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[14px] font-medium text-ink">Get started</h2>
+                <span className="font-mono text-[11.5px] text-ink-muted tabular-nums">
+                  {[step1Done, step2Done, step3Done].filter(Boolean).length} / 3 complete
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {setupSteps.map((s) => (
+                  <Link
+                    key={s.num}
+                    to={s.to}
+                    className={`group rounded-lg border px-4 py-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                      s.done
+                        ? "border-hairline bg-surface-subtle"
+                        : "border-border-strong bg-surface hover:border-accent-border hover:bg-surface-hover"
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-ink-muted">{s.num}</span>
+                        <span
+                          className={`font-mono text-[11px] ${
+                            s.done ? "text-status-ok" : "text-ink-muted"
+                          }`}
+                        >
+                          {s.status}
+                        </span>
+                      </div>
+                      <div className="text-[13px] font-medium text-ink">{s.title}</div>
+                    </div>
+                    <div className="text-[12px] font-medium text-accent-ink group-hover:underline">
+                      {s.cta} →
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          );
+        })()}
 
       {/* Non-applied failures strip — shown ONLY when failures or denials exist */}
       {session && hasLoaded && failuresBreakdown.total > 0 && (
@@ -622,7 +659,7 @@ export function OverviewPage({
           <section aria-label="Protected environments and Edge posture" className="console-card p-5 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[14px] font-medium text-ink">Environments</h2>
-              <Link to="/systems" className="text-[12px] font-medium text-accent-ink hover:underline">
+              <Link to="/agents?tab=edges" className="text-[12px] font-medium text-accent-ink hover:underline">
                 Manage
               </Link>
             </div>
@@ -640,7 +677,7 @@ export function OverviewPage({
             {scopedEnvs.length === 0 ? (
               <div className="rounded-lg border border-hairline bg-surface-subtle p-4 text-[12.5px] text-ink-secondary flex items-center justify-between gap-3">
                 <span>No environments configured</span>
-                <Link to="/systems" className="font-medium text-accent-ink hover:underline shrink-0">
+                <Link to="/agents?tab=edges" className="font-medium text-accent-ink hover:underline shrink-0">
                   Create
                 </Link>
               </div>
@@ -648,6 +685,9 @@ export function OverviewPage({
               <div className="divide-y divide-hairline rounded-lg border border-hairline">
                 {scopedEnvs.map((env) => {
                   const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
+                  const checkedInEdges = envEdges.filter((gateway) => Boolean(gateway.last_heartbeat_at));
+                  const allEnvCreds = edgeCreds.filter((cred) => cred.environment_id === env.id);
+                  const envCreds = allEnvCreds.filter((cred) => !cred.revoked_at);
                   const healthyCount = envEdges.filter((gw) => {
                     const cred = edgeCreds.find((c) => c.edge_id === gw.id);
                     return assessEdgeConnection({
@@ -656,21 +696,27 @@ export function OverviewPage({
                       activePolicyVersion: env.active_policy_version,
                     }).healthy;
                   }).length;
+                  const allCredsInvalid = allEnvCreds.length > 0 && envCreds.length === 0;
+                  const awaitingHeartbeat = checkedInEdges.length === 0 && envCreds.length > 0;
 
                   return (
                     <div key={env.id} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         <Link
-                          to={`/systems?environment=${encodeURIComponent(env.id)}`}
+                          to={`/agents?tab=edges&environment=${encodeURIComponent(env.id)}`}
                           className="font-mono text-[13px] font-medium text-ink hover:text-accent-ink hover:underline"
                         >
                           {env.name}
                         </Link>
                         <div className="text-[11.5px] text-ink-muted tabular-nums mt-0.5">
                           Policy v{env.active_policy_version ?? "--"} ·{" "}
-                          {hasEdgeInventory
-                            ? `Recent-heartbeat Edges: ${healthyCount} / ${envEdges.length} registered`
-                            : "Edge inventory unavailable"}
+                          {!hasEdgeInventory
+                            ? "Edge inventory unavailable"
+                            : allCredsInvalid
+                            ? "Credential expired or revoked"
+                            : awaitingHeartbeat
+                            ? `Waiting for first heartbeat (${envCreds.length} enrolled)`
+                            : `Recent-heartbeat Edges: ${healthyCount} / ${Math.max(envEdges.length, envCreds.length)} registered`}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -807,51 +853,7 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* Synthetic Demo Runner (local demo mode only) */}
-      {session && demoStatus?.enabled && canTriggerDemo(session) && (
-        <section className="console-card p-4 space-y-3 border-status-warn-border">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[13px] font-medium text-ink flex items-center gap-2">
-              <Play className="w-3.5 h-3.5 text-status-warn" strokeWidth={1.5} />
-              <span>Synthetic Demo Runner</span>
-            </h2>
-            <div className="flex flex-wrap gap-1.5">
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("shadow")} className="rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white hover:bg-accent-hover disabled:opacity-50">
-                Shadow
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("live_approval")} className="rounded-lg border border-status-ok-border bg-status-ok-bg px-2.5 py-1 text-[12px] font-medium text-status-ok disabled:opacity-50">
-                Review
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("stale_version")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                Stale
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("lost_ack")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                Lost ack
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("policy_deny")} className="rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-[12px] font-medium text-status-danger disabled:opacity-50">
-                Invalid target
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void runDemoScenario("no_op")} className="rounded-lg border border-hairline bg-surface-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50">
-                No-op
-              </button>
-              <button type="button" disabled={demoBusy} onClick={() => void resetSyntheticDemoTarget()} className="rounded-lg border border-status-warn-border bg-status-warn-bg px-2.5 py-1 text-[12px] font-medium text-status-warn disabled:opacity-50">
-                Reset
-              </button>
-            </div>
-          </div>
-          {demoStatus.target_customers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono text-ink-secondary">
-              {demoStatus.target_customers.map((c) => (
-                <span key={c.customer_id} className="rounded bg-surface-subtle border border-hairline px-2 py-0.5">
-                  {c.customer_id}={c.support_tier} (v{c.version})
-                </span>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Recent Proposals Table — calm 56px Kestrel rows */}
+      {/* Recent Proposals Table */}
       {session && (
         <DataTableCard
           title="Recent proposals"
@@ -970,9 +972,6 @@ export function OverviewPage({
           )}
         </DataTableCard>
       )}
-
-      {session && <ActivationChecklist session={session} />}
-      {session && <DeploymentBoundaryBanner isDemo={Boolean(demoStatus?.enabled)} />}
     </div>
   );
 }

@@ -82,7 +82,7 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
 
     const emailInput = await screen.findByLabelText("Work email for organization SSO");
     fireEvent.change(emailInput, { target: { value: "alice@acme.example" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     await waitFor(() => {
       const ssoLink = screen.getByRole("link", { name: /Continue with acme-corp SSO/i });
@@ -90,11 +90,117 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
     });
     expect(discoverSpy).toHaveBeenCalledWith("alice@acme.example");
 
-    fireEvent.change(emailInput, { target: { value: "stranger@unknown.example" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    const retryInput = await screen.findByLabelText("Work email for organization SSO");
+    fireEvent.change(retryInput, { target: { value: "stranger@unknown.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     await waitFor(() => {
       expect(screen.getByText(/No organization SSO provider is configured for that domain/i)).toBeTruthy();
+    });
+  });
+
+  it("SignInPage routes email-first flow to inline signup (org name + password checklist + visibility toggle), sign-in, and SSO", async () => {
+    vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
+      oidc_enabled: false,
+      local_login_enabled: true,
+      local_registration_enabled: true,
+      production_mode: false,
+      production_approvals_enabled: false,
+      organization_membership_roles_enabled: true,
+    });
+    const identifySpy = vi
+      .spyOn(consoleApi, "identifyAuth")
+      .mockResolvedValueOnce({
+        identifier_kind: "email",
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "register",
+      })
+      .mockResolvedValueOnce({
+        identifier_kind: "org_slug",
+        sso_enabled: true,
+        org_slug: "veridian-sec",
+        next_step: "sso",
+      });
+
+    render(
+      <ThemeProvider>
+        <MemoryRouter initialEntries={["/"]}>
+          <SignInPage demoStatus={null} onSessionChange={vi.fn()} />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+
+    const idInput = await screen.findByLabelText("Work email for organization SSO");
+    fireEvent.change(idInput, { target: { value: "newfounder@acme.dev" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    // New email routes straight to inline account + org creation with live password checklist & toggle
+    await screen.findByLabelText("Organization name");
+    expect(screen.getByRole("list", { name: "Password requirements" })).toBeTruthy();
+    const regPass = screen.getByLabelText("Password") as HTMLInputElement;
+    expect(regPass.type).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(regPass.type).toBe("text");
+
+    // Change back -> enter org slug -> routes straight to SSO button
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    const ssoInput = await screen.findByLabelText("Work email for organization SSO");
+    fireEvent.change(ssoInput, { target: { value: "veridian-sec" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    await waitFor(() => {
+      const link = screen.getByRole("link", { name: /Continue with veridian-sec SSO/i });
+      expect(link.getAttribute("href")).toBe("/auth/oidc/start?org=veridian-sec");
+    });
+    expect(identifySpy).toHaveBeenNthCalledWith(1, "newfounder@acme.dev");
+    expect(identifySpy).toHaveBeenNthCalledWith(2, "veridian-sec");
+  });
+
+  it("SettingsPage supports OIDC discovery testing, provider preset fill, and revoking all sessions", async () => {
+    vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
+      oidc_enabled: false,
+      local_login_enabled: true,
+      production_mode: false,
+      production_approvals_enabled: false,
+      organization_membership_roles_enabled: true,
+    });
+    vi.spyOn(consoleApi, "getOrgOidcProvider").mockResolvedValue({ provider: null });
+    const testSpy = vi.spyOn(consoleApi, "testOrgOidcProvider").mockResolvedValue({
+      ok: true,
+      issuer: "https://accounts.google.com",
+      authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      token_endpoint: "https://oauth2.googleapis.com/token",
+      jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+      jwks_reachable: true,
+      jwks_key_count: 2,
+    });
+    const revokeAllSpy = vi.spyOn(consoleApi, "revokeAllSessions").mockResolvedValue({ revoked: true });
+    const onSessionChange = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <SettingsPage session={ownerSession} demoStatus={null} onSessionChange={onSessionChange} />
+      </MemoryRouter>
+    );
+
+    await screen.findByRole("button", { name: "Google Workspace" });
+    fireEvent.click(screen.getByRole("button", { name: "Google Workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: /Test OIDC Discovery/i }));
+
+    await waitFor(() => {
+      expect(testSpy).toHaveBeenCalledWith(
+        ownerSession.tenant_id,
+        expect.objectContaining({ issuer: "https://accounts.google.com" })
+      );
+      expect(screen.getByText(/OIDC discovery verified \(2 JWKS signing keys reachable\)/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out all devices" }));
+    await waitFor(() => {
+      expect(revokeAllSpy).toHaveBeenCalledTimes(1);
+      expect(onSessionChange).toHaveBeenCalledWith(null);
     });
   });
 

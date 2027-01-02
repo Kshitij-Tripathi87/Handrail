@@ -150,6 +150,27 @@ export interface OrgOidcDiscoveryResponse {
   org_slug: string | null;
 }
 
+export interface AuthIdentifyResponse {
+  identifier_kind: "email" | "org_slug";
+  sso_enabled: boolean;
+  org_slug: string | null;
+  next_step: "sso" | "signin" | "register" | "sso_unavailable";
+}
+
+export interface AgentWhoamiInfo {
+  authenticated: true;
+  agent_id: string;
+  client_id: string;
+  tenant_id: string;
+  environment_id: string;
+  environment_name: string | null;
+  write_enabled: boolean;
+  scopes: string[];
+  expires_at: string;
+  delegation_id: string | null;
+  delegation_depth: number;
+}
+
 export interface OrgOidcProviderInfo {
   id: string;
   tenant_id: string;
@@ -167,6 +188,16 @@ export interface OrgOidcProviderInfo {
   enabled: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface TestOrgOidcProviderResponse {
+  ok: boolean;
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  jwks_reachable: boolean;
+  jwks_key_count: number;
 }
 
 export interface UpsertOrgOidcProviderPayload {
@@ -651,12 +682,38 @@ export const consoleApi = {
     ),
   registerLocal: (email: string, password: string) =>
     requestJson<LocalAuthResponse>("POST", "/auth/register", { email, password }, true),
+  identifyAuth: (identifier: string) =>
+    requestJson<AuthIdentifyResponse>("POST", "/auth/identify", { identifier: identifier.trim() }),
+  verifyAgentToken: async (token: string): Promise<AgentWhoamiInfo> => {
+    const res = await fetch("/v1/agents/whoami", {
+      method: "GET",
+      credentials: "omit",
+      headers: {
+        Authorization: `Bearer ${token.trim()}`,
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) {
+      const parsed = (await res.json().catch(() => null)) as ApiErrorBody | null;
+      if (parsed?.error) {
+        throw new ConsoleApiError(res.status, parsed.error.code, parsed.error.message);
+      }
+      throw new ConsoleApiError(res.status, "UNAUTHENTICATED", `HTTP ${res.status}`);
+    }
+    return (await res.json()) as AgentWhoamiInfo;
+  },
   discoverOrgOidc: (email: string) =>
     requestJson<OrgOidcDiscoveryResponse>(
       "GET",
       `/auth/oidc/discover?email=${encodeURIComponent(email.trim())}`
     ),
+  discoverOrgOidcBySlug: (orgSlug: string) =>
+    requestJson<OrgOidcDiscoveryResponse>(
+      "GET",
+      `/auth/oidc/discover?org=${encodeURIComponent(orgSlug.trim().toLowerCase())}`
+    ),
   logout: () => requestJson<{ loggedOut: boolean }>("POST", "/auth/logout", {}, true),
+  revokeAllSessions: () => requestJson<{ revoked: boolean }>("POST", "/auth/sessions/revoke-all", {}, true),
   listProposals: (status?: ProposalState, environmentId?: string) => {
     const params = new URLSearchParams();
     if (status) params.set("status", status);
@@ -1087,6 +1144,21 @@ export const consoleApi = {
       "DELETE",
       `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider`,
       undefined,
+      true
+    ),
+  testOrgOidcProvider: (
+    orgId: string,
+    body: {
+      issuer: string;
+      authorization_endpoint?: string | null;
+      token_endpoint?: string | null;
+      jwks_uri?: string | null;
+    }
+  ) =>
+    requestJson<TestOrgOidcProviderResponse>(
+      "POST",
+      `/v1/organizations/${encodeURIComponent(orgId)}/oidc-provider/test`,
+      body,
       true
     ),
   getOrganizationUsage: (orgId: string) =>

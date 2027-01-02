@@ -222,6 +222,18 @@ function ConsoleShell({
       />
     );
   }
+  if (!session && unboundIdentity?.authenticated) {
+    return (
+      <OnboardingGate
+        identity={unboundIdentity}
+        onBound={(bound) => {
+          onSessionChange(bound);
+          void onRefreshIdentity();
+        }}
+        onLogout={handleLogout}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-canvas text-ink flex flex-col md:flex-row overflow-x-hidden">
@@ -270,19 +282,9 @@ function ConsoleShell({
             <RouteSubTabs tabs={activeNav.subTabs} ariaLabel={`${activeNav.label} views`} />
           )}
 
-          {!session && unboundIdentity?.authenticated ? (
-            <OnboardingGate
-              identity={unboundIdentity}
-              onBound={(bound) => {
-                onSessionChange(bound);
-                void onRefreshIdentity();
-              }}
-              onLogout={handleLogout}
-            />
-          ) : (
-            /* Keyed by active tenant_id so switching organizations remounts every page
-               and guarantees zero plaintext tokens or org state leak across tenants. */
-            <Routes key={session?.tenant_id ?? "anon"}>
+          {/* Keyed by active tenant_id so switching organizations remounts every page
+              and guarantees zero plaintext tokens or org state leak across tenants. */}
+          <Routes key={session?.tenant_id ?? "anon"}>
               <Route
                 path="/"
                 element={
@@ -393,7 +395,6 @@ function ConsoleShell({
               />
               <Route path="*" element={<NotFoundPage />} />
             </Routes>
-          )}
         </main>
       </div>
 
