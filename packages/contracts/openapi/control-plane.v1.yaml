@@ -343,6 +343,16 @@ paths:
           description: Returns sso_enabled and org_slug (never reveals tenant secrets or membership lists)
         "400":
           description: Invalid email or org query parameter
+  /auth/identify:
+    post:
+      summary: Resolve email-first sign-in route (SSO, local sign-in, or new account)
+      responses:
+        "200":
+          description: Returns next_step (sso, signin, register, or sso_unavailable) and optional org_slug
+        "400":
+          description: Invalid email or organization slug
+        "429":
+          description: Rate limited
         "429":
           description: Authentication rate limit exceeded
   /auth/oidc/start:
@@ -679,6 +689,14 @@ paths:
         "200": { description: Kill-switch state updated and affected proposals reported }
         "400": { description: Missing or invalid active field }
         "403": { description: Control Plane administrator role required }
+  /v1/agents/whoami:
+    get:
+      summary: Verify an agent or delegated bearer token and return its authenticated scope and environment
+      security: [{ AgentBearerAuth: [] }]
+      responses:
+        "200": { description: Authenticated agent identity and bound environment }
+        "401": { description: Invalid, revoked, or expired agent token }
+        "403": { description: Token lacks required read scope }
   /v1/agents:
     get:
       summary: List registered agent identities (token hashes omitted)

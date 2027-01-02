@@ -16,6 +16,7 @@ import {
   consoleApi,
   ConsoleApiError,
   type AgentInfo,
+  type AgentWhoamiInfo,
   type DelegationInfo,
   type EdgeCredentialInfo,
   type EdgeGatewayInfo,
@@ -40,6 +41,7 @@ import { canManageAgents, canManageSecurity } from "../lib/rbac";
 import {
   buildCurlQuickstart,
   buildMcpConfigSnippet,
+  buildMcpVerifySnippet,
   buildPythonQuickstart,
   buildTypeScriptQuickstart,
 } from "../lib/sdkSnippets";
@@ -110,6 +112,11 @@ export function AgentsPage({
     expiresAt: string;
     scopes: string[];
   } | null>(null);
+  const [edgeRunTab, setEdgeRunTab] = useState<"local" | "compose" | "helm">("local");
+  const [verifyTokenInput, setVerifyTokenInput] = useState("");
+  const [verifyingAgent, setVerifyingAgent] = useState(false);
+  const [verifiedAgent, setVerifiedAgent] = useState<AgentWhoamiInfo | null>(null);
+  const [verifyAgentErr, setVerifyAgentErr] = useState<string | null>(null);
   const [revokeId, setRevokeId] = useState<string | null>(null);
   const [revokeDelId, setRevokeDelId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -321,8 +328,27 @@ export function AgentsPage({
   };
   const tsSnippet = buildTypeScriptQuickstart(quickstartCtx);
   const mcpSnippet = buildMcpConfigSnippet(quickstartCtx);
+  const mcpVerifySnippet = buildMcpVerifySnippet(quickstartCtx);
   const pySnippet = buildPythonQuickstart(quickstartCtx);
   const curlSnippet = buildCurlQuickstart(quickstartCtx);
+
+  const runAgentVerify = async (rawToken: string) => {
+    const cleaned = rawToken.trim();
+    if (!cleaned) return;
+    setVerifyingAgent(true);
+    setVerifiedAgent(null);
+    setVerifyAgentErr(null);
+    try {
+      const info = await consoleApi.verifyAgentToken(cleaned);
+      setVerifiedAgent(info);
+    } catch (ex: unknown) {
+      setVerifyAgentErr(
+        ex instanceof ConsoleApiError ? `[${ex.code}] ${ex.message}` : "Agent sign-in verification failed"
+      );
+    } finally {
+      setVerifyingAgent(false);
+    }
+  };
 
   const activeAgentsCount = scopedAgents.filter((a) => !a.revoked_at && Date.parse(a.expires_at) > now).length;
   const expiringSoonCount = scopedAgents.filter(
@@ -554,11 +580,51 @@ export function AgentsPage({
                 <div className="text-[11px] font-medium text-ink-secondary">HANDRAIL_EDGE_TOKEN (one-time secret)</div>
                 <code className="code-block block break-all">{enrolledEdge.token}</code>
               </div>
-              <pre className="code-block overflow-x-auto max-h-48">
-                {Object.entries(enrolledEdge.enrollmentEnv)
-                  .map(([k, v]) => `${k}=${v}`)
-                  .join("\n")}
-              </pre>
+
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-ink">Run downloaded Edge runtime</span>
+                  <div role="tablist" aria-label="Edge runtime method" className="inline-flex rounded-md border border-hairline bg-surface p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: "local", label: "Local Node CLI" },
+                        { id: "compose", label: "Docker Compose" },
+                        { id: "helm", label: "Kubernetes Helm" },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={edgeRunTab === t.id}
+                        onClick={() => setEdgeRunTab(t.id)}
+                        className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                          edgeRunTab === t.id ? "bg-accent text-white" : "text-ink-secondary hover:text-ink"
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {edgeRunTab === "local" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`${Object.entries(enrolledEdge.enrollmentEnv)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join("\n")}\n\n# Start your downloaded Edge runtime (outbound-only HTTPS):\nnode apps/edge-gateway/dist/index.js`}
+                  </pre>
+                )}
+                {edgeRunTab === "compose" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`# Save enrollment vars into deploy/compose/.env.edge, then launch:\ndocker compose -f deploy/compose/docker-compose.edge.yml --env-file deploy/compose/.env.edge up -d`}
+                  </pre>
+                )}
+                {edgeRunTab === "helm" && (
+                  <pre className="code-block overflow-x-auto max-h-48">
+                    {`helm upgrade --install handrail-edge deploy/helm/handrail-edge \\\n  --namespace handrail-edge --create-namespace \\\n  --set controlPlane.url=${origin} \\\n  --set edge.environment=${enrolledEdge.envName}`}
+                  </pre>
+                )}
+              </div>
             </div>
           )}
 
@@ -735,6 +801,15 @@ export function AgentsPage({
                         Bearer token for <code>{issuedToken.clientId}</code> (shown once — stored hashed)
                       </div>
                       <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={verifyingAgent}
+                          onClick={() => void runAgentVerify(issuedToken.token)}
+                          className="btn-secondary"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {verifyingAgent ? "Verifying…" : "Verify sign-in"}
+                        </button>
                         <button type="button" onClick={() => void handleCopyToken()} className="btn-secondary">
                           {tokenCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           {tokenCopied ? "Copied token" : "Copy token"}
@@ -753,6 +828,16 @@ export function AgentsPage({
                       Store as <code className="text-ink">HANDRAIL_TOKEN</code> in your secret manager. Never persisted in browser storage.
                     </p>
                     <code className="code-block block break-all">{issuedToken.token}</code>
+                    {verifiedAgent && (
+                      <div role="status" className="rounded-lg border border-status-ok-border bg-surface px-3 py-2 text-[12px] text-status-ok font-mono">
+                        Agent sign-in verified: {verifiedAgent.client_id} · env={verifiedAgent.environment_name ?? verifiedAgent.environment_id} · scopes=[{verifiedAgent.scopes.join(", ")}]
+                      </div>
+                    )}
+                    {verifyAgentErr && (
+                      <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger">
+                        {verifyAgentErr}
+                      </div>
+                    )}
                   </div>
                 )}
               </form>
@@ -1029,10 +1114,11 @@ export function AgentsPage({
               )}
 
               {sdkTab === "mcp" && (
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <div className="text-[12px] text-ink-secondary">
-                    Stdio MCP server (<code className="text-ink">@handrail/mcp-server</code>) — exposes 5 tools: <code>list_allowed_actions</code>, <code>propose_change</code>, <code>get_change_status</code>, <code>apply_change</code>, <code>request_undo</code>
+                    Stdio MCP server (<code className="text-ink">@handrail/mcp-server</code>) — run locally with your agent client
                   </div>
+                  <CopyExample label="Verify MCP sign-in" value={mcpVerifySnippet} />
                   <CopyExample label="MCP config" value={mcpSnippet} />
                 </div>
               )}
@@ -1051,6 +1137,41 @@ export function AgentsPage({
                   <CopyExample label="HTTP curl example" value={curlSnippet} />
                 </div>
               )}
+              <div className="border-t border-hairline pt-4 space-y-2">
+                <div className="text-[12px] font-medium text-ink">Verify an agent token (live GET /v1/agents/whoami)</div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="password"
+                    aria-label="Agent bearer token to verify"
+                    value={verifyTokenInput}
+                    onChange={(e) => {
+                      setVerifyTokenInput(e.target.value);
+                      setVerifiedAgent(null);
+                      setVerifyAgentErr(null);
+                    }}
+                    placeholder="hr_ag_..."
+                    className="field-input font-mono flex-1 min-w-[220px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={verifyingAgent || !verifyTokenInput.trim()}
+                    onClick={() => void runAgentVerify(verifyTokenInput)}
+                    className="btn-secondary"
+                  >
+                    {verifyingAgent ? "Verifying…" : "Test sign-in"}
+                  </button>
+                </div>
+                {verifiedAgent && !issuedToken && (
+                  <div role="status" className="rounded-lg border border-status-ok-border bg-status-ok-bg px-3 py-2 text-[12px] text-status-ok font-mono">
+                    Agent sign-in verified: {verifiedAgent.client_id} · env={verifiedAgent.environment_name ?? verifiedAgent.environment_id} · scopes=[{verifiedAgent.scopes.join(", ")}]
+                  </div>
+                )}
+                {verifyAgentErr && !issuedToken && (
+                  <div role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger">
+                    {verifyAgentErr}
+                  </div>
+                )}
+              </div>
             </section>
           )}
 

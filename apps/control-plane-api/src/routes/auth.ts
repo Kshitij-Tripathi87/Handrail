@@ -32,6 +32,12 @@ const LocalRegisterRequestSchema = z
   })
   .strict();
 
+const AuthIdentifyRequestSchema = z
+  .object({
+    identifier: z.string().trim().min(2).max(320),
+  })
+  .strict();
+
 function assertStrongPassword(email: string, password: string): void {
   if (password.length < 12 || password.length > 128) {
     throw new HandrailError("INVALID_REQUEST", "Password must be between 12 and 128 characters");
@@ -144,6 +150,76 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: ControlPlaneRouteC
     return {
       sso_enabled: true,
       org_slug: match.org_slug,
+    };
+  });
+
+  app.post("/auth/identify", async (req) => {
+    await assertAuthRateLimit(`auth_identify:${req.ip}`, 30, 60_000);
+    const parsed = AuthIdentifyRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      throw new HandrailError("INVALID_REQUEST", "Enter a valid work email or organization slug");
+    }
+    const raw = parsed.data.identifier.trim().toLowerCase();
+    const isProd = process.env.NODE_ENV === "production";
+
+    if (!raw.includes("@")) {
+      if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(raw)) {
+        throw new HandrailError("INVALID_REQUEST", "Enter a valid work email or organization slug");
+      }
+      const match = opts.store.lookupOrgOidcProviderBySlug
+        ? await opts.store.lookupOrgOidcProviderBySlug(raw)
+        : null;
+      if (match && match.enabled) {
+        return {
+          identifier_kind: "org_slug" as const,
+          sso_enabled: true,
+          org_slug: match.org_slug,
+          next_step: "sso" as const,
+        };
+      }
+      return {
+        identifier_kind: "org_slug" as const,
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "sso_unavailable" as const,
+      };
+    }
+
+    const emailCheck = z.string().email().safeParse(raw);
+    if (!emailCheck.success) {
+      throw new HandrailError("INVALID_REQUEST", "Enter a valid work email address");
+    }
+    const domain = raw.slice(raw.lastIndexOf("@") + 1);
+    const ssoMatch = opts.store.discoverOrgOidcProviderByEmailDomain
+      ? await opts.store.discoverOrgOidcProviderByEmailDomain(domain)
+      : null;
+
+    if (ssoMatch) {
+      return {
+        identifier_kind: "email" as const,
+        sso_enabled: true,
+        org_slug: ssoMatch.org_slug,
+        next_step: "sso" as const,
+      };
+    }
+
+    if (isProd) {
+      return {
+        identifier_kind: "email" as const,
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "sso_unavailable" as const,
+      };
+    }
+
+    const existingCred = opts.store.getLocalDevCredentialByEmail
+      ? await opts.store.getLocalDevCredentialByEmail(raw)
+      : null;
+    return {
+      identifier_kind: "email" as const,
+      sso_enabled: false,
+      org_slug: null,
+      next_step: existingCred ? ("signin" as const) : ("register" as const),
     };
   });
 

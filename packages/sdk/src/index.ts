@@ -90,6 +90,20 @@ export interface AllowedActionDescriptor {
   inputSchema: Record<string, unknown>;
 }
 
+export interface AgentWhoamiResponse {
+  authenticated: true;
+  agent_id: string;
+  client_id: string;
+  tenant_id: string;
+  environment_id: string;
+  environment_name: string | null;
+  write_enabled: boolean;
+  scopes: string[];
+  expires_at: string;
+  delegation_id: string | null;
+  delegation_depth: number;
+}
+
 export interface AgentRunRecord {
   id: string;
   tenant_id: string;
@@ -221,6 +235,10 @@ export class HandrailClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async whoami(): Promise<AgentWhoamiResponse> {
+    return this.request<AgentWhoamiResponse>("GET", "/v1/agents/whoami");
   }
 
   async listAllowedActions(environment: string): Promise<AllowedActionDescriptor[]> {

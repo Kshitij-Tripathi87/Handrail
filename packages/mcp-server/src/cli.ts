@@ -70,17 +70,35 @@ export function runStdioCli(env: NodeJS.ProcessEnv = process.env): { close: () =
   return startStdioMcpServer(core);
 }
 
+export async function verifyStdioCliAuth(env: NodeJS.ProcessEnv = process.env) {
+  const cfg = validateStdioCliConfig(env);
+  const client = new HandrailClient({ baseUrl: cfg.baseUrl, token: cfg.token });
+  return client.whoami();
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    const server = runStdioCli(process.env);
-    const shutdown = () => {
-      server.close();
-      process.exit(0);
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  } catch (err) {
-    process.stderr.write(`handrail-mcp: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+  if (process.argv.includes("--verify")) {
+    void verifyStdioCliAuth(process.env)
+      .then((identity) => {
+        process.stdout.write(`${JSON.stringify(identity, null, 2)}\n`);
+        process.exit(0);
+      })
+      .catch((err) => {
+        process.stderr.write(`handrail-mcp: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      });
+  } else {
+    try {
+      const server = runStdioCli(process.env);
+      const shutdown = () => {
+        server.close();
+        process.exit(0);
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    } catch (err) {
+      process.stderr.write(`handrail-mcp: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
   }
 }

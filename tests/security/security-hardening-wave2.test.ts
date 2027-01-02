@@ -277,6 +277,31 @@ describe("Security Hardening Wave 2 (S7): Per-Org OIDC SSO, Creator/Initiator So
       });
       expect(discoverMiss.statusCode).toBe(200);
       expect(discoverMiss.json()).toEqual({ sso_enabled: false, org_slug: null });
+
+      // 8. POST /auth/identify routes email-first flow cleanly (SSO domain, org slug, new dev registration)
+      const idSsoEmail = await app.inject({
+        method: "POST",
+        url: "/auth/identify",
+        payload: { identifier: "alice@corp.acme-sso.example" },
+      });
+      expect(idSsoEmail.statusCode).toBe(200);
+      expect(idSsoEmail.json()).toMatchObject({ sso_enabled: true, org_slug: "acme-sso", next_step: "sso" });
+
+      const idSsoSlug = await app.inject({
+        method: "POST",
+        url: "/auth/identify",
+        payload: { identifier: "acme-sso" },
+      });
+      expect(idSsoSlug.statusCode).toBe(200);
+      expect(idSsoSlug.json()).toMatchObject({ sso_enabled: true, org_slug: "acme-sso", next_step: "sso" });
+
+      const idNewEmail = await app.inject({
+        method: "POST",
+        url: "/auth/identify",
+        payload: { identifier: "newuser@unconfigured.example" },
+      });
+      expect(idNewEmail.statusCode).toBe(200);
+      expect(idNewEmail.json()).toMatchObject({ sso_enabled: false, next_step: "register" });
     } finally {
       await app.close();
     }
@@ -553,6 +578,27 @@ describe("Security Hardening Wave 2 (S7): Per-Org OIDC SSO, Creator/Initiator So
     });
     expect(regRes.statusCode).toBe(201);
     const agentBody = regRes.json() as { agent: { id: string }; token: string };
+
+    // 1b. Live agent sign-in verification via GET /v1/agents/whoami (valid -> 200; invalid -> 401)
+    const whoamiOk = await h.app.inject({
+      method: "GET",
+      url: "/v1/agents/whoami",
+      headers: { authorization: `Bearer ${agentBody.token}` },
+    });
+    expect(whoamiOk.statusCode).toBe(200);
+    expect(whoamiOk.json()).toMatchObject({
+      authenticated: true,
+      agent_id: agentBody.agent.id,
+      client_id: "creator-sod-agent",
+      environment_id: h.stagingEnvId,
+    });
+    const whoamiBad = await h.app.inject({
+      method: "GET",
+      url: "/v1/agents/whoami",
+      headers: { authorization: "Bearer hr_ag_invalid_0000000000000000" },
+    });
+    expect(whoamiBad.statusCode).toBe(401);
+
     const createdByRow = h.cpDb
       .prepare(`SELECT created_by_user_id FROM agent_clients WHERE id = ?`)
       .get(agentBody.agent.id) as { created_by_user_id: string | null };

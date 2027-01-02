@@ -150,6 +150,27 @@ export interface OrgOidcDiscoveryResponse {
   org_slug: string | null;
 }
 
+export interface AuthIdentifyResponse {
+  identifier_kind: "email" | "org_slug";
+  sso_enabled: boolean;
+  org_slug: string | null;
+  next_step: "sso" | "signin" | "register" | "sso_unavailable";
+}
+
+export interface AgentWhoamiInfo {
+  authenticated: true;
+  agent_id: string;
+  client_id: string;
+  tenant_id: string;
+  environment_id: string;
+  environment_name: string | null;
+  write_enabled: boolean;
+  scopes: string[];
+  expires_at: string;
+  delegation_id: string | null;
+  delegation_depth: number;
+}
+
 export interface OrgOidcProviderInfo {
   id: string;
   tenant_id: string;
@@ -661,6 +682,26 @@ export const consoleApi = {
     ),
   registerLocal: (email: string, password: string) =>
     requestJson<LocalAuthResponse>("POST", "/auth/register", { email, password }, true),
+  identifyAuth: (identifier: string) =>
+    requestJson<AuthIdentifyResponse>("POST", "/auth/identify", { identifier: identifier.trim() }),
+  verifyAgentToken: async (token: string): Promise<AgentWhoamiInfo> => {
+    const res = await fetch("/v1/agents/whoami", {
+      method: "GET",
+      credentials: "omit",
+      headers: {
+        Authorization: `Bearer ${token.trim()}`,
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) {
+      const parsed = (await res.json().catch(() => null)) as ApiErrorBody | null;
+      if (parsed?.error) {
+        throw new ConsoleApiError(res.status, parsed.error.code, parsed.error.message);
+      }
+      throw new ConsoleApiError(res.status, "UNAUTHENTICATED", `HTTP ${res.status}`);
+    }
+    return (await res.json()) as AgentWhoamiInfo;
+  },
   discoverOrgOidc: (email: string) =>
     requestJson<OrgOidcDiscoveryResponse>(
       "GET",

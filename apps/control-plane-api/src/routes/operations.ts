@@ -264,6 +264,24 @@ export function registerOperationsRoutes(app: FastifyInstance, ctx: ControlPlane
     }
   });
 
+  app.get("/v1/agents/whoami", async (req) => {
+    const agent = await ctx.requireAgent(req, "read");
+    const env = await opts.store.getEnvironmentById(agent.tenantId, agent.environmentId);
+    return {
+      authenticated: true,
+      agent_id: agent.id,
+      client_id: agent.clientId,
+      tenant_id: agent.tenantId,
+      environment_id: agent.environmentId,
+      environment_name: env?.name ?? null,
+      write_enabled: Boolean(env?.write_enabled),
+      scopes: agent.scopes,
+      expires_at: agent.expiresAt,
+      delegation_id: agent.delegationId ?? null,
+      delegation_depth: agent.delegationDepth,
+    };
+  });
+
   app.get("/v1/agents", async (req) => {
     const human = await requireHuman(req);
     assertHumanPermission(human.roles ?? [human.role], "agents.read", "list registered agents");

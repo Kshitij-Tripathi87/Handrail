@@ -141,6 +141,7 @@ export function OverviewPage({
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([]);
   const [edgeGateways, setEdgeGateways] = useState<EdgeGatewayInfo[]>([]);
   const [edgeCreds, setEdgeCreds] = useState<EdgeCredentialInfo[]>([]);
+  const [agentsCount, setAgentsCount] = useState<number | null>(null);
   const [overviewData, setOverviewData] = useState<ConsoleOverviewResponse | null>(null);
   const [overviewUnavailable, setOverviewUnavailable] = useState(false);
 
@@ -194,17 +195,24 @@ export function OverviewPage({
           () => ({ ok: false as const })
         );
 
-      const [pRes, eRes, edgeRes, ovRes] = await Promise.all([
+      const agentsRequest = consoleApi.listAgents().then(
+        (value) => (Array.isArray(value?.agents) ? value.agents.filter((a) => !a.revoked_at).length : 0),
+        () => null
+      );
+
+      const [pRes, eRes, edgeRes, ovRes, activeAgentsCount] = await Promise.all([
         consoleApi.listProposals(undefined, envFilterArg),
         consoleApi.listEnvironments(),
         edgeRequest,
         overviewRequest,
+        agentsRequest,
       ]);
 
       if (mySeq !== requestSeqRef.current) return;
 
       setProposals(Array.isArray(pRes?.proposals) ? pRes.proposals : []);
       setEnvs(Array.isArray(eRes?.environments) ? eRes.environments : []);
+      setAgentsCount(activeAgentsCount);
 
       if (edgeRes.ok) {
         setEdgeGateways(Array.isArray(edgeRes.value?.gateways) ? edgeRes.value.gateways : []);
@@ -318,16 +326,10 @@ export function OverviewPage({
         title="Overview"
         meta={
           <>
-            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health === "ok" ? "bg-status-ok" : health === "checking" ? "bg-ink-muted" : "bg-status-danger"
-                }`}
-                aria-hidden="true"
-              />
-              <span>{health}</span>
-            </span>
             {lastRefreshed && <span className="font-mono tabular-nums">{lastRefreshed.slice(11, 16)} UTC</span>}
+            {health === "unreachable" && (
+              <span className="font-mono text-status-danger">API unreachable</span>
+            )}
             {effectiveEnvId && effectiveEnvId !== "ALL" && (
               <span className="font-mono text-ink">
                 {envs.find((e) => e.id === effectiveEnvId)?.name ?? effectiveEnvId.slice(0, 8)}
@@ -452,6 +454,91 @@ export function OverviewPage({
           testId="kpi-independently-verified"
         />
       </StatStrip>
+
+      {/* Guided Setup Flow — shown ONLY until Downloaded Edge, Agent, and first live proposal are active */}
+      {session &&
+        hasLoaded &&
+        hasEdgeInventory &&
+        (() => {
+          const activeCreds = edgeCreds.filter((c) => !c.revoked_at);
+          const connectedEdges = edgeGateways.filter((gw) => Boolean(gw.last_heartbeat_at));
+          const step1Done = connectedEdges.length > 0;
+          const step2Done = (agentsCount ?? 0) > 0;
+          const step3Done = proposalsObserved > 0;
+          if (step1Done && step2Done && step3Done) return null;
+
+          const setupSteps = [
+            {
+              num: "01",
+              title: "Connect Downloaded Edge",
+              status: step1Done
+                ? `${connectedEdges.length} connected`
+                : activeCreds.length > 0
+                ? "Waiting for first heartbeat"
+                : "Not enrolled",
+              done: step1Done,
+              cta: step1Done ? "Manage Edge" : "Connect Edge",
+              to: "/agents?tab=edges",
+            },
+            {
+              num: "02",
+              title: "Register & Sign In Agent",
+              status: step2Done ? `${agentsCount} active` : "0 agents",
+              done: step2Done,
+              cta: step2Done ? "Manage agents" : "Register agent",
+              to: "/agents",
+            },
+            {
+              num: "03",
+              title: "Review & Approve Proposals",
+              status: step3Done ? `${proposalsObserved} observed` : "0 proposals",
+              done: step3Done,
+              cta: "Open approvals",
+              to: "/approvals",
+            },
+          ];
+
+          return (
+            <section aria-label="Workspace setup flow" className="console-card p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[14px] font-medium text-ink">Get started</h2>
+                <span className="font-mono text-[11.5px] text-ink-muted tabular-nums">
+                  {[step1Done, step2Done, step3Done].filter(Boolean).length} / 3 complete
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {setupSteps.map((s) => (
+                  <Link
+                    key={s.num}
+                    to={s.to}
+                    className={`group rounded-lg border px-4 py-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                      s.done
+                        ? "border-hairline bg-surface-subtle"
+                        : "border-border-strong bg-surface hover:border-accent-border hover:bg-surface-hover"
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-ink-muted">{s.num}</span>
+                        <span
+                          className={`font-mono text-[11px] ${
+                            s.done ? "text-status-ok" : "text-ink-muted"
+                          }`}
+                        >
+                          {s.status}
+                        </span>
+                      </div>
+                      <div className="text-[13px] font-medium text-ink">{s.title}</div>
+                    </div>
+                    <div className="text-[12px] font-medium text-accent-ink group-hover:underline">
+                      {s.cta} →
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          );
+        })()}
 
       {/* Non-applied failures strip — shown ONLY when failures or denials exist */}
       {session && hasLoaded && failuresBreakdown.total > 0 && (
@@ -598,6 +685,7 @@ export function OverviewPage({
               <div className="divide-y divide-hairline rounded-lg border border-hairline">
                 {scopedEnvs.map((env) => {
                   const envEdges = edgeGateways.filter((gateway) => gateway.environment_id === env.id);
+                  const checkedInEdges = envEdges.filter((gateway) => Boolean(gateway.last_heartbeat_at));
                   const allEnvCreds = edgeCreds.filter((cred) => cred.environment_id === env.id);
                   const envCreds = allEnvCreds.filter((cred) => !cred.revoked_at);
                   const healthyCount = envEdges.filter((gw) => {
@@ -609,7 +697,7 @@ export function OverviewPage({
                     }).healthy;
                   }).length;
                   const allCredsInvalid = allEnvCreds.length > 0 && envCreds.length === 0;
-                  const awaitingHeartbeat = envEdges.length === 0 && envCreds.length > 0;
+                  const awaitingHeartbeat = checkedInEdges.length === 0 && envCreds.length > 0;
 
                   return (
                     <div key={env.id} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">

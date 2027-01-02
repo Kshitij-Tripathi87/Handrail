@@ -82,7 +82,7 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
 
     const emailInput = await screen.findByLabelText("Work email for organization SSO");
     fireEvent.change(emailInput, { target: { value: "alice@acme.example" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     await waitFor(() => {
       const ssoLink = screen.getByRole("link", { name: /Continue with acme-corp SSO/i });
@@ -90,15 +90,17 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
     });
     expect(discoverSpy).toHaveBeenCalledWith("alice@acme.example");
 
-    fireEvent.change(emailInput, { target: { value: "stranger@unknown.example" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    const retryInput = await screen.findByLabelText("Work email for organization SSO");
+    fireEvent.change(retryInput, { target: { value: "stranger@unknown.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     await waitFor(() => {
       expect(screen.getByText(/No organization SSO provider is configured for that domain/i)).toBeTruthy();
     });
   });
 
-  it("SignInPage supports Create account live password checklist, password visibility toggle, and Company SSO org-slug lookup", async () => {
+  it("SignInPage routes email-first flow to inline signup (org name + password checklist + visibility toggle), sign-in, and SSO", async () => {
     vi.spyOn(consoleApi, "authConfig").mockResolvedValue({
       oidc_enabled: false,
       local_login_enabled: true,
@@ -107,10 +109,20 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
       production_approvals_enabled: false,
       organization_membership_roles_enabled: true,
     });
-    vi.spyOn(consoleApi, "health").mockResolvedValue({ status: "ok", plane: "control-plane" });
-    const slugSpy = vi
-      .spyOn(consoleApi, "discoverOrgOidcBySlug")
-      .mockResolvedValueOnce({ sso_enabled: true, org_slug: "veridian-sec" });
+    const identifySpy = vi
+      .spyOn(consoleApi, "identifyAuth")
+      .mockResolvedValueOnce({
+        identifier_kind: "email",
+        sso_enabled: false,
+        org_slug: null,
+        next_step: "register",
+      })
+      .mockResolvedValueOnce({
+        identifier_kind: "org_slug",
+        sso_enabled: true,
+        org_slug: "veridian-sec",
+        next_step: "sso",
+      });
 
     render(
       <ThemeProvider>
@@ -120,28 +132,30 @@ describe("Wave 2 Web Console UI: SSO Discovery, Org OIDC Settings & Policy SoD/Q
       </ThemeProvider>
     );
 
-    await screen.findByRole("tab", { name: "Create account" });
-    // Toggle sign-in password visibility
-    const signInPass = screen.getByLabelText("Password") as HTMLInputElement;
-    expect(signInPass.type).toBe("password");
-    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
-    expect(signInPass.type).toBe("text");
+    const idInput = await screen.findByLabelText("Work email for organization SSO");
+    fireEvent.change(idInput, { target: { value: "newfounder@acme.dev" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
-    // Switch to Create account tab -> live password requirements list appears
-    fireEvent.click(screen.getByRole("tab", { name: "Create account" }));
+    // New email routes straight to inline account + org creation with live password checklist & toggle
+    await screen.findByLabelText("Organization name");
     expect(screen.getByRole("list", { name: "Password requirements" })).toBeTruthy();
+    const regPass = screen.getByLabelText("Password") as HTMLInputElement;
+    expect(regPass.type).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(regPass.type).toBe("text");
 
-    // Switch to Company SSO tab -> org slug lookup resolves SSO redirect link
-    fireEvent.click(screen.getByRole("tab", { name: "Company SSO" }));
-    const ssoInput = screen.getByLabelText("Work email for organization SSO");
+    // Change back -> enter org slug -> routes straight to SSO button
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    const ssoInput = await screen.findByLabelText("Work email for organization SSO");
     fireEvent.change(ssoInput, { target: { value: "veridian-sec" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find SSO" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     await waitFor(() => {
       const link = screen.getByRole("link", { name: /Continue with veridian-sec SSO/i });
       expect(link.getAttribute("href")).toBe("/auth/oidc/start?org=veridian-sec");
     });
-    expect(slugSpy).toHaveBeenCalledWith("veridian-sec");
+    expect(identifySpy).toHaveBeenNthCalledWith(1, "newfounder@acme.dev");
+    expect(identifySpy).toHaveBeenNthCalledWith(2, "veridian-sec");
   });
 
   it("SettingsPage supports OIDC discovery testing, provider preset fill, and revoking all sessions", async () => {

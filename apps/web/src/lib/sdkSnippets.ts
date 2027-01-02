@@ -134,3 +134,10 @@ export function buildMcpConfigSnippet(ctx: QuickstartContext): string {
     2
   );
 }
+
+export function buildMcpVerifySnippet(ctx: QuickstartContext): string {
+  return `# Verify agent sign-in before starting your MCP client:
+HANDRAIL_BASE_URL='${shellSingleQuoteEscape(ctx.baseUrl)}' \\
+HANDRAIL_TOKEN="\${HANDRAIL_TOKEN:?Set HANDRAIL_TOKEN}" \\
+node packages/mcp-server/dist/cli.js --verify`;
+}
