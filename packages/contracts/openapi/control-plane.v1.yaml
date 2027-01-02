@@ -343,6 +343,8 @@ paths:
           description: Returns sso_enabled and org_slug (never reveals tenant secrets or membership lists)
         "400":
           description: Invalid email or org query parameter
+        "429":
+          description: Authentication rate limit exceeded
   /auth/identify:
     post:
       summary: Resolve email-first sign-in route (SSO, local sign-in, or new account)
@@ -351,8 +353,6 @@ paths:
           description: Returns next_step (sso, signin, register, or sso_unavailable) and optional org_slug
         "400":
           description: Invalid email or organization slug
-        "429":
-          description: Rate limited
         "429":
           description: Authentication rate limit exceeded
   /auth/oidc/start:

@@ -6,14 +6,6 @@ import { MemoryRouter } from "react-router-dom";
 import type { EdgeCredentialInfo, EdgeGatewayInfo, EnvironmentInfo, ProposalSummary, SessionInfo } from "../api";
 import { OverviewPage } from "./OverviewPage";
 
-vi.mock("../components/ActivationChecklist", () => ({
-  ActivationChecklist: () => <div data-testid="activation-checklist" />,
-}));
-
-vi.mock("../components/DeploymentBoundaryBanner", () => ({
-  DeploymentBoundaryBanner: () => <div data-testid="deployment-boundary" />,
-}));
-
 const session: SessionInfo = {
   authenticated: true,
   id: "user-1",
